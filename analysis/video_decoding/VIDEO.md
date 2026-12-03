@@ -1,0 +1,903 @@
+# Video playback RE — status (2026-12-01)
+
+Goal: hardware video decode (H.264/HEVC) on the CHiQ U43H7L, usable
+from our own code (custom rootfs / tools), like audhw does for MP3.
+
+## What exists on the box (all in /mslib, p18)
+
+- `libvdplayer.so` — main demux/parse/player lib (MP4, ASF, RM, FLV,
+  MKV, AVI, TS, MPG, subtitles…; codecs per media_codecs.xml:
+  AVC, HEVC, MPEG-2, VP8/VP9, VC-1, MJPEG, AVS/AVS2, RV, audio…).
+- `libmdmpplayer.so` / `libmdmpplayer_adaption.so` — MStar Digital
+  Media Player wrapper (the "mdmp" engine).
+- `libOMX.MStar.so` — OpenMAX IL shim → hardware decoder components.
+- `libmmplayerservice.so` + `libplayerimplservice.so` — binder
+  services (`mstar.mmplayer` interface: MM_CreateMediaItem,
+  MM_SetFileProcessInfo, MM_PushPayloadPartial, metadata, subtitles,
+  shared-mem buffer ops).
+- gst-0.10 plugins in `/mslib/gstreamer-0.10/`:
+  `libgstmdmp.so` (**element `mdmp`** = all-in-one demux+decode,
+  sink caps include video/quicktime), `libgstmdmpes.so`,
+  `libgstdecodebin(2)`, `libgstplaybin`, `libgstdfbvideosink`
+  (DirectFB video out), `libgstneon`, `libgsthls`, `libgstfluendash`…
+  **No qtdemux/matroskademux/h264parse** — container+codec handling
+  lives inside `mdmp`, not in generic gst elements.
+
+## Environment needed to load the plugins (stock)
+
+```
+LD_LIBRARY_PATH=/mslib:/mslib/gstreamer-0.10:/mslib/utopia:/config:/Customer:/mslib/TLS
+GST_PLUGIN_PATH=/mslib/gstreamer-0.10
+GST_REGISTRY=/tmp/gstreg_v.bin
+LD_PRELOAD=$(ls /mslib/utopia/*.so | tr '\n' ' ')
+```
+
+Without the extra paths: libgstmdmp fails on libMMAPInfo.so
+(/config), dfbvideosink on libdrvMVOP.so (/mslib/utopia),
+hls/fluendash on libssl/libcrypto (/mslib/TLS), mad on
+libmad.so.0 (/Customer — we placed it there earlier).
+
+## Experiments (2026-12-01, stock rootfs)
+
+- `gst-discoverer-0.10 /Customer/bun_dem.mp4` → "missing plug-in"
+  (before full LD path); with full env it stalls inside mdmp init
+  (`iniparser: cannot open /config/MiuSelectRule.ini` — file absent
+  on this board's /config, non-fatal).
+- `filesrc ! mdmp ! fakesink` → **pipeline reaches PLAYING**:
+  `MM_Initialize OK`, `MDMP_RegisterIoCallback`, prebuffer spy,
+  parses `ftypisom…avc1mp41`, `CreateMedia: Seekable` → then
+  **SIGSEGV at 0x4** when feeding decode data.
+- `playbin2 uri=… video-sink=autovideosink audio-sink=fakesink` →
+  `CreateMediaItem-error` — mdmp calls `MM_CreateMediaItem`
+  (binder → `mstar.mmplayer` service), which rejects/fails in our
+  bare client context. Log: `MediaType = 2`, `MediaFileType = 0`.
+- Warning seen every run: `Version mismatch. MStreamer: ffffffff,
+  Mdmpplayer: 00000005` — possibly benign, possibly related.
+
+## Key fact: the mmplayer service IS running
+
+`/proc/*/maps` scan: `libmmplayerservice`/`libvdplayer`/
+`libmdmpplayer` are loaded in **PID 1331 `tvos`** and PID 1444
+`chicken` — the service lives inside the stock UI process, not a
+standalone daemon. It is up, yet our `MM_CreateMediaItem` fails →
+likely client-side registration/permission checks or wrong call
+parameters (the stock player app does extra setup first).
+
+## Deep-dive: manual-pipeline SIGSEGV root cause (2026-12-01, gdb)
+
+Debugged `filesrc ! mdmp ! fakesink` crash with gdbserver on the TV
+(`/bin/gdbserver :2345`, gdb-multiarch locally, sysroot
+`analysis/video_decoding/mmplayer/tvroot/`). Findings from `libgstmdmp.so`
+(Ghidra decompiles `/tmp/ghidra_spy.c`, objdump `/tmp/mdmp_dis.txt`):
+
+- Crash: `prebufferSpy(Gstmdmp*)` thread → `g_object_get(NULL, …)`
+  → `g_object_ref` → `ldrex [4]` → SIGSEGV at 0x4.
+- `self+0x73c` must hold a `GstElement*`: the **parent bin whose
+  factory name is `"playbin2"`**. Writer is a single site
+  (`str.w r6,[r4,#0x73c]` @0x1b6f6) inside func @0x1b530, which walks
+  `gst_object_get_parent(mdmp)` upward comparing each ancestor's
+  `gst_element_get_factory()->name` with `strcmp(name,"playbin2")`.
+- In a manual `filesrc ! mdmp ! fakesink` pipeline the parent is
+  `pipeline0` → `+0x73c` stays NULL → guaranteed crash. **mdmp is
+  designed to live inside playbin2** (decodebin2 autoplugs it for
+  MP4 since no qtdemux exists).
+- `prebufferSpy` thread: spawned via `pthread_create` @0x15fac with
+  arg = the Gstmdmp context (r9); trampoline @0x1fc4c calls
+  `prebufferSpy(arg)` through PLT. Thread handle at self+0x6c8,
+  stop flag self+0x6bc.
+- The spy also reads `self+0x730` (MDMP player handle) and
+  `self+0x74c`; both were NULL early — normal, filled during
+  activation.
+
+Conclusion: the manual-pipeline crash is a **red herring** — the
+real gate is the playbin2 path, which already reaches
+`MM_CreateMediaItem` and gets rejected by the `mstar.mmplayer`
+binder service (see below). gdbserver recipe that works:
+
+```
+# on TV (via tvctl sh, args UNQUOTED — '!' is literal in sh script):
+export GST_PLUGIN_PATH=/mslib/gstreamer-0.10 GST_REGISTRY=/tmp/gst_reg_gdb.bin
+export LD_LIBRARY_PATH=/mslib/gstreamer-0.10:/mslib:/mslib/utopia:/config:/mslib/TLS:/Customer
+/bin/gdbserver 0.0.0.0:2345 /mslib/gstreamer-0.10/bin/gst-launch-0.10 -f \
+  filesrc location=/Customer/bun_dem_10s.mp4 ! mdmp ! fakesink &
+# local: gdb-multiarch, sysroot tvroot, 'break _Z12prebufferSpyP8Gstmdmp_'
+# NOTE: gdbserver wedges if client disconnects mid-run — kill
+# gdbserver+gst-launch on TV before each new session.
+```
+
+## Engine internals — the three-layer stack (2026-12-01, gdb + RE)
+
+Call chain on the playbin2 path (all confirmed via gdbserver bt):
+
+```
+prebufferSpy (libgstmdmp)
+ → MDMPAdapt_CreateMediaItem (libmdmpplayer_adaption)
+ → MDMP_CreateMediaItem      (libmdmpplayer)
+ → MSrv_MM_PlayerInterface::MM_CreateMediaItem
+ → MMSDK_CreateMediaItem     (libmmsdk.so)
+```
+
+`MSrv_MM_PlayerInterface` exists in TWO variants:
+- `libmsrv_mmplayer_ipc.so` — binder client (BpMMPlayer), thin
+  forwarders, `MM_Initialize()` no-arg.
+- `libmsrv_mmplayer.so` — LOCAL in-process engine → libmmsdk,
+  `MM_Initialize(EN_MM_PLAYER_AP_TYPE)` + `MM_CreateMediaItem`
+  (2740 bytes, real impl).
+
+**LD_PRELOAD trick that works**: preload `libmsrv_mmplayer.so`
+(+ `libmsrv_mmplayer_ipc.so` still loaded for `MM_InitializeEv`)
+→ symbol interposition makes `MM_CreateMediaItem` resolve to the
+LOCAL engine → MMSDK runs inside our gst-launch process, no binder.
+Needed env: `LD_LIBRARY_PATH=/mslib/TLS:...` FIRST (TLS OpenSSL for
+libMStarSDK EVP_* symbols) + preload `/mslib/TLS/libcrypto.so.1.0.0
+/mslib/TLS/libssl.so.1.0.0 /mslib/libmsrv_mmplayer.so`.
+
+### Init requirements discovered (in order)
+
+1. `MMSDK_Initialize()` — **never called by mdmp flow**. Called via
+   gdb at `MDMPPlayer_System_Initialize` → returns 1. Without it
+   `MMSDK_CreateMediaItem` fails silently.
+2. `mapi_interface_common::new_mapi_system()` then `CreateSystem()`
+   — ret 0. Fills `m_pMapiObj` slots (mapi_system at +4).
+3. `mapi_interface_TV::Build()` — creates ~50 mapi_* decoder objects
+   into `m_pMapiObj` slots (mpeg_subtitle at +0x38, video decoders at
+   +0x6c..+0x78, ...). `this` is UNUSED (all globals) but it calls
+   `mapi_syscfg_fetch::GetInstance()` which returns NULL → SIGSEGV.
+   `mapi_syscfg_fetch` singleton must be created first (who creates
+   it: still unknown — probably inside CreateSystem on stock, or
+   another init we haven't found).
+4. PT layer: `PT_Display_Initialize(Ex)`, `PT_Audio_Initialize(Ex)`,
+   `PT_Subtitle_Initialize`, `PT_Ttx_Initialize` in
+   libmmsdk_porting — called from internal MMSDK funcs
+   (0x450f4334 area for subtitle/ttx; display/audio wrappers at
+   0x451389a4/0x451389e8). Never reached before CreateMediaItem —
+   probably called lazily or by app.
+
+### Current blocker (local engine path)
+
+`MMSDK_CreateMediaItem` → constructs `porting_InternalSubtitle`
+(libmmsdk_porting ctor @0x460f5130) →
+`mapi_interface_common::Get_mapi_mpeg_subtitle()` →
+`ASSERT FAIL: mapi_interface_common.cpp ... 949` → **abort()**
+because `m_pMapiObj[+0x38]` (mpeg_subtitle_decoder) is NULL.
+Fix = get `mapi_interface_TV::Build()` to run, which needs
+`mapi_syscfg_fetch` (and possibly more singletons) initialized first.
+Each step reveals another dependency — replicating the full tvos
+middleware init is the open work item.
+
+### Binder path (service in tvos) — also fails
+
+Without the preload, `MM_CreateMediaItem` → binder → tvos engine.
+UART shows service-side `InitializeDisplayPath FAIL` then
+"Invalid argument". Scanned `GST_DEBUG_MDMP_FORCE_APPTYPE=0..10`:
+ALL fail (`Enter[Implement.cpp:MM_CreateMediaItem]` then error or
+client-side SIGSEGV in DeleteMediaItem on NULL). Not an AppType
+problem — likely the service can't allocate a display path for a
+client that never registered a window (stock apps call
+`MSrv_MediaBrowser::SetDisplayWindow` / AppIpc first).
+
+## The stock API: MSrv_MediaBrowser (chicken's real path)
+
+`chicken` (stock media player, /applications/bin/chicken) does NOT
+use gst-mdmp for file playback — it uses **`MSrv_MediaBrowser`**
+(binder IPC lib `libmsrv_mmbrowser_ipc.so`, service presumably in
+tvos). Rich API: `Init(ST_MEDIA_BROWSER_INIT)`,
+`connect()`, `SetDisplayWindow(mediaType,x,y,w,h,…)`,
+`PlayNextFile`, `GetFileInfoFromPlayList`, playlist/drive mgmt,
+subtitle/trickmode/thumbnail APIs, plus `MSrv_MediaFilePlayer{Movie,
+Music,Photo,Document,Combo}` classes.
+
+This is the SUPPORTED playback path — service-side process is fully
+initialized, handles display window + decode. Writing a small
+client against this API is the most promising route to real video.
+Struct layouts (ST_MEDIA_BROWSER_INIT, UN_MM_INTERFACE_INIT) and the
+service name still need RE.
+
+## Open questions / next steps
+
+1. **MSrv_MediaBrowser path** — RE `ST_MEDIA_BROWSER_INIT` layout,
+   service name, connect handshake; write minimal player client.
+   Likely THE answer for stock-rootfs playback.
+2. Local-engine path alternative: keep replicating init
+   (mapi_syscfg_fetch creation → Build → PT inits). Deep chain,
+   uncertain payoff vs option 1.
+3. How stock player registers display path for mmplayer service
+   (AppIpc window?) — needed if we stay on gst-mdmp+service.
+4. Video output: dfbvideosink exists; mdmp may drive video plane
+   itself via libdrvMVOP (/mslib/utopia).
+5. On custom rootfs: none of the stock services run — video there
+   needs service stack replication OR direct-API path. Defer.
+
+## Test file
+
+`/Customer/bun_dem.mp4` — "Make It Bun Dem" official video,
+H.264 1280x720 ~1.3 Mbps + AAC, 3:38, 38 MB (yt-dlp format 136+140).
+Host copy: /tmp/bun_dem_720p.mp4.
+
+## Incident — gdbserver attach to tvos froze the TV (2026-… session)
+
+Attaching `gdbserver --attach` to **tvos (system process)** ptrace-stops
+ALL its threads. Leftover gdbserver zombies from earlier sessions + a
+fresh attach left tvos stopped → TV froze → warm reboot → **MBOOT
+"Panel is not ready" loop** (U-Boot never reached; `Auth. CONFIG FAIL`
+is benign noise that appears even on healthy boots).
+
+Recovery that worked: cold power-cycle → `tvctl spam on` (\r spam
+interrupts autoboot) → catch `<< MStar >>` → `tvctl fullboot`
+(panel_pre_init → readKL → bootKL) → stock boots clean.
+
+**RULE: never ptrace-attach gdbserver to system processes**
+(tvos/chicken/svcmgr/any stock app). Only to processes we spawn
+ourselves (gst-launch, test binaries). All engine RE must be done
+statically on the pulled .so files under `analysis/video_decoding/mmplayer/`.
+
+## Direct VDEC path (user direction — own app, no stock player)
+
+The clean SDK route identified: **bypass all MStar middleware**,
+decode via kernel VDEC + display via our existing DirectFB/GOP path
+(the "mire"/Doom display path already works at 60fps).
+
+### API found: `MApi_VDEC_*` in `/mslib/utopia/libapiVDEC.so`
+Header docs in repo: `analysis/sdk/mstar-mboot/MstarCore/bsp/*/include/apiVDEC.h`
+(napoli variant closest to m7322; ~470 API symbols).
+
+Key calls: `MApi_VDEC_Init(VDEC_InitParam*)`, `MApi_VDEC_Play()`,
+`MApi_VDEC_GetNextDispFrame(&frame)`, `MApi_VDEC_DisplayFrame`,
+`MApi_VDEC_ReleaseFrame`, `MApi_VDEC_SetEvent` (frame-ready callbacks).
+
+### VDEC_InitParam needs PHYSICALLY-CONTIGUOUS buffers (MS_PHYADDR)
+- `u32FWBinaryAddr/Size` — VDEC firmware blob (must locate: likely
+  /mslib or kernel module data)
+- `u32CodeBufAddr/Size`, `u32FrameBufAddr/Size` (decoded frames),
+  `u32BitstreamBufAddr/Size` (ES input), `u32DrvProcBufAddr/Size`,
+  `u32VlcBinarySrcAddr` (RM only)
+- Output frames: `VDEC_DispFrame.stFrmInfo.u32LumaAddr/u32ChromaAddr`
+  = PHYSICAL addresses + u16Pitch/u16Width/u16Height → either push
+  to display plane directly or memcpy to a framebuffer we own.
+
+### Open work items
+1. Pull `libapiVDEC.so` + check NEEDED deps (probably libapiGOP,
+   libMsOS, kernel utopia modules — same stack audhw already inits).
+2. Find VDEC FW blob + required buffer sizes (init probably queries
+   or we size for 1080p).
+3. Physically-contiguous allocation mechanism on this kernel
+   (msIOCtl? /dev/mem? existing alloc API in libMsOS).
+4. H.264 ES extraction: demux MP4→ES ourselves (small parser) or
+   feed raw .h264 file for first test.
+5. Display: frames are physical-addr luma/chroma — route through
+   GOP video plane or CPU-copy to DirectFB surface.
+
+### Status of other paths (for the record)
+- gst-mdmp: parses+feeds, dies at MM_CreateMediaItem (no display
+  window registered for naked client).
+- Local MMSDK engine: init chain too deep (mapi_interface_TV::Build
+  needs syscfg singletons).
+- MSrv_MediaBrowser: local lib (not a service!) used by chicken;
+  Init ST_MEDIA_BROWSER_INIT RE was in progress — fields copied to
+  this+0x6c..0x1a8 (window/display params). Heavier dep tree.
+
+### VDEC recon results (libs pulled to analysis/video_decoding/vdec/)
+
+- `libapiVDEC.so` pulled + full utopia closure: **libapiDMX, libapiJPEG,
+  libdrvIPAUTH, libdrvSYS, libMsOS, liblinux** (54 .so in utopia_so.tgz).
+  NEEDED closure is tiny — app must link/load all 7 explicitly
+  (symbols resolve via global scope).
+- API surface: classic `MApi_VDEC_*` (Init/Play/GetNextDispFrame/
+  DisplayFrame/ReleaseFrame/SetEvent/DecCmd via ES buffer) +
+  `MApi_VDEC_EX_*` + `_MApi_VDEC_EX_V2_*` utopia-module variant
+  (RegisterToUtopia/Open/IOctl). ~803 EX symbols — full modern VPU.
+- Headers: `analysis/sdk/mstar-mboot/MstarCore/bsp/napoli/include/`
+  apiVDEC.h + apiVDEC_EX.h + apiVDEC_EX_v2.h (SDK dir is "Napoli_tvos",
+  closest BSP to m7322).
+- `VDEC_InitParam`: codec type + SysCfg (FW binary addr, code buf,
+  frame buf, bitstream buf, drv proc buf — all MS_PHYADDR) +
+  VideoInfo + scaling. Output `VDEC_DispFrame` = phys luma/chroma
+  addrs + pitch/w/h.
+- Strings reveal: `CAP_SUPPORT_ALLOCATOR` +
+  `E_VDEC_EX_USER_CMD_SET_ALLOCATOR_BUFFER_CONTROL` → lib can
+  auto-allocate frame buffers (CMA); `CAP_ALWAYS_OPTEE_LOAD_FW` +
+  "Load VDEC f/w code in Secure/Normal World" → FW loaded via
+  OP-TEE (already initialized by stock boot) or normal world.
+  `MApi_VDEC_EnableESBuffMalloc` → lib can malloc ES buffer itself.
+- Memory: `MsOS_AllocateMemory`/`MMA_*` in libMsOS.so provide
+  physically-contiguous alloc (mma_alloc_internal, buf_tag).
+- Kernel side: `/dev/h264` (char 174) exists; `/proc/utopia_mdb/vdec`
+  empty until driver active; devicetree `Mstar-utopia2k-str/vdec`.
+- No sample app source in SDK tree (only static libapiVDEC*.a per BSP).
+
+### Implementation plan (next)
+1. `tools/vdecprobe/vdecprobe.c`: link the 7 libs, call
+   MsOS/MMA init if needed, MApi_VDEC_Init(H264, minimal bufs),
+   feed Annex-B .h264 ES via ES buffer or DecCmd, poll
+   GetNextDispFrame → print frame info (decode-only proof first,
+   display via GOP/DirectFB after).
+2. Staged: decode-only → frames to /dev/null; then display.
+
+### vdecprobe progress (tools/vdecprobe/, build.sh = audhw soft-float pattern)
+
+WORKING on TV (stock, our own process — no system attach):
+- `MsOS_Init()` then `UtopiaInit()` -> 0x34 OK (order matters:
+  MsOS first, else SHM assert). Registers all utopia modules.
+- `MApi_VDEC_EX_GetLibVer/GetInfo` OK.
+- `MApi_VDEC_EX_GetFreeStream(&sid,8,MAIN,H264)` -> E_VDEC_EX_OK(1),
+  sid.u32Id allocated (0x1014141/0x2024242 pattern).
+- `MApi_VDEC_EX_Init` = thin wrapper -> `UtopiaIoctl(inst,1,{&res,sid,&param})`.
+  ALL real work is KERNEL-side (utopia built into kernel, /proc/utopia_mdb/*).
+- Init with zeroed SysConfig -> E_VDEC_EX_FAIL (kernel rejects: needs
+  real physically-contiguous buffers).
+
+BLOCKER: physically-contiguous buffer allocation for VDEC_EX_SysCfg
+(FW binary, code buf, frame buf, bitstream buf, drv proc buf — MS_PHYADDR).
+- `MsOS_AllocateMemory(size,id)`: id is NOT a plain pool index —
+  high16 must be magic 0x7654, low16 = pool index (<=71 uses
+  mstar_mspace pools, 0xffff -> plain malloc). Valid pool indices
+  unknown; -1 rejected ("Invalid ID").
+- `PT_MsOS_AllocateMemory` (libmmsdk_porting) = plain malloc — NOT
+  contiguous; real buffers come from `PT_MMAP_GetBuffer` (C++ MMAPInfo,
+  heavy dep chain — not usable directly).
+- `liblinux.so` exports CMA pool API: `MApi_CMA_Pool_Init(struct*)`
+  (opens /dev/cmapool, ioctl 0xc0285000, struct {id@0,flags@24}->
+  info@28+), `MApi_CMA_Pool_GetMem/PutMem/Release`,
+  `CMA_Pool_CMA_Mmap_User_VA_Page`, `CMA_Pool_Get_Info_From_PA`.
+  Struct layout NOT yet RE'd — next step.
+- `/dev/mma`, `/dev/cmapool`, `/dev/ion`, `/dev/miomap` all exist.
+- audhw precedent: hardcoded phys addrs via /dev/mem mmap worked for
+  audio — possible fallback for VDEC (find free region, risky).
+- `libvdplayer.so` (in libmmsdk chain) is the reference consumer:
+  GetFreeStream(pInfo=sid8B,size=8,stream,codec) then Init(sid,param)
+  with buffers allocated upstream via PT_MMAP (VAs -> MsOS_VA2PA).
+- VDEC FW: likely kernel-resident (KERN_MODE build); eFWSourceType
+  NONE may be correct once buffers are real. dram.dat string in
+  libvdplayer = probably config not FW.
+- libapiVDEC has internal `_VDEC_EX_Allocator_*`/`NdecAllocator` —
+  carves provided big buffers per-codec; doesn't replace SysConfig.
+
+## 2026-12-02 — mmap.ini BREAKTHROUGH + FW/BBU blocker
+
+### mmap.ini physical addresses WORK
+`/config/mmap.ini` (pulled to /tmp/mmap.ini) gives fixed PAs for all MMAP
+regions. VDEC-relevant:
+- E_MMAP_ID_VDEC_CPU:        ADR 0x087C0000 LEN 0x0300000  (Code buf, 3MB)
+- E_MMAP_ID_VDEC_SHARE_MEM:  ADR 0x08AC0000 LEN 0x00060000  (384KB)
+- E_MMAP_ID_VDEC_BITSTREAM:  ADR 0x08C00000 LEN 0x1000000  (16MB)
+- E_MMAP_ID_VDEC_FRAMEBUFFER:ADR 0x09C00000 LEN 0x0AC00000  (~172MB)
+- (SD variants share same ADRs; VDPLAYER_* bufs at 0x5D40000+)
+
+`vdecprobe` fills `VDEC_EX_SysCfg` (apiVDEC_EX.h ~L930-964, all MS_PHYADDR):
+u32FWBinaryAddr/Size, u32CodeBufAddr/Size, u32FrameBufAddr/Size,
+u32BitstreamBufAddr/Size, u32DrvProcBufAddr/Size,
+u32VlcBinarySrcAddr/u32VlcTabBinarySize, eDbgMsgLevel, eFWSourceType.
+With these PAs -> `VDEC_EX_Init(mmap) -> 0x0` SUCCESS. Kernel log
+confirms: `FB addr=0x09C00000 size=0x0AC00000`, `BS addr=0x08C00000
+size=0x01000000`, `PB addr=0x08AC0000 size=0x00060000`,
+`Code addr=0x87c0000 size=0x300000`. FW load attempted via OP-TEE
+(`CAP_ALWAYS_OPTEE_LOAD_FW`, log `[VDEC][TEE/OPTEE]_VPU_EX_InitAll,
+TEE_type=2`).
+
+### CURRENT BLOCKER: "no valid bbu id" / "Task create fail"
+Two failure modes depending on `eSrcMode`:
+- `E_VDEC_EX_SRC_MODE_DTV` (0): kernel reaches GetBBUId ->
+  `HAL_VPU_EX_SetShareInfoAddr: set PA ShareInfoAddr[N]=0xffffffff`
+  -> `HAL_HVD_EX_GetBBUId ... ret=0xffffffff` ->
+  `MDrv_HVD_EX_Init: driver init failed due to no valid bbu id`
+  -> Play/PushDecQ return 0x8, FrameCnt=0 ErrCode=0x1000002.
+- `E_VDEC_EX_SRC_MODE_FILE` (2): gets FURTHER — kernel prints
+  `Load VDEC f/w code in Normal World` then `[VPU][ERR]_VPU_EX_InitAll`
+  -> `[HVD][ERR]_HVD_EX_SetRegCPU` -> `Task create fail!` ->
+  FreeBBUId cleanup. FW load in Normal World fails (u32FWBinaryAddr=0).
+
+### Kernel RE findings (utpa2k.ko)
+- `/dev/h264` (char 174,0) = the utopia VDEC device = V2 API path
+  (`MApi_VDEC_EX_V2_Open/IOctl/RegisterToUtopia`, apiVDEC_EX_v2.h).
+- `MDrv_HVD_EX_Init` (0x34905c): loop over decoder slots; for slots
+  with type==2 && flag==1 calls `HAL_VPU_EX_GetSHMAddr`->
+  `HAL_VPU_EX_SetShareInfoAddr(idx,shm)`. GetSHMAddr returns ctx+0xbd
+  if flag ctx+0xc5 — set by InitShareMem path, NOT by MDrv_HVD_EX_Init.
+- `MDrv_HVD_EX_InitShareMem` (0x34a9f0) -> `HAL_HVD_EX_InitShareMem`
+  (0x35d420, 0x7c4) — called during task create (SetRegCPU path).
+- `HAL_HVD_EX_GetBBUId` (0x35b25c) -> `HAL_VPU_EX_GetBBUId` (0x36819c):
+  reads BBU id — needs sharemem/VPU state initialized by FW.
+- `HAL_VPU_EX_LoadCode` (0x365414): copies FW blob, validates
+  `blob[6]==0x52`. FW src comes from param struct {src@0,dst@4,sz@8,?@12}.
+- VDEC FW is compiled from proprietary `controller.h` —
+  `.vdecfw_version` section in libapiVDEC.so says
+  `MD5 (controller.h) = f73ae70b55df5647380218d3c75a7f99`.
+  controller.h NOT in our SDK tree. FW bytes likely embedded in
+  libapiVDEC.so `.rodata` (0x10c820 = ~1.1MB, high-entropy) OR in
+  OP-TEE (secure world, TEE_type=2 path).
+
+### vdplayer (stock consumer) notes
+- `libvdplayer.so` is the ONLY local lib calling `MApi_VDEC_EX_Init`
+  (verified via objdump -T). Uses V1 API only (no V2 symbols).
+- Init call site ~0x4358e394: SysConfig fields populated from object
+  `[r5+0x324]+0x30..0x44` (addr/size pairs) — buffers allocated by
+  mmsdk caller chain, NOT hardcoded. FW addr likely one of these or
+  left 0 if OP-TEE provides FW.
+- `MApi_VDEC_EX_Init` (libapiVDEC 0x41e85458) = pure passthrough:
+  `UtopiaIoctl(fd,1,{&res,sid,&param})`. No FW auto-fill.
+- `MApi_VDEC_EX_PreSetControl`/`SystemPreSetControl` wrap cmd+param
+  into stack struct -> UtopiaIoctl. Our PreSetControl(0x2302
+  SET_SHAREMEMORY_BASE, 0x08AC0000) returned 0x1 (kernel rejected —
+  probably needs V2 handler path or different arg semantics).
+
+### Next steps
+1. Find VPU FW bytes: scan libapiVDEC.so .rodata for FW blob (byte[6]
+   ==0x52 header), OR check OP-TEE/armfw partitions, OR extract from
+   a stock vdplayer run (dump u32FWBinaryAddr via gdb on OUR process
+   only — NEVER attach to tvos/chicken!).
+2. Try SRC_MODE_FILE + valid u32FWBinaryAddr/Size.
+3. If FW is OP-TEE-provided, the FILE-mode failure may be missing
+   sharemem registration — RE `MApi_VDEC_EX_V2_Open` flow or the
+   `_VDEC_EX_USER_CMD_SET_SHAREMEMORY_BASE` (0x2302) proper usage.
+4. Once Init truly succeeds (Play/PushDecQ OK, FrameCnt>0): feed
+   Annex-B h264 to ES buffer PA 0x8c00000 via DecCmd, GetNextDispFrame
+   -> phys luma/chroma -> GOP/DirectFB display path.
+
+### SAFETY (reinforced)
+- NEVER gdbserver-attach to tvos/chicken/svcmgr — froze tvos, caused
+  MBOOT loop + MPOOL env revert. Only attach to processes we launch.
+- Cold boot requires REAL unplug ~10s; warm boot loops MBOOT.
+- MPOOL env backups: partial_partition must be ON (fixed 2026-12-02,
+  see UNBRICK.md Incident 4).
+
+## 2026-12-02 (suite) — SHAREMEM FIXED, now at buffer allocation
+
+### SHAREMEMORY_BASE command = 0x2303 (NOT 0x2302!)
+Correct enum (apiVDEC_EX.h ~L760): PRESET_CONTROL_BASE=0x2300,
+0x2301=HVD_ONE_PENDING_BUFFER_MODE, 0x2302=MVD_HWBUFFER_REMAPPING_MODE,
+**0x2303=SET_SHAREMEMORY_BASE**, 0x2304=HVD_COL_BBU_MODE.
+GET block: GET_SHAREMEMORY_BASE=0x1011 (GET_CONTROL_BASE=0x1000).
+`MApi_VDEC_EX_PreSetControl(sid, 0x2303, 0x08AC0000)` -> ret 0x1 (OK),
+must be called BEFORE task creation ([ctx+3]==0 && [ctx+12]==0).
+Kernel handler 0x323d10 -> `MDrv_MVD_SetShareMemoryBase` ->
+`HAL_VPU_EX_REE_SetSHMBaseAddr` writes ctx+0xbd, `EnableSecurityMode`
+sets ctx+0xc5. This FIXED the "no valid bbu id" / ShareInfoAddr=0xffffffff.
+
+### NEW BLOCKER: NdecAllocator "no preset buffer" for BS_BASE
+After sharemem fix, `MApi_VDEC_EX_V2_Init` (kernel) runs buffer alloc:
+`BS_BASE TotalBuf(0,0) Ask(0x8c00000,0x1000000) MallocBuffer` ->
+SearchMB finds region -> SearchSB -> `GetSubBlock failed` ->
+`Alloc Bitstream Buffer Fail`. DrvProcBuf=0 gives `szSize==0` instead.
+BitstreamBuf IS required but the NdecAllocator preset-buffer list is
+EMPTY — it is populated by USERSPACE `MApi_VDEC_EX_V2_Init`
+(libapiVDEC.so 0x41e865e0, 0x4150 bytes) which calls
+`_VDEC_EX_NdecAllocator_GetRegisterBufferInfo`, `_VDEC_EX_SetMaxCMASize`,
+`MDrv_HVD_EX_PreSetDynamicCMA` etc. BEFORE the kernel ioctl.
+**V1 `MApi_VDEC_EX_Init` (0x41e85458) is a THIN ioctl passthrough that
+skips ALL userspace allocator/CMA setup** -> kernel has no preset buffers.
+FIX DIRECTION: call `MApi_VDEC_EX_V2_Init` (full setup) instead of V1 Init.
+Its signature is undocumented — r0=ptr to struct, [r0+4]=index/codec
+(used as stride into 0x2248-byte per-stream table). Internal caller at
+0x41e943bc (inside/near `_MApi_VDEC_EX_V2_SetPowerState` 0x41e93e4c)
+marshals a full V2_InitParam on stack then calls V2_Init@plt — that
+wrapper is the model to RE for the public signature.
+Also present: `MApi_VDEC_Init` (non-EX, old API), `VDEC_EXRegisterToUtopia`
+(0x41e94a44 — registers module+resource, probably done by UtopiaInit).
+SysConfig buffer addrs verified correct vs kernel log (BS/FB/Code/PB all
+logged with our PAs). VideoInfo filled (FILE,1920x1080,30/1,u16NumSizes=1).
+VDPLAYER_* regions in mmap.ini (bitstream 0x5D40000 etc) are for the
+vdplayer APP's own ES buffers, separate from VDEC internal buffers.
+
+## 2026-12-02 (fin) — DrvProcBuf required + V2_Init signature RE
+
+### DrvProcBuf (PB) is REQUIRED
+Kernel warning: `E_VDEC_EX_SRC_MODE_FILE u32DrvProcBufSize == 0,
+bbu table may be overwrite by es data !!!` — DrvProcBuf holds the BBU
+table. Correct value = VDEC_SHARE_MEM region 0x8AC0000/0x60000 (only
+candidate in mmap.ini; no dedicated DRVPROC region). With
+DrvProc=0x8AC0000/0x60000 + BS=0x8C00000/0x1000000 + FB=0x9C00000/0xAC00000
++ Code=0x87C0000/0x300000 all logged "In:" correctly, alloc still fails
+at BS_BASE sub-block: `GetSubBlock failed`, `Used Allocators:2,
+Used Blocks:5` (FB/PB DID allocate — only BS sub-block fails).
+
+### BS_BASE "no preset buffer" root cause hypothesis
+`_VDEC_EX_NdecAllocator_RegisterBufferInfoByInitParm` (kernel) reads
+InitParam SysConfig fields [r1+24/28]=Bitstream,[r1+32/36]=DrvProc and
+calls `_VDEC_EX_NdecAllocator_PreSetBufferInfo` with a type flag
+(0x100/0x101/0x102 selected by r2&0xff00). Our buffers ARE received
+("In: BS addr=...") but BS_BASE(0x100) finds no usable preset buffer —
+possibly the bitstream buffer needs a specific size class, alignment,
+or the buffer-type flag doesn't match mono H264. OR the preset list is
+populated by USERSPACE `MApi_VDEC_EX_V2_Init` (0x41e865e0) which calls
+`_VDEC_EX_NdecAllocator_GetRegisterBufferInfo`/`_VDEC_EX_SetMaxCMASize`/
+`MDrv_HVD_EX_PreSetDynamicCMA` before kernel ioctl — V1 Init skips this.
+
+### V2_Init signature NOT (sid*,param*)
+Calling `MApi_VDEC_EX_V2_Init(&sid,&ip)` -> ret 0x5, "all vpu free
+streams are occupied / No available stream" (consumed/failed differently).
+r0 = ptr to struct, [r0+4]=codec/stream index (stride 0x2248=8776 into
+per-stream table). Internal caller at 0x41e943bc (inside
+`_MApi_VDEC_EX_V2_SetPowerState` 0x41e93e4c, huge fn) marshals a full
+V2_InitParam on stack (sp+0x28..0x79 = SysConfig fields) then calls
+V2_Init@plt with r0=ctxptr(computed lr+r8+6), r1=paramstack, r2=?.
+NEXT: RE that wrapper's entry signature OR find public V2 API doc.
+Probe restored to V1 MApi_VDEC_EX_Init.
+
+## 2026-12-02 (approfondissement allocateur) — analyse PreSetBufferInfo
+
+### Confirmed correct
+- Codec=11 = E_VDEC_EX_CODEC_TYPE_H264 (enum NONE=0..H264=11). u32Version=0.
+- SysConfig buffer offsets verified: kernel RegisterBufferInfoByInitParm
+  reads [SysCfg+24]=BitstreamAddr,[+28]=size,[+32]=DrvProcAddr,[+36]=size
+  -> calls _VDEC_EX_NdecAllocator_PreSetBufferInfo(idx, {type,addr,size,x}, flag).
+- PreSetBufferInfo (kernel 0x2fb7d8): buffer-info = {u32 type@0, u32 addr@4,
+  u32 size@8, u32 ?@12}. type low-byte selects slot (type-1), bits[8:15]
+  = sub-index; slot table at global+0x2b848+idx*0x30. Types seen:
+  0,1,2,3,0x100(BS_BASE),0x101,0x102. Registers addr/size into slot,
+  sets used-bitmask (mostly 0 for these types -> separate tracking).
+- mmap.ini memory map confirmed: VDEC_BITSTREAM 0x8C00000/16MB align
+  0x100000 is the correct dedicated region (NOT VDPLAYER_BITSTREAM
+  0x5D40000 which is the app's own ES buffer).
+
+### BS_BASE alloc still fails with all buffers registered
+Log: `FindNextBuffer: no preset buffer can be used for BS_BASE(0x100)`
+then `TotalBuf(0,0) Ask(0x8c00000,0x1000000)` -> SearchMB finds region ->
+SearchSB -> `GetSubBlock MallocStart failed`. FB/PB allocated OK
+(`Used Allocators:2, Used Blocks:5`) — ONLY the BS sub-block fails.
+codecMax=0x1000000 = exactly our 16MB. So the buffer IS found but the
+sub-block carver rejects it — likely an alignment/granularity or
+buffer-class constraint in GetSubBlock/MallocStart (functions stripped,
+in .text.unlikely near FindNextBuffer 0x5fc).
+
+### V2_Init signature (internal, for reference)
+`MApi_VDEC_EX_V2_Init(r0, r1)` : r0 = ptr to {u32, u32 packed} where
+packed>>24 = stream index (0..15, checked <=0xf); r1 = VDEC_EX_V2_InitParam*
+(reads SysConfig/VideoInfo at +4..+64). This is the Open/Ioctl-path init,
+NOT the V1 path. Public V2 API = VDEC_EX_V2_Open(&inst,&attr) +
+VDEC_EX_V2_IOctl(inst,cmd,args) — heavy instance model.
+
+### NEXT HYPOTHESES (ordered)
+1. GetSubBlock needs the BS buffer split into fixed sub-blocks — maybe
+   BitstreamBufSize must be a multiple of a granularity, or the buffer
+   must be registered as MULTIPLE preset buffers. Try sizes: 0x800000,
+   0x2000000, or check if VDPLAYER_BITSTREAM region works.
+2. `EnableDynaScale`/InitParam flags may switch BS to CMA-alloc mode
+   (log shows CMA=0, bAlloc=1, bDyn=1) — maybe need bDyn=0 or a flag.
+3. Deep-RE GetSubBlock/MallocStart in .text.unlikely (near 0x5fc) to
+   find exact constraint.
+4. FW binary (u32FWBinaryAddr) is the NEXT blocker after buffers —
+   kernel wants a blob with blob[6]==0x52; not yet located.
+
+## 2026-12-02 (alloc MMA/CMA RE) — MsOS_MMA_Alloc signature
+
+### Buffer allocation APIs found (liblinux.so / libMsOS.so, identical)
+- `MsOS_MMA_Alloc(attr16*, name*, out{u32 addr,u32 size})` ->
+  mma_alloc_internal(attr16, name, secflag=0, &handle). attr = 16-byte
+  struct copied verbatim; out receives {addr,size} via strd. Uses
+  /dev/mma (mma_alloc/mma_export_globalname/mma_free). Sec variant
+  MsOS_MMA_Sec_Alloc uses secflag=1.
+- `MApi_CMA_Pool_Init/GetMem/PutMem/Release` (weak) + 
+  `CMA_Pool_CMA_Heap_Get_User_VA`, `CMA_Pool_Get_Info_From_PA` — pool
+  based CMA alloc, ioctl /dev/cmapool. Struct not yet RE'd.
+- NO callers of MMA_Alloc inside libapiVDEC/libapiDMX — vdplayer gets
+  buffers from the MMSDK/framework layer (object [r5+0x324]), not VDEC lib.
+
+### vdplayer Init sequence (from libvdplayer disasm @4358e1e4-4358e394)
+1. MApi_VDEC_EX_SystemPreSetControl(0x2202=VPU_SECURITY_MODE, &struct)
+2. MApi_VDEC_EX_SetControl(sid, cmd=20/0x14, &param)
+3. MApi_VDEC_EX_Init(sid, InitParam) — InitParam buffers = VA2PA of
+   framework-allocated objects ([r5+0x324]+0x30..0x68), NOT raw mmap.ini
+   addresses. So stock uses framework CMA buffers whose PAs happen to
+   live in the same physical regions.
+
+### Working hypothesis for BS_BASE failure
+NdecAllocator "preset buffer" likely requires the buffer to be allocated
+through the kernel CMA/mma path (so it carries heap/MIU metadata the
+sub-block carver checks), not just a bare physical address. Raw mmap.ini
+PAs parse OK ("In: BS addr=...") but GetSubBlock/MallocStart rejects
+them. NEXT: RE the 16-byte MMA attr struct (find a caller in MMSDK libs
+or kernel mma_alloc ioctl) then MMA_Alloc the bitstream buffer and pass
+its PA. Alternatively RE MApi_CMA_Pool_GetMem which is the dedicated
+video-buffer pool API.
+
+## 2026-12-02 (kernel alloc flow decoded) — buffers ARE registered
+
+### PT_MMAP_GetBuffer (libmmsdk_porting.so 0x460f7a50)
+Just a name->buffer-info lookup over a table populated by
+PT_MMAP_Initialize (parses mmap.ini). Returns {PA,size,...} records.
+NO kernel registration — confirms our raw mmap.ini PAs are the correct
+values; stock uses the SAME physical regions via this lookup + VA2PA.
+
+### Kernel MApi_VDEC_EX_V2_Init (utpa2k.ko 0x316f48) buffer registration
+At 0x318288-0x3182b8 it calls _VDEC_EX_NdecAllocator_RegisterBufferInfoByInitParm TWICE:
+- call1: r0=idx(stream u8), r1=r9(SysCfg), r2=0      -> registers DrvProcBuf
+- call2: r0=idx, r1=r9, r2=0x100                     -> registers BitstreamBuf
+Each checks ret==1 else branches to alt path (3184b0/318470).
+RegisterBufferInfoByInitParm reads SysCfg[+24/28]=Bitstream,[+32/36]=DrvProc
+and calls PreSetBufferInfo storing {type,addr,size} into per-allocator slot
+table (global+0x2b848+idx*0x30, types 0/0x100/0x101/0x102).
+
+### The paradox
+Bitstream buffer IS registered (class 0x100) yet BS_BASE alloc logs
+`FindNextBuffer: no preset buffer can be used for BS_BASE(0x100)` and
+`TotalBuf(0,0)`. "Used Allocators:2" suggests TWO NdecAllocator instances —
+preset buffers may land in allocator[A] while BS_BASE alloc runs in
+allocator[B] (HVD vs MVD split, or per-codec). OR the AllocTask has a
+separate buffer table not sharing the preset registrations.
+NEXT: trace which allocator index each path uses (r0=idx at register vs
+the alloc task's allocator), and whether SrcMode/codec selects a different
+allocator instance. The alloc runs async in _VDEC_EX_AllocTask — its
+allocator context may be initialized separately and NOT inherit presets.
+
+## RESUME POINT (pause VDEC direct — a reprendre plus tard)
+
+### Etat d'avancement
+- tools/vdecprobe/vdecprobe.c + build.sh: MsOS_Init->UtopiaInit->
+  GetFreeStream->PreSetControl(0x2303 SHAREMEM_BASE=0x8AC0000)->
+  MApi_VDEC_EX_Init(mmap.ini PAs)->Play->PushDecQ->GetFrameCnt.
+- Init retourne 0x0 (kernel parse tous les buffers) mais Play/PushDecQ=0x8,
+  FrameCnt=0 ErrCode=0x1000002.
+
+### Config SysConfig qui marche (kernel "In:" log)
+Code=0x87C0000/0x300000 (VDEC_CPU), Frame=0x9C00000/0xAC00000
+(VDEC_FRAMEBUFFER), Bitstream=0x8C00000/0x1000000 (VDEC_BITSTREAM),
+DrvProc=0x8AC0000/0x60000 (VDEC_SHARE_MEM), FWBinary=0,
+eFWSourceType=FLASH. VideoInfo: FILE,1920x1080,30/1,NumSizes=1,
+eCodecType=H264(11),u32Version=0.
+PreSetControl SHAREMEMORY_BASE=0x2303 (PAS 0x2302), param=0x8AC0000,
+avant Init. DrvProcBuf OBLIGATOIRE (BBU table).
+
+### Blocker exact
+kernel [NDec][ALLOC] BS_BASE: FindNextBuffer "no preset buffer for
+BS_BASE(0x100)", TotalBuf(0,0), SearchMB OK, SearchSB->GetSubBlock
+MallocStart failed. FB/PB allouent OK (Used Allocators:2 Blocks:5).
+Buffers ENREGISTRES via RegisterBufferInfoByInitParm(idx,SysCfg,0x100/0x0)
+mais FindNextBuffer ne les matche pas -> suspicion instance d'allocateur
+(2 instances, AllocTask async contexte separe).
+
+### Fonctions kernel clefs (utpa2k.ko)
+- MApi_VDEC_EX_V2_Init 0x316f48 (le vrai init, V1 Init=thin wrapper)
+- RegisterBufferInfoByInitParm .text.unlikely 0x4bc (lit SysCfg+24/28 BS,
+  +32/36 PB -> PreSetBufferInfo 0x2fb7d8, slot table global+0x2b848)
+- FindNextBuffer .text.unlikely 0x5fc (matche preset buffers 12B entries)
+- PreSetBufferInfo 0x2fb7d8, alloc log tag "MApi_VDEC_EX_V2_Init"~31560
+- disasm: /tmp/utpa2k_dis.txt (54MB), /tmp/vdplayer_dis.txt (8.3MB)
+
+### Userspace clefs (libapiVDEC.so)
+- MApi_VDEC_EX_Init 0x41e85458 = thin UtopiaIoctl passthrough (SAUTE le
+  setup CMA/buffer userspace)
+- MApi_VDEC_EX_V2_Init 0x41e865e0 (0x4150B) = vrai setup, signature
+  (r0={u32,packedIdx}, r1=VDEC_EX_V2_InitParam*) — PAS (sid*,param*)
+- VDEC_EX_V2_Open/Ioctl = API publique instance (header apiVDEC_EX_v2.h)
+- VDEC_EXRegisterToUtopia 0x41e94a44 (UtopiaModuleCreate(26)+ResourceReg)
+- FW VPU: .vdecfw_version="MD5(controller.h)=f73ae70b..." proprietary,
+  PAS dans .ko ni libs trouve; LoadCode verifie blob[6]==0x52; TEE_type=2
+  -> possiblement OP-TEE. PROCHAIN BLOCAGE apres buffers.
+
+### Headers SDK
+analysis/sdk/mstar-mboot/MstarCore/bsp/napoli/include/apiVDEC_EX.h,
+apiVDEC_EX_v2.h (V2_Open@1312,InitParam@~1145).
+
+### Alloc APIs (si buffers doivent etre CMA/MMA)
+MsOS_MMA_Alloc(attr16,name,&{addr,size}) liblinux.so 0x41d28068 ->
+mma_alloc_internal (attr16 non RE). MApi_CMA_Pool_* /dev/cmapool.
+PT_MMAP_GetBuffer=lookup mmap.ini (libmmsdk_porting.so 0x460f7a50).
+
+## SESSION 2025-12-02 — VPU FIRMWARE = nouveau blocker (buffers+streams OK)
+
+### Ce qui est RESOLU
+- **Stream leak**: les runs vdecprobe successifs leakaient les streams VPU
+  ("all vpu free streams are occupied"). Fix = REBOOT TV (rmmod utpa2k
+  impossible: kdrv_xc display driver en depend). vdecprobe appelle maintenant
+  MApi_VDEC_EX_Exit sur tous les chemins (Init fail inclus) -> plus de leak.
+  Kernel cleanup Init-fail libere aussi proprement (FreeBBUId/NdecAllocator).
+- **GetFreeStream OK** apres reboot: ->0x1 sid.id=0x4040/0x1014141.
+  PreSetControl(0x2303 SHAREMEM_BASE=0x8AC0000) ->0x1 OK.
+- **Buffers CONFIRMES corrects**: /config/mmap.ini VDEC regions == mes PAs:
+  VDEC_CPU 0x87C0000/0x300000, SHARE_MEM 0x8AC0000/0x60000,
+  BITSTREAM 0x8C00000/0x1000000, FRAMEBUFFER 0x9C00000/0xAC00000.
+  NdecAllocator alloue/libere proprement (Allocators:2 Blocks:5->0).
+  -> Le "BS_BASE MallocStart failed" d'avant etait un FAUX symptome:
+     Init echouait au stream-check AVANT d'atteindre l'alloc buffer.
+- **vdecprobe.c corrige**: E_VDEC_EX_OK=1 (etait teste !=0 = inverse),
+  +FireDecCmd, +Exit cleanup, +args FW source (argv[2]=type,[3]=addr,[4]=size).
+
+### NOUVEAU BLOCKER: VPU firmware load
+Init va TOUT LE setup buffer puis echoue a:
+  [VPU] 1520 Load VDEC f/w code in Normal World
+  [VPU][ERR] 1524 HAL_VPU_EX_LoadCode fail!
+  [HVD][ERR] Task create fail! -> MApi_VDEC_EX_Init,29012 -> ret 0(FAIL)
+
+- TEE_type=2 = OP-TEE "Normal World"/REE path. Device: tee_mode=optee,
+  SECURITY=ON, cmdline LX_MEM/LX_MEM2 reserves. bSecureModeEnable=0.
+- FW source experiments (SysConfig.eFWSourceType):
+    FLASH(2): FW(type:2 addr=0 size=0) -> LoadCode fail (lit flash, pas de blob)
+    NONE(0):  skip load -> CheckEsReaderSupport fail (VPU pas vraiment lance)
+    DRAM(1):  necessite u32FWBinaryAddr+Size = blob FW en DRAM
+- LoadCode (kernel 0x365414): arg+16=FW src type; verifie blob[6]==0x52 ('R').
+- FW VPU PAS un fichier: embarque dans utpa2k.ko (.rodata 1.4MB/.data 1.2MB,
+  section .vdecfw_version=string seulement) OU lu d'une partition flash.
+- Chemin Normal World ouvre un device (strncpy LC131) -> GetCapability -> LoadCode.
+  Device name non extrait (rodata). _VPU_EX_REE_SendMBXMsg = mailbox REE<->TEE.
+
+### Fonctions kernel FW cles
+- HAL_VPU_EX_LoadCode 0x365414 (check blob[6]==0x52, copie src->dest VPU)
+- HAL_VPU_EX_Init 0x365d90 (contexte InitAll inline, TEE_type branch)
+- _VPU_EX_REE_SendMBXMsg 0x364a44 (mailbox REE->OP-TEE)
+- HAL_VPU_EX_EnableSecurityMode / MDrv_MVD_EnableVPUSecurityMode (mode secure)
+- MDrv_HVD_EX_SetVPUSecureMode, _VDEC_EX_IsSecureModeEnable
+- strings .ko: set MVD3_FW_{IAP,DP,MV,SLQ}_BUF_ADR, /dev/mma, .vdecfw_version
+
+### API legacy alternative (Meme mur FW probable)
+libapiVDEC.so a AUSSI MApi_VDEC_* (non-EX, /dev/h264 legacy): Init/Play/
+PushDecQ/GetNextDispFrame/ReleaseFrame/GetFwVersion. Memes champs
+u32FWBinaryAddr/eFWSourceType dans VDEC_InitParam -> meme exigence FW.
+/device nodes: /dev/h264(174), /dev/m4vd(139), /dev/mediacodec(244),
+/dev/fw(246), /dev/mma, /dev/ion, /dev/miu, /dev/malloc.
+
+### PISTES restantes (par cout)
+1. DRAM source: extraire blob FW du .ko (.rodata/.data) -> charger a PA
+   connu -> eFWSourceType=DRAM. Incertain (format/chiffrement FW).
+2. OP-TEE client: TEEC invoke pour charger FW via TA secure. Très complexe.
+3. Legacy /dev/h264 MApi_VDEC_Init: tester si FW path differe.
+4. Software decode (libavcodec) -> GOP display: prouve display, pas VPU.
+5. V2 API (Open/IOctl) via utopia instance: gererait peut-etre FW différemment.
+
+## SESSION 2025-12-02 (suite) — OP-TEE VDEC TA cartographie
+
+### Decouverte majeure: VDEC a une TA OP-TEE dediee
+- `.ko` symbols: `vdec_uuid`@.data+0xbf680, `vdec_session`,
+  `preset_vdec_session`, `mstar_vdec_teec_ctx`,
+  `_MApi_VDEC_EX_V2_Send_OPTEE_CMD`@0x2ff254.
+- **TA UUID = `61328cc8-8df1-4821-8901-761bb2b9115c`** (.ko .data).
+- `Send_OPTEE_CMD(cmd,a1,a2)` -> `MDrv_SYS_TEEC_InvokeCmd(session,...)`.
+  Ouvre session paresseusement (InitializeContext+Open si flag clear).
+- OPTEE cmd IDs utilises par VDEC (call sites dans .ko):
+    Init: cmd1(0,0), cmd2(buf,0x38), cmd5(buf,8)
+    SetControl: cmd3(ptr,0x10)
+    PreSetControl: cmd=r5(buf,0x18) [secure init]
+    GetFreeStream: cmd0(buf,0x18) [si mode secure]
+- => le FW VPU est tres probablement charge/configure PAR LA TA.
+
+### Commandes PreSetControl decouvertes (dispatch .ko MApi_VDEC_EX_V2_PreSetControl 0x322ee8)
+- **0x2317** = `_VDEC_EX_NdecAllocator_PreSetBufferInfo` — enregistre UN
+  buffer preset. param = ptr->struct->sous-struct (pointeurs imbriques,
+  sous-struct[+4]=?, [+20]=?). tag BS_BASE=0x100. COMPLEXE a reproduire.
+- **0x2328** = VPU SECURITY MODE enable. param = ptr vers u32, low byte
+  =mode (1=TRUSTZONE). Chaine: EnableVPUSecurityMode->
+  HAL_VPU_EX_EnableSecurityMode(ecrit byte ctx+0xc5,ret 1)
+  ->SetVPUSecureMode(1)->GetTEEInfo->TEE_type:
+    type1=REE -> MDrv_MVD_REE_RegisterMBX+SetSHMBaseAddr
+    type2=OPTEE-> memset24 + Send_OPTEE_CMD (init session secure)
+- **0x2303** = SET_SHAREMEMORY_BASE (0x2300+3), param=PA bytes.
+- TEE_type: 1=REE mailbox, 2=OPTEE (notre device=2).
+
+### Resultat test 0x2328 (vdecprobe)
+- `PreSetControl(0x2328, &smode=1)` -> **0x1 OK** (accepte).
+- MAIS Init echoue alors a **BS_BASE alloc** (avant: passait jusqu'au FW).
+  dmesg: `CMA=0 bAlloc=1 bDyn=1`, `FindNextBuffer: no preset buffer for
+  BS_BASE(0x100)`, SearchMB ok, SearchSB->GetSubBlock MallocStart failed.
+- => **mode secure EXIGE buffers preset/non-dynamiques** (string .ko:
+  "secure mode can't support dynamic buffer"). Nos adresses mmap.ini ne
+  sont PAS en CMA -> rejetes. Il faut enregistrer les buffers via 0x2317
+  (ou allocation CMA via MApi_VDEC_EX_V2_Init userspace).
+- `bSecureModeEnable=0` dans IsTaskSecureMode (flag tache, pas VPU flag).
+
+### FW addr reveal
+- dmesg `In: FW addr=0x087C0000 size=0x00300000` = le CODE buffer EST
+  l'emplacement FW. eFWSourceType dit d'ou viennent les bytes:
+  FLASH=lit flash, DRAM=copy depuis u32FWBinaryAddr, NONE=deja present.
+- /dev/mem NE lit PAS 0x87C0000 ("Bad address") — region VDEC = carve-out
+  protege, pas System RAM (iomem: RAM=0x20200000+/0x37100000+).
+- mtdblock0-10 existent (SPI flash) mais /sys/class/mtd vide, /proc/mtd
+  vide — mapping partitions non resolu.
+
+### API V2 (voie propre, headers apiVDEC_EX_v2.h)
+- `VDEC_EX_V2_RegisterToUtopia(FUtopiaOpen)` @.so 0x41e94a44
+- `VDEC_EX_V2_Open(&inst,&attr)` W @0x41e94848 (attr=VerCtl{ver,size})
+- `VDEC_EX_V2_IOctl(inst,cmd,args)` @0x41e945e0
+- `VDEC_EX_V2_Close(inst)` @0x41e9499c
+- Cmds: GET_FREE_STREAM_ID=0, INIT=1, SET_CONTROL=2, GET_CONTROL=3,
+  PRE_SET_CONTROL=4, POST_SET_CONTROL=5.
+- `VDEC_EX_V2_IO_Param`={StreamID*,eUserCmd,param[8],pRet}.
+- `VDEC_EX_V2_InitParam` (napoli h ~1145): u32Version,eCodecType,
+  SysConfig(FW/Code/Frame/Bitstream/DrvProc addrs+sizes+eFWSourceType+
+  eDbgMsgLevel), VideoInfo, EnableDynaScale, bDisable*, stFBReduction.
+- userspace `MApi_VDEC_EX_V2_Init`@0x41e865e0 = vrai setup CMA
+  (PreSetDynamicCMA+GetRegisterBufferInfo+SetMaxCMASize) que V1 saute.
+- => V2_Open+IOCTL fait le setup complet (CMA+ preset + secure) = la
+  voie supportee. Stock utilise V1 mais framework fait les PreSetControl.
+
+### Residual
+- Implementer V2: Open->GetFreeStream->PreSetControl(buffer regs+secure)
+  ->IOCTL INIT->Play/PushDecQ. OU reproduire structs 0x2317.
+- TA VDEC = blob YCED signe, RE offline impossible; mais UUID+cmd IDs
+  connus -> TEEC invoke possible une fois protocole params compris.
+
+## 2026-12-03 — V2 probe run: Init avance mais BS_BASE = alloc CMA reel
+
+`tools/vdecprobe/v2probe.c` (V2 API) build+push+run sur TV:
+- `MsOS_Init->TRUE`, `UtopiaInit->0x34`.
+- **`MApi_VDEC_EX_V2_GetFreeStream(&sid,sizeof,E_VDEC_EX_V2_MAIN_STREAM,
+  E_VDEC_EX_V2_CODEC_TYPE_H264)` -> 0x1, sid.id=0x4040** (vrai stream).
+- `MApi_VDEC_EX_V2_Init(&sid,&ip)` fait TOUT le setup userspace:
+  NdecAllocator alloue events/tasks, `PreSetDynamicCMA 0x1`,
+  `TEEmode_type=2` (Normal World), VA-translate chaque buffer
+  (MS_PA2KSEG1 -> "return null va" pour tous, meme FW).
+- Init retourne 0x0 mais kernel echoue: `u8Idx:1`.
+
+### dmesg kernel (le vrai blocage)
+```
+[NDec][ALLOC][1] In: Codec=11 SrcMode=2 CMA=0 bAlloc=1 bDyn=1
+[NDec][ALLOC][1] FindNextBuffer: no preset buffer can be used for BS_BASE(0x100)
+BS_BASE TotalBuf(0,0) Ask(0x8c00000,0x1000000) MallocBuffer
+BS_BASE SearchMB(0x8c00000,0x1000000) Done      <- notre buffer TRouve
+BS_BASE SearchSB -> GetSubBlock -> MallocStart failed
+[ALLOC][ERR] Could not find allocatable bitstream buffer (mono=1)
+```
+=> le kernel TROUVE notre BS buffer (SearchMB Done) mais ne peut pas le
+"MallocStart" : les PAs mmap.ini ne sont PAS allouables par son
+allocateur (pas dans un pool gere). Il faut des buffers alloues via le
+vrai canal CMA/preset.
+
+### Tests d'allocation
+- `addr=0` partout -> "Get info error" (le driver n'auto-alloue PAS;
+  exige de vraies adresses). GetFreeStream a aussi fail ce run (streams
+  leak par segfault precedent -> reboot requis a chaque crash).
+- Scan `MsOS_AllocateMemory(16MB, 0x76540000|pid)` pid 0-95 -> **AUCUN
+  pool alloue 16MB contigu**. Les buffers VDEC ne viennent PAS du pool
+  MsOS generique.
+- `MsOS_InfoMemoryPool` : IDs 0x0-0x47 = "Un-used", 0x7654xxxx = "Invalid"
+  -> mauvais format d'ID pour ce call.
+
+### Decouverte cle : API CMA pool
+`libMsOS.so` exporte la vraie API d'alloc contigu:
+- `MApi_CMA_Pool_Init(struct*)`, `MApi_CMA_Pool_GetMem(struct*)`,
+  `MApi_CMA_Pool_PutMem`, `MApi_CMA_Pool_Release`,
+  `MApi_CMA_Pool_GetKernelCMAPooLUserVA`, `CMA_Pool_Get_Info_From_PA`,
+  `MApi_CMA_Pool_PA_in_pool_info`.
+- `MApi_CMA_Pool_GetMem(r0=poolInfoPtr)` : lit struct pool-info
+  (~28B: handle@0, size@8 ldrd, @16,@20, out@24), fait
+  `ioctl(fd, 0xc0205002, &req)`, ret 1=OK. Necessite un handle de pool
+  obtenu via Init/GetKernelCMAPooLUserVA.
+- `HAL_MVD_SetCMAInformation`/`SetMaxCMASize`/`SetCMAAllocateDone` +
+  `MDrv_HVD_EX_PreSetDynamicCMA` (appele par V2_Init) gerent la CMA cote
+  driver — `CMA=0` dans le log = pool CMA jamais initialisee avec memoire.
+
+### Ou on en est
+V2 GetFreeStream+Init fonctionnent jusqu'a l'allocation buffer. Reste:
+(1) allouer les 4 buffers via MApi_CMA_Pool_* (ou preset 0x2316/0x2317
+avec les bons tags 0x100-class) pour que MallocStart reussisse,
+(2) verifier que le FW se charge (TEEmode=2 Normal World -> LoadCode,
+ou OPTEE TA via cmd). Puis PushDecQ/GetNextDispFrame.
+
+## 2026-12-03 (suite) — MPool mapping + suspend/stream-leak gotchas
+
+### MsOS_MPool probe (v2probe)
+- `MsOS_MPool_Init()` -> OK, mais `MsOS_MPool_Get(&va,&pa,&sz,0)` retourne
+  TRUE avec sorties TOUTES A ZERO (56 iterations) -> la table de mapping
+  est vide dans ce process. Les carve-outs doivent etre enregistres via
+  `MsOS_MPool_Mapping(u8MiuSel, u32Offset, u32MapSize, bNonCache)` ou
+  `MsOS_MPool_Add_PA2VARange` AVANT que PA2KSEG1/MPool_Get marchent.
+- `MS_PA2KSEG1(0x87C0000...) return null va` (vu au V2_Init) = meme cause:
+  les PAs carve-out ne sont pas dans la map PA->VA du process.
+
+### GOTCHA: `reboot` via SSH = SUSPEND, pas cold boot
+- `tvctl.py reboot` a mis la TV en **suspend-to-RAM** (uart: "Start to
+  suspend Kernel", "Power Down", warm_boot_state=1). Les streams VPU
+  leakés SURVIVENT au STR -> GetFreeStream reste 0 apres wake.
+- **Wake depuis suspend**: WoL magic packet -> MAC `<MAC_ADDRESS>`
+  (confirme STATUS.md). Uptime preserve (STR). ~15-20s.
+- **Cold boot propre** (clear streams): `tvctl.py poweroff` (vrai power
+  off) PUIS WoL -> cold boot, kernel state reset. Uptime repart a 0.
+- Ne JAMAIS tester Init/GetFreeStream apres un simple wake STR: etat
+  kernel preserve = streams toujours leakés.
+
+## 2026-12-03 (fin) — Cold boot OK, streams libres, root-cause PA->VA
+
+- **Cold boot propre** (U-Boot `reset` depuis prompt, PAS `reboot` SSH
+  qui = suspend) -> `up 0 min`, `GetFreeStream -> 0x1 sid=0x4040` OK.
+- MPool_Get retourne zeros meme sur cold boot -> table vide, la voie
+  MPool_Get n'est pas le mecanisme.
+- **HYPOTHESE ROOT-CAUSE** : `MS_PA2KSEG1(0x87C0000) return null va`
+  (userspace V2_Init) = les PAs carve-out ne sont PAS dans la map
+  PA->KVA du process. Si PA2KSEG1 retournait une VA valide, le kernel
+  recevrait une vraie adresse buffer -> MallocStart pourrait reussir.
+  Fix probable: enregistrer les ranges PA->VA via
+  `MsOS_MPool_Add_PA2VARange`/`MsOS_MPool_Mapping(u8MiuSel,u32Offset,
+  u32MapSize,bNonCache)` AVANT Init. libMsOS exporte:
+  MsOS_MPool_Add_PA2VARange@0x43a09028, MPool_Mapping@0x43a080f8,
+  MPool_Mapping_Dynamic@0x43a084e0, MPool_PA2VA@HAL 0x43a14ca0.
+- A explorer: comment le stock (libmmsdk/MMAPInfo) appelle
+  MPool_Mapping/Add_PA2VARange pour les regions VDEC de mmap.ini,
+  et avec quels MIU/offset.

@@ -1,0 +1,117 @@
+# publish-allowlist.txt — explicit allowlist for the public repository.
+#
+# One fnmatch pattern per line, matched against repo-relative paths of
+# git-tracked files. ANY file not matching a pattern here is NEVER
+# published, even if it is not covered by .gitignore.github.
+# scripts/publish_rules.py DENY_PATTERNS take precedence over this list.
+#
+# Only our own sources, docs and synthetic artifacts belong here.
+
+# --- Top-level project docs (sanitized at publish time) ---
+findings.md
+STATUS.md
+CUSTOM_OS.md
+IDEA.md
+JAILBREAK_GOALS.md
+DEADEND-MISTAKE.md
+pyproject.toml
+
+# --- Operator WebUI package ---
+mstar_webui/*.py
+
+# --- Ghidra / analysis helper scripts ---
+scripts/*.py
+scripts/*.java
+scripts/*.js
+
+# --- Tests ---
+tests/*.py
+
+# --- Research tools: sources and scripts only ---
+tools/*.c
+tools/*.py
+tools/*.sh
+tools/tvsh
+tools/audhw/*.c
+tools/audhw/*.sh
+tools/audiotest/*.c
+tools/dfbtest/*.c
+tools/dfbtest/*.h
+tools/dfbtest/*.sh
+tools/dfbtest/Makefile
+tools/dfbtest/rotating_line/*.c
+tools/dfbtest/rotating_line/*.h
+tools/envfix/*.c
+tools/envfix/*.sh
+tools/evgrab/*.c
+tools/evinject/*.c
+tools/gstprobe/*.c
+tools/h3probe/*.c
+tools/irserv/*.c
+tools/mmbtest/*.c
+tools/mpgdec/*.c
+tools/phoneblock/*.c
+tools/phoneblock/*.sh
+tools/pnlshim/*.c
+tools/pnlshim/*.sh
+tools/secprobe/*.c
+tools/tvfac/*.cpp
+tools/tvfac/Makefile
+tools/tvfb/*.c
+tools/tvinput/*.c
+tools/tvsnap/*.c
+tools/tvtool/*.c
+tools/tvtool/*.py
+tools/tvtool/Makefile
+tools/tvws/*.c
+tools/ubstub/*.c
+tools/uartlog/*.h
+tools/uartlog/*.c
+tools/uartlog/*.sh
+tools/utlog/*.c
+tools/utlog/*.sh
+
+# --- Analysis: our docs, scripts, synthetic media, own photos ---
+analysis/*.md
+analysis/*.py
+analysis/*.c
+analysis/README.md
+
+# Topic folders: documentation written by us only
+analysis/audio_play/*.md
+analysis/audio_decoding/*.md
+analysis/video_display/*.md
+analysis/video_decoding/*.md
+analysis/input/*.md
+analysis/input_interception/*.md
+analysis/input_masquerade/*.md
+analysis/ssh/*.md
+analysis/secureboot/*.md
+analysis/secureboot/unbrick/*.py
+analysis/secureboot/unbrick/UNBRICK.md
+analysis/env/*.md
+analysis/research/*.md
+analysis/research/*.py
+analysis/research/*.c
+analysis/research/probes/*.py
+analysis/research/probes/*.c
+analysis/research/probes/*.html
+analysis/research/probes/*.s
+analysis/research/session-*.md
+analysis/stock/*.md
+analysis/stock/customer/app.cfg
+analysis/stock/kernel/KERNEL.md
+analysis/video_decoding/media-tests/**
+analysis/video_display/schematics/**
+analysis/input/irserv/*.c
+analysis/input/irserv/*.sh
+analysis/input/irserv/irservkeymap
+analysis/ssh/sshd/*.md
+analysis/ssh/sshd/*.c
+analysis/ssh/sshd/bashrc
+
+# --- Publication tooling itself (transparency) ---
+scripts/publish_rules.py
+scripts/audit-publication.py
+scripts/publish-github.py
+publish-allowlist.txt

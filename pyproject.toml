@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chiq-mstar-webui"
+version = "0.1.0"
+description = "MStar WebUI client and gated GTK dashboard for CHiQ U43H7L research"
+requires-python = ">=3.9"
+dependencies = ["websockets>=12,<16"]
+
+[project.scripts]
+mstar-webui-read = "mstar_webui.cli:main"
+mstar-tv-control = "mstar_webui.gtk_app:main"
+
+[tool.setuptools.packages.find]
+include = ["mstar_webui*"]

@@ -1,0 +1,385 @@
+# STATUS — CHiQ U43H7L (m7322 / MSD6886)
+
+> **Dec 3, 2026 (night) — workspace reorganization**: full eMMC backup
+> verified in `backup_02_12_2026/` (raw image == device size, 21
+> per-partition extracts + boot0/boot1; RPMB not readable — secure
+> auth). `tvtree/` = full filesystem tar over SSH (BusyBox tar has no
+> --exclude: `tvctl.py gettree` now takes explicit paths). Old dumps
+> (`analysis/backups`, `analysis/dump`) deleted — superseded. analysis/
+> reorganized by topic (audio_play, video_decoding, video_display,
+> input*, ssh, secureboot, env, stock, research); secrets in `secret/`;
+> rootfs attempts in `rootfs-research/`; third-party build env in
+> `buildenv/` (local only). Docs: DEADEND-MISTAKE.md added, all path
+> references updated, publish allowlist/deny rules + layout tests
+> (`tests/test_repo_layout.py`) cover the new tree. GitLab = everything,
+> GitHub = own work only.
+>
+> **Dec 3, 2026 — SSH termios stack + envfix guardian**: ttylink v2 +
+> termshim.so (LD_PRELOAD termios emulation, soft-float/glibc-2.18
+> freestanding build) gives Ctrl+C/^U/^W/canonical editing over dropbear
+> pipes; 300ms dumb-pipe fallback keeps TAB completion for static bash.
+> phoneblock watchdog DROP-filter outbound TCP of stock services.
+> envfix (`tools/envfix/`) guards `partial_partition=ON` in all 4
+> U-Boot env copies inside MPOOL (live + BrickTerminator rescue pairs,
+> crc32+0xFFFC each) — MBOOT can flip it OFF mid-boot → next cold boot
+> "Panle is not ready"; FastLogo runs envfix + 60s watchdog. See
+> findings.md.
+>
+> **Dec 2, 2026 — decode-path deep dive (all documented in
+> `analysis/video_decoding/MEDIABROWSER.md` + `analysis/video_decoding/VIDEO.md`)**: mapped the full
+> stock decode architecture via /proc/maps + core analysis. chicken =
+> DMPlayerApp GUI owns DirectFB display + is a CLIENT of the mmplayer
+> binder service; `tvos` (PID ~1332) hosts libmmplayerservice = the
+> "mmplayer" service (RUNNING). ALL decode paths (mmbrowser dlopen,
+> MMPlayer IPC, gst mdmp/mvds) funnel through libmdmpplayer →
+> libmsrv_mmplayer_ipc → tvos service → vdplayer → VDEC_EX. gst crash
+> root-caused with a custom no-handler runner (tools/gstprobe): NULL
+> deref in libglib/libgobject at PLAYING because the mmplayer service
+> version handshake returns -1 ("MStreamer: ffffffff") in a bare
+> process — chicken's client registration/init is required. NO
+> headless decode path exists. VDEC direct path remains the only route
+> to true headless HW decode (blocked at kernel BS_BASE allocator +
+> VPU FW). Options weighed: drive chicken, MMPlayer IPC client, VDEC
+> kernel RE, or software decode → GOP display.
+>
+> **Dec 1, 2026 (night) — SDK gap-fill session**: video recon
+> (`analysis/video_decoding/VIDEO.md`: gst `mdmp` reaches PLAYING on H.264 MP4 then
+> dies at `MM_CreateMediaItem` — service-side client rejection,
+> next = RE libmmplayerservice/libmdmpplayer); `sdk/template/` app
+> skeleton validated end-to-end on TV; `scripts/build_oad.sh`
+> builds p21 ext4 image; FAST UPDATE PATH validated — stock mounts
+> p21 rw at `/OAD`, push deltas via tvctl, no reflash (sdk/03 §3.5);
+> stereo MP3 verified on HW path (`/Customer/stereo_lr_test.mp3`);
+> hardware recon: WiFi = USB RTL8761BU dongle (wlan0/ap0/p2p0,
+> unconfigured), USB mass-storage /dev/sd*, NO watchdog, RAM 623MB.
+> Boot incident: warm reboot → MBOOT loop, cold boot recovered;
+> custom-rootfs SSH rejected keys — rootfs work paused by user.
+
+> **Dec 1, 2026 — irserv IR proxy COMPLETE + interactive mire `dfb2i`**:
+> remote fully hijacked via EVIOCGRAB + uinput "irserv-remote";
+> tvos reads the proxy device, Netflix button toggles custom overlay
+> with stock muted; ALL 49 buttons work incl. function keys via
+> `mst_InputDevice` per-device keymap (`/Customer/irservkeymap` +
+> bind-mounted `/Customer/directfbrc`). `dfb2i` = rainbow + FPS +
+> resolution + center panel showing last key (icon+name) from
+> `/tmp/irserv_key`. Verified orientation pitfalls documented in
+> `analysis/input/IRSERV.md`. See findings.md.
+>
+> **Dec 2, 2026 — irserv JSON key bindings + full recovery**: irserv
+> now reads `/Customer/irserv_keys.json` (`"keycode": "command"`,
+> hot-reloaded on every bound-key press) — Netflix/YouTube/Browser/
+> PrimeVideo (104/109/471/82) each toggle their own program with stock
+> muted while any runs. Same day: full USB reflash wiped `customer`;
+> entry point restored via `customer_live_mod_clean` + Dec-1 overlay,
+> dropbear re-patched for `/tmp/b` bash (backup
+> `analysis/backups/dropbear_patched_tmpb.bin`).
+>
+> **Dec 2, 2026 (late) — /Customer overflow crash → reflash + big
+> storage**: a stray clair.mp3 filled the 143MB customer partition to
+> 0 bytes → tvos sqlite abort + Chicken crash boot-loop; recovered by
+> reflashing a rebuilt image (`customer_mods_v2_20261202.img`).
+> Then moved all our stuff to loop-mounted ext4 images:
+> `/cusdata/chiq.img` (1GB) → `/home` with `/home/chiq/` toolkit,
+> `/OAD/chiq500.img` (500MB) → `/home/media500` (clair.mp3 lives
+> there permanently). New FastLogo.sh mounts both at boot and prefers
+> /home/chiq with per-file /Customer fallback. Kernel has NO
+> RAID/device-mapper — loop+ext4 only. Details in findings.md.
+>
+> **Audio**: TV speaker playback VERIFIED via stock
+> `gst-launch-0.10 audiotestsrc ! alsasink device=hw:0,0`
+> (ALSA card0 = MStarMADNo00 / mad_pcm). Direct libasound from our
+> binaries crashes in snd_pcm_open — see analysis/audio_play/AUDIO.md.
+> **HW MP3 decode WORKS** (2026-12-01): `tools/audhw/audhw.c` drives
+> the MAD DSP via the U-Boot melody path — real-time decode of full
+> 5+ min tracks. Volume matches the TV setting via the stock chain
+> (`u8Volume[tbl_SoundSetting.Volume]` → `MApi_AUDIO_SetAbsoluteVolume`
+> on T3 paths 0x30-0x35); raw MMIO reg restore does NOT work.
+> AGC must be disabled (`EnableAutoVolume(0)`). Remote vol keys write
+> only paths 0x31/0x34 and use a possibly-stale service cache — first
+> press after audhw start can jump to ~30-40% (see findings.md).
+> **sdk/** = full appliance pipeline docs (UART→install→SSH→display→
+> audio→IR→block-stock→crosscompile).
+
+> Last updated: Nov 13, 2026 — **STOCK SSH NOW GIVES FULL BASH**:
+> `ssh -i ~/.ssh/tv_chiq_key root@<DEVICE_IP>` lands on
+> `root@tv:~#` with working backspace, TAB completion, history
+> (2000 lines) and clean CRLF — no doubled chars, no staircase.
+> Stack: stock dropbear (patched at offset 125637: `exec /bin/sh -i`
+> → `exec /tmp/b  -i`) → `/Customer/sshd/ttylink` (our ttylink-ng,
+> source `analysis/ssh/sshd/ttylink.c`) → static bash 5.3
+> (`/Customer/sshd/bash.bin`, copied to `/tmp/b` by start.sh each
+> boot — /tmp is tmpfs). ttylink-ng = dumb pipe bridge + ONLCR
+> emulation (`\n`→`\r\n`); kernel has NO devpts so no real pty.
+> bash rebuilt with a jobs.c patch (isatty(stderr) quiet path) —
+> the "cannot set terminal process group"/"no job control"
+> warnings are GONE; Ctrl-Z still unavailable (no ctty).
+> .bashrc = Debian-style: LS_COLORS, coloured `root@tv` prompt,
+> history+timestamps, ll/la/l + grep --color aliases, LESS=-R,
+> TERM=xterm fallback (needed for readline arrows); ls/grep aliases
+> use --color=always since stdout is a pipe (auto never fires).
+> Root passwd shell MUST stay `/bin/sh` (getusershell whitelist →
+> lockout otherwise). Non-interactive `ssh host 'cmd'` unchanged.
+> `tvctl.py put <local> <remote>` added (streams via ssh cat> —
+> no scp on TV).
+> Cold-boot panel regression RESOLVED Nov 13: MPOOL dbtable was
+> corrupted by repeated `dbtable 1` rebuilds → restored
+> `analysis/backups/MPOOL_dump_nov8.bin` + `dbtable 1` at U-Boot
+> prompt. If it recurs: flash MPOOL dump, then `dbtable 1`, reset.
+> HDMI3 input path RESOLVED (Nov 13): menu "hdmi N" -> MAPI idx +
+> physical port proven live via WebUI SetInputSource (TCP/3697,
+> `scripts/webui_raw.py`) + dmesg `Hal_SC_mux_dispatch src_port` /
+> `TMDS switch to port`. hdmi1/2/3 = MAPI 24/25/26 (SDK HDMI2/3/4!)
+> -> DVI0/DVI1/DVI3 (80/81/83) -> RX ports 0/1/3. Jack "HDMI3" =
+> MAPI_INPUT_SOURCE_HDMI4=26 on RX3. Menu labels are sequential,
+> shifted +1 vs enum names. See analysis/video_decoding/HDMI3_RE.md + findings.md.
+> WebUI control works LAN-side, no UART/reboot needed.
+> h3probe VALIDATED (Nov 13): custom ARM binary switches HDMI source
+> via UtopiaOpen(module 8) + UtopiaIoctl(23,{src,win}) — no stock
+> services. Bare cmd-23 freezes picture (suspected tvos conflict);
+> kprobe tracing recipe documented for capturing full switch seq.
+> Next: test same path on custom rootfs (no tvos) for live HDMI3.
+> Previous: Nov 12 — **CUSTOM ROOTFS BOOTS**: p21 (`/OAD`) mounts
+> as `/` via `root=/dev/mmcblk0p21 rootfstype=ext4 rw` + `setenv bootargs`;
+> custom `/init` runs, static IP `<DEVICE_IP>` comes up.
+> **SSH WITH INTERACTIVE PROMPT WORKS** on the custom rootfs — same
+> experience as stock: `ssh -i ~/.ssh/tv_chiq_key root@<DEVICE_IP>`
+> gives echo + `#` prompt + `sh -i`. Root cause found: the stock
+> dropbear binary is PATCHED to exec `/Customer/sshd/ttylink` which
+> runs `. /etc/profile; export PS1='# '; exec /bin/sh -i` — a userspace
+> TTY emulation over pipes (kernel has no pty support at all). Replicated
+> on `/OAD`: `/OAD/Customer/sshd/ttylink` + `/OAD/etc/profile`.
+> Earlier fixes: removed invalid `-E` flag, `chmod +x`, `chown root:root`
+> on authorized_keys; passwd root shell must stay `/bin/sh` (script
+> wrappers are rejected as invalid shell → lockout).
+> Reboot fixed: use `reboot -f` (busybox `reboot` signals PID1 which is
+> our script, not busybox init); `/OAD/init` traps INT/TERM/USR1/USR2/
+> HUP/QUIT → `reboot -f`. tvtool `reboot` sends `reboot -f\n` (SSH/TCP)
+> or `reset\n` (UART).
+> One-click custom boot: `tvctl.py rootfsboot` / GUI "CUSTOM ROOTFS" =
+> KL_pristine.bin + validated p21 bootargs preset.
+> One-click mode switch: `tvctl.py gocustom` / GUI "GO CUSTOM" = reboot +
+> catch U-Boot prompt (\r spam) + auto custom-rootfs boot (stock->custom).
+> `tvctl.py gostock` / GUI "GO STOCK" = plain reboot -> MBOOT autoboot ->
+> stock firmware (custom->stock).
+> UART input does NOT reach the custom shell — diagnostics go to
+> `/OAD/*.txt` files. Only `/KL_pristine.bin` is a proven kernel image;
+> the `kernel_uimg*/kernel.img/boot_live.img` variants were deleted
+> (they crash instantly). `tvctl.py bootoad [img] [bootargs...]` now
+> takes optional bootargs. See UNBRICK.md "CUSTOM ROOTFS" sections.
+> Previous: Nov 11 — TV recovered & nominal. All signed partitions
+> restored to verified eMMC-dump content; DirectFB crash was caused by an
+> incomplete manual U-Boot boot sequence (missing panel_pre_init/post_init),
+> NOT by firmware corruption. Normal autoboot is healthy.
+> ⚠️ WARM-REBOOT HAZARD: since the utpa2k PNL oops, every warm reboot
+> (`reboot -f`, WDT) loops in MBOOT ("Panel init first!!") — only a COLD
+> power-cycle + U-Boot `fullboot` recovers. Never warm-reboot; see
+> UNBRICK.md Incident 3.
+> Latest: custom-rootfs display bring-up reached the MStar GOP driver but a
+> PNL ioctl (`MApi_PNL_GetMirrorStatus_U2`) caused a kernel oops in
+> utpa2k → warm reboots looped in MBOOT ("Auth. CONFIG FAIL" + "Panel init
+> first!!"). Stock recovered via U-Boot prompt + `fullboot` — NO partition
+> was modified. Next display attempt: GOP/framebuffer paths only, NO PNL
+> ioctls; cold power-cycle after any kernel oops. See UNBRICK.md Incident 3.
+> Detailed docs: `analysis/MODS.md` (mods+access), `analysis/secureboot/unbrick/UNBRICK.md`
+> (recovery journal), `analysis/video_display/tv_boot_report.html` (boot audit), `findings.md`
+> (software audit), `analysis/research/session-usb-factory-2026-11-08.md` (USB/factory session).
+
+> SSH lockout incident RESOLVED (Nov 30): after a reboot BOTH password
+> and pubkey SSH failed — dropbear log `/tmp/db.log` showed
+> `User 'root' has invalid shell, rejected`. Cause: root pw_shell in
+> `/Customer/sshd/passwd` (= live `/etc/passwd` via bind-mount) had been
+> set to `/Customer/sshd/bash` (a wrapper script) — accepted on the
+> custom rootfs (has `/etc/shells`) but INVALID on stock (no
+> `/etc/shells` at all → getusershell whitelist rejects it). Fix:
+> pw_shell back to `/bin/sh` (documented-safe; the patched dropbear
+> still lands sessions in bash via `/tmp/b`). NOTE: `sed -i` on
+> `/Customer/sshd/passwd` does NOT update `/etc/passwd` (bind-mount
+> pins the old inode) — must `umount /etc/passwd && mount --bind`
+> again or reboot. Also: headless tvtool gained `tcpshell`/`tcrecv`/
+> `tctail` ctl commands (open/read the TCP shell without GUI);
+> `sendtcp` now sends `\n` (bindshell ignores `\r`) and GUI TCP commit
+> translates CR→LF; conn_new_tcp keeps O_NONBLOCK (blocking fd hung
+> the whole main loop in read()).
+> Follow-up same night: after a COLD boot interactive SSH broke again
+> with `/tmp/b: not found` — the patched dropbear execs `/tmp/b`
+> (bash.bin copy on tmpfs) but start.sh's one-shot `cp` raced the
+> /Customer mount (or /tmp setup) and silently failed (`2>/dev/null`).
+> Fixed: start.sh now has an `ensure()` function (bind mounts +
+> /tmp/b copy) retried every 10 s inside the existing watcher loop —
+> self-heals /tmp wipes and late mounts. Deployed to
+> /Customer/sshd/start.sh + synced analysis/oad_deploy copy.
+> RULE: if interactive SSH says "/tmp/b: not found", just
+> `cp -f /Customer/sshd/bash.bin /tmp/b` via non-interactive ssh.
+
+## Current state
+
+- **TV: boot OK**, UI loaded, audio/video active. Screen OK.
+- Signed partitions (APP/MSLIB/CONFIG/cacert/KL/dtb/optee/armfw/MPOOL) =
+  **eMMC-dump content** (fs-only writes at offset 0 — 64 KiB signed header
+  layout verified). cusdata = factory (`dataIndex_73.ini` present).
+- customer = `customer_live_mod_clean.img` + Dec-1 overlay (restored
+  2026-12-02 after USB flash wiped it) → bindshell + FastLogo.sh + sshd +
+  irserv + directfbrc + vendorblock + dfb2_60/dfb2i/evgrab/tvinput/tvfac/
+  tvsnap/gstprobe. **dropbear MUST be the `/tmp/b`-patched build** —
+  `analysis/backups/dropbear_patched_tmpb.bin` (re-flash to
+  /Customer/dropbear after ANY customer restore, else sessions get
+  busybox sh). sshd/passwd root shell must stay `/bin/sh`.
+- WoL confirmed: magic packet wakes TV from standby (~15 s).
+- IR hijack PROVEN: `EVIOCGRAB` on `/dev/input/event0` starves stock tvos
+  (all UI input dead) until release — instant restore on exit.
+  `tools/evgrab` (`/Customer/evgrab`) dumps raw events; full 49-button
+  remote mapped in `analysis/input/ir_keymap.md` — **POWER included and
+  bindable**.
+- **irserv WORKS end-to-end (Dec 1, JSON-driven since Dec 2)**:
+  `/Customer/irserv` grabs event0, proxies everything through uinput
+  "irserv-remote" (event1) which tvos reads; keycodes listed in
+  `/Customer/irserv_keys.json` toggle their bound program (currently
+  all four app buttons → `/Customer/dfb2i`) and mute stock while any
+  runs. File hot-reloads on each bound-key press; per-key children
+  logged to `/tmp/irserv_<code>.log`. Function keys fixed via
+  `mst_InputDevice[irserv-remote]`
+  keymap binding in a bind-mounted `/Customer/directfbrc` — all 49
+  buttons verified on cold boot. Full doc: `analysis/input/IRSERV.md`,
+  details in findings.md. Escape: `killall irserv; touch /tmp/irserv.off`.
+
+## Access
+
+| Access | Detail | State |
+|---|---|---|
+| UART | `/dev/ttyUSB1` 115200 (re-enumerated), prompt `<< MStar >>#` | OK — via `tvtool --headless` + `tvctl.py` |
+
+### tvtool — unified console (GUI + CLI)
+
+- **GUI**: `tools/tvtool/tvtool` — **Console** tab with sub-tabs
+  UART / SSH / Shell TCP + U-Boot flash controls at the bottom (draggable splitter),
+  then WebUI (:3697) and Presets (with live console). Icons + tooltips +
+  confirmations on destructive actions. The CLI socket `/tmp/tvtool.sock`
+  is also active in GUI mode. UI is 100% English (`LC_MESSAGES=C` forces
+  English GTK stock texts). `--tab=uart|ssh|shell|webui|presets` opens
+  directly on a tab (useful for screenshots/automation).
+  Extras: `Dump RX` button exports the 1MB UART RX buffer to a file,
+  Shell tab has an `auto-reconnect` checkbox (retry every 10s on drop),
+  TCP connect is non-blocking (3s timeout), shortcuts Ctrl+1/2/3 switch
+  top tabs and Ctrl+Shift+1/2/3 switch Console sub-tabs.
+- **Headless** (screen/tmux, driven by CLI):
+  ```bash
+  screen -dmS tvuart bash -c 'cd tools/tvtool && ./tvtool --headless --dev /dev/ttyUSB1'
+  # udev rule 99-tv-uart.rules -> no sudo needed
+  tools/tvtool/tvctl.py ping|status|seq|dif|send "cmd"|tcpshell [host] [port]|sendtcp "cmd"|tcrecv|tctail [n]|raw|recv|tail [n]|dump <path>|expect|patch|spam|flash|reboot|qseq|fullboot|bootoad|rootfsboot|gocustom|gostock
+  ```
+- `patch` = runtime auth bypass (Secure_doAuthentication → return 0, `mw.l` in DRAM — see findings.md "EXPLOIT").
+  `autopatch on` (ctl) / `auto on prompt` checkbox = PC-side persistence: the
+  patch is queued automatically once per boot when `<< MStar >>#` is captured.
+- `spam on` = `\r` every 30ms to catch the U-Boot prompt; auto-stops on prompt. GUI has an "auto on boot" checkbox (off by default) gating the re-arm.
+- `dbtable 1` = cold-boot screen fix (rebuilds MBOOT panel table).
+- Flash: PREP CHUNKS → `sudo cp /tmp/chiq_tftp/* /srv/tftp/` → FLASH; presets customer/cusdata/MPOOL/pkg→oad + browse; diff-flash CRC32 per extent; PATCH AUTH.
+| bindshell :2323 | via customer FastLogo.sh | **OK** — `nc <DEVICE_IP> 2323` or `tools/tvsh` |
+| sshd :22 | dropbear, key `/Customer/dropbear_ed25519_host_key` | **OK** — creds in `.env` |
+| WebUI :3697, DIAL :56789/56790, HbbTV :7681 | native | OK |
+| WoL | magic packet → MAC <MAC_ADDRESS> | **OK** — wakes from standby ~15 s |
+
+## Local backups (gitignored)
+
+- `analysis/backups/cusdata_factory.img` — proven cusdata (1.36GB, dataIndex_73)
+- `analysis/backups/cusdata_mod.img` — cusdata + mods (1.36GB)
+- `analysis/backups/customer_mod.img` — customer + mods SSH/apps/sinkhole (150MB)
+- `analysis/backups/MPOOL_orig.bin` — healthy secure storage (CRC32 39F3FB4A)
+- `analysis/dump/mmcblk0.bin` — full eMMC dump 8-Nov (healthy state)
+- `analysis/official-u43h7l/` — packages + extracted images
+- `secret/keys/` — signature blobs + `chiqkeys.txt`
+
+## Customer mods — DONE (Nov 11)
+
+`customer_live_mod_clean.img` flashed (5×32MB chunks via tvtool engine):
+bindshell :2323 + dropbear :22 + FastLogo.sh + tvremote/tvws/tvinput/tvfac/
+tvsnap binaries present. `tvws`/`tvremote`/`tvinput`/`tvfac`/`tvsnap` are on
+disk but NOT auto-started — launch manually via bindshell when needed
+(e.g. `/Customer/tvws &`, `/Customer/tvremote &`).
+
+## Absolute rules
+
+- **NEVER write** to signed partitions: APP, MSLIB, KL, RFS, CONFIG,
+  cacert, armfw, MBOOT → breaks auth → bootloop.
+- `store_secure_info` ≠ re-signing: writes secure-info into MPOOL from a
+  valid signature blob. Official use = small blobs from the package (~header).
+- After official update: re-flash factory cusdata + re-apply customer.
+- U-Boot: offset=`mmc write.p` in **hex sectors**, size in **hex bytes**.
+
+## Remaining goals
+
+- [x] Restore customer mods (SSH/bindshell/tvremote/app.cfg/sinkhole) — flashed Nov 11
+- [ ] Netflix: remove promo row via APPCACHE (`tile-catalog`) — never signed APP
+- [ ] Inject touches on `:5555` via APM_Join + event 516o
+- [x] Screen screenshots — `/dev/mem` XC_MAIN_FB 0x38F82000 via `tools/tvsnap` (PPM); framebuffer WRITE = overlay path (see findings.md "Custom-apps feasibility")
+- [ ] Custom apps: Doom port (FB/directFB), DirectFB overlay window — feasibility confirmed Nov 11
+- [x] KL partition DECRYPTED — analysis/secureboot/partitions/KL_decrypted.bin
+      (0x8D8C98 B, Linux-4.9.44+ kernel image). Recovered from DRAM at
+      0x37100000 (LX_MEM2 reserved region) via /dev/mem after `readKL KL`
+      at U-Boot. Method + stub details in findings.md session 6.
+- [ ] TEE/RPMB: key extraction = hardware/lab (not feasible remotely)
+
+## Backups & remotes (2026-11-10 migration)
+
+- `origin` = GitLab `http://<DEVICE_IP>:8080/wozt/chiq_reverse` (private, main)
+- `github` = `git@github.com:wozt/chiq_reverse.git` (private mirror)
+- Local mirror: `~/chiq_backup_2026-11-10/chiq_reverse.git`
+- Data archives (~17 GB ignored data → ~2.4 GB): `~/chiq_backup_2026-11-10/*.tar.zst`
+  + `SHA256SUMS`; same archives pushed to GitLab `wozt/chiq_reverse-data`
+  (private). `SENSITIVE-local-only.tar.zst` (.env, secrets.py) stays local only.
+- [x] Screen overlay — PROVEN: tools/dfbtest/dfbtest2.c draws translucent
+      DirectFB window over live UI (see findings.md "DirectFB overlay")
+- [x] GPU overlay — WORKING at 60 fps: tools/dfbtest/dfbegl2.c Mali-470
+      GLES2 rainbow mire + GLSL FPS counter, VISIBLE on DLID 1 at
+      ~60 fps (below chicken menu overlay). DLID_PRIMARY stays ~30 fps
+      (OSD composite cap; OSDC runs 30 Hz on 4K output by design).
+      Deployed at /Customer/dfb2_60 — run: `dfb2_60 SECONDS 0 1`.
+      Earlier "invisible" tests = zero-size glViewport bug; shader
+      needed cosine palette + no u_res (see findings.md sessions 3-4).
+      DLID1 = 1280x720 @ ~60 fps VISIBLE, reproducible (dfb2_60 ... 1).
+      DLID0 = 1920x1080 @ ~30 fps (dfb2_60 ... 0).
+      Earlier DLID1 "frozen" results = broken gcc-direct build, NOT the
+      layer. CRITICAL: binaries MUST be built with
+      tools/dfbtest/build_sf.sh (soft-float) — plain arm-linux-gnueabihf-gcc
+      produces frozen-scanout binaries (see findings.md session 5).
+      /Customer/dfb2_60 = current good build (sf recipe).
+- [x] Vendor/app traffic block — /Customer/vendorblock.sh (hosts 0.0.0.0
+      + iptables OUTPUT drops), hooked in FastLogo.sh at boot; pre-existing
+      debloat hosts already covered netflix/amazon/youtube/google.
+- [x] tvtool Presets: mire L0/L1 + mire stop buttons (send to :2323 shell).
+
+## Boot-state machine validated end-to-end (2026-11-12)
+
+- `tvctl.py gocustom` : stock -> reboot -> U-Boot prompt (spam \r) ->
+  auto `rootfsboot` (KL_pristine.bin + p21 bootargs). VALIDATED twice:
+  `root=/dev/mmcblk0p21`, ext4 **rw**, uid=0, dropbear SSH on .154.
+- `tvctl.py gostock` : custom -> reboot -> U-Boot prompt -> auto
+  `fullboot` seq (panel_pre_init..bootKL). VALIDATED: back on
+  `root=/dev/mmcblk0p12` squashfs ro, stock userspace up.
+- `gostock` used to be a plain reboot and stalled in the MBOOT panel
+  loop; it now arms the same prompt-catch + fullboot path as `gocustom`.
+- Prompt detection tightened: was `"MStar"` (fires early on MBOOT text,
+  consumed the armed flag -> seq sent commands into the void). Now
+  requires `">>#"` / `"MStar >>#"` = the real `<< MStar >>#` prompt.
+- `restartgui` respawn now retries up to 15 s and forces
+  `DISPLAY=${DISPLAY:-:0}` — validated: old GUI exits, lock released,
+  new GUI comes up and `tvctl ping/status/uart` work.
+- Remaining known hazard: warm reboots can still loop in MBOOT
+  ("Panel init first!!") — `g_mboot_loop>=3` makes gocustom/gostock
+  refuse and demand a cold power-cycle. CH340 USB dropouts are hardware;
+  tvtool auto-reconnects, manual replug only if it stays gone.
+
+## Cold-boot regression — RESOLVED (2026-11-13)
+
+- Root cause: **MPOOL dbtable corruption**, NOT cusdata panel ini,
+  env, dtb or MBOOT. Repeated `dbtable 1` rebuilds during the HDMI3
+  session left a truncated/inconsistent panel table (1323 B diff vs
+  the Nov-8 dump: timing record @0xec00, count 0x34→0x14, checksums).
+  MBOOT reads that table for boot-logo panel init → "Panle is not
+  ready" on cold boot only.
+- Fix (validated, cold boot fully repaired): flash
+  `analysis/backups/MPOOL_dump_nov8.bin` to MPOOL, run `dbtable 1`
+  at the real U-Boot prompt (regenerates the table from the CURRENT
+  cusdata panel ini — required or the picture is superimposed),
+  `reset`.
+- If it recurs: same procedure — MPOOL restore + `dbtable 1`.
+  `dbtable 1` alone does NOT fix a corrupted table structure.

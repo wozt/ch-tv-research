@@ -1,0 +1,337 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chromium 47 JavaScript safe probe</title>
+<style>body{background:#102030;color:#e8f0f8;font:16px monospace;margin:2em}h1{color:#7fd}pre{white-space:pre-wrap}</style>
+<h1>SAFE JAVASCRIPT PROBE</h1>
+<pre id="out">starting...</pre>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var report = [];
+  function line(s) { report.push(s); out.textContent += '\n' + s; }
+  function check(name, fn) { try { line(name + ': ' + fn()); } catch (e) { line(name + ': exception ' + e.name + ': ' + e.message); } }
+  function descriptorType(obj, key) {
+    try {
+      var d = Object.getOwnPropertyDescriptor(obj, key);
+      if (!d) return 'absent';
+      return d.get ? 'getter' : typeof d.value;
+    } catch (e) { return 'blocked:' + e.name; }
+  }
+  function sendReport() {
+    try {
+      var beacon = new Image();
+      beacon.src = '/report?data=' + encodeURIComponent(report.join('\n'));
+    } catch (e) {}
+  }
+  out.textContent = 'SAFE JAVASCRIPT PROBE';
+  line('location: ' + location.href);
+  line('origin: ' + (location.origin || '(origin property absent)'));
+  line('UA: ' + navigator.userAgent);
+  check('strict mode', function () { return (function () { 'use strict'; return this === undefined; }()) ? 'works' : 'unexpected'; });
+  check('eval', function () { return eval('1 + 2') === 3 ? 'works' : 'unexpected'; });
+  check('Function constructor', function () { return Function('return 4')() === 4 ? 'works' : 'unexpected'; });
+  check('JSON', function () { return JSON.parse('{"ok":true}').ok ? 'works' : 'unexpected'; });
+  check('URL object', function () { return typeof URL === 'function' ? 'present' : 'absent'; });
+  check('localStorage read', function () { return typeof localStorage === 'object' ? 'present' : 'absent'; });
+  check('sessionStorage read', function () { return typeof sessionStorage === 'object' ? 'present' : 'absent'; });
+  check('iframe sandbox', function () { var f = document.createElement('iframe'); return 'sandbox' in f ? 'present' : 'absent'; });
+  check('iframe postMessage', function () { return typeof window.postMessage === 'function' ? 'present' : 'absent'; });
+  check('WebSocket constructor', function () { return typeof window.WebSocket === 'function' ? 'present' : 'absent'; });
+  check('fetch', function () { return typeof window.fetch === 'function' ? 'present' : 'absent'; });
+  check('Promise', function () { return typeof window.Promise === 'function' ? 'present' : 'absent'; });
+  check('Proxy', function () { return typeof window.Proxy === 'function' ? 'present' : 'absent'; });
+  check('WebAssembly', function () { return typeof window.WebAssembly === 'object' || typeof window.WebAssembly === 'function' ? 'present' : 'absent'; });
+  check('typed arrays', function () { return typeof Uint8Array === 'function' ? 'present' : 'absent'; });
+  check('Web MIDI API (presence only)', function () { return typeof navigator.requestMIDIAccess === 'function' ? 'present' : 'absent'; });
+  check('PDF MIME handler', function () {
+    try { return navigator.mimeTypes && navigator.mimeTypes['application/pdf'] ? 'present' : 'absent'; } catch (e) { return 'blocked:' + e.name; }
+  });
+  check('IndexedDB', function () { return typeof window.indexedDB === 'object' || typeof window.indexedDB === 'function' ? 'present' : 'absent'; });
+  check('Web Workers', function () { return typeof window.Worker === 'function' ? 'present' : 'absent'; });
+  check('MediaSource', function () { return typeof window.MediaSource === 'function' ? 'present' : 'absent'; });
+  check('Web Audio', function () { return typeof window.AudioContext === 'function' || typeof window.webkitAudioContext === 'function' ? 'present' : 'absent'; });
+  check('WebRTC', function () { return typeof window.RTCPeerConnection === 'function' || typeof window.webkitRTCPeerConnection === 'function' ? 'present' : 'absent'; });
+  check('WebCrypto', function () { return window.crypto && typeof window.crypto.getRandomValues === 'function' ? 'present' : 'absent'; });
+  check('Service Worker', function () { return navigator.serviceWorker ? 'present' : 'absent'; });
+  check('SharedArrayBuffer', function () { return typeof window.SharedArrayBuffer === 'function' ? 'present' : 'absent'; });
+  check('Atomics', function () { return typeof window.Atomics === 'object' ? 'present' : 'absent'; });
+  check('canvas 2D', function () { var c = document.createElement('canvas'); return c.getContext && c.getContext('2d') ? 'present' : 'absent'; });
+  check('WebGL context', function () {
+    var c = document.createElement('canvas'), gl = null;
+    try { gl = c.getContext('webgl') || c.getContext('experimental-webgl'); } catch (e) { return 'exception:' + e.name; }
+    return gl ? 'present' : 'absent';
+  });
+  check('top/frame relationship', function () { return window.top === window ? 'top-level' : 'embedded'; });
+  check('document origin', function () { return location.origin || '(origin property absent)'; });
+
+  line('--- integration surface ---');
+  var names = ['webkit', 'chrome', 'external', 'sraf', 'SRAF', 'WebUI', 'webui', 'mstar', 'MStar', 'mtvapiA', 'mtvapiB', 'tv', 'TV', 'dial', 'DIAL', 'native', 'bridge', 'Android', 'cefQuery'];
+  var present = [];
+  for (var i = 0; i < names.length; i++) {
+    var t = descriptorType(window, names[i]);
+    if (t !== 'absent') present.push(names[i] + '=' + t);
+  }
+  line('window bridge candidates: ' + (present.length ? present.join(', ') : 'none'));
+  check('window.name', function () { return String(window.name || '(empty)').slice(0, 80); });
+  check('navigator plugins', function () { return navigator.plugins ? navigator.plugins.length : 'absent'; });
+  check('navigator mimeTypes', function () { return navigator.mimeTypes ? navigator.mimeTypes.length : 'absent'; });
+  check('navigator extras', function () {
+    var k = ['getUserMedia', 'registerProtocolHandler', 'sendBeacon', 'serviceWorker', 'usb', 'bluetooth'];
+    var r = [];
+    for (var j = 0; j < k.length; j++) r.push(k[j] + '=' + typeof navigator[k[j]]);
+    return r.join(', ');
+  });
+  check('window property scan', function () {
+    var all = Object.getOwnPropertyNames(window), hits = [];
+    for (var n = 0; n < all.length; n++) if (/sraf|mstar|mtv|api|webui|dial|native|bridge|shell|system|command/i.test(all[n])) hits.push(all[n]);
+    return hits.length ? hits.slice(0, 40).join(', ') : 'no matching names';
+  });
+  check('custom URL schemes', function () {
+    var schemes = ['file:', 'javascript:', 'sraf:', 'dial:', 'app:', 'native:'], r = [];
+    for (var q = 0; q < schemes.length; q++) { var a = document.createElement('a'); a.href = schemes[q] + '//probe'; r.push(schemes[q] + '->' + a.protocol); }
+    return r.join(', ');
+  });
+  check('sandbox enforcement', function () {
+    var f = document.createElement('iframe');
+    f.setAttribute('sandbox', 'allow-scripts');
+    f.src = 'data:text/html,<script>parent.postMessage("sandbox-ok","*")<\\/script>';
+    document.body.appendChild(f);
+    setTimeout(function () { try { document.body.removeChild(f); } catch (e) {} }, 250);
+    return 'created allow-scripts data iframe';
+  });
+
+  line('--- SRAF bridge inventory (no calls) ---');
+  function describeValue(name, value) {
+    var t = typeof value;
+    if (t === 'function') {
+      var src = '';
+      try { src = Function.prototype.toString.call(value).replace(/[\r\n]+/g, ' ').slice(0, 120); } catch (e) { src = 'toString blocked'; }
+      return name + '=function ' + src;
+    }
+    if (value === null) return name + '=null';
+    if (t === 'object') return name + '=object';
+    return name + '=' + t + ':' + String(value).slice(0, 80);
+  }
+  check('window.sraf properties', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf');
+    if (!d || !d.value) return 'unavailable';
+    var p = Object.getOwnPropertyNames(d.value), r = [];
+    for (var x = 0; x < p.length && x < 80; x++) {
+      try { r.push(describeValue('sraf.' + p[x], d.value[p[x]])); } catch (e) { r.push('sraf.' + p[x] + '=blocked'); }
+    }
+    return r.length ? r.join(' | ') : 'no own properties';
+  });
+  check('custom JS extension objects', function () {
+    var keys = ['mtvapiA', 'mtvapiB'], out = [];
+    for (var c = 0; c < keys.length; c++) {
+      var d = Object.getOwnPropertyDescriptor(window, keys[c]);
+      if (!d || d.get || !d.value) { out.push(keys[c] + '=absent'); continue; }
+      var p = Object.getOwnPropertyNames(d.value), vals = [];
+      for (var e = 0; e < p.length && e < 50; e++) {
+        try { vals.push(describeValue(keys[c] + '.' + p[e], d.value[p[e]])); } catch (x) { vals.push(keys[c] + '.' + p[e] + '=blocked'); }
+      }
+      try {
+        var proto = d.value.prototype, pp = Object.getOwnPropertyNames(proto), pvals = [];
+        for (var q = 0; q < pp.length && q < 80; q++) {
+          try { pvals.push(describeValue(keys[c] + '.prototype.' + pp[q], proto[pp[q]])); } catch (y) { pvals.push(keys[c] + '.prototype.' + pp[q] + '=blocked'); }
+        }
+        vals.push('prototype{' + pvals.join(', ') + '}');
+      } catch (z) { vals.push('prototype=blocked'); }
+      
+      if (!vals.length) {
+        vals.push('empty');
+      }
+      out.push(keys[c] + '{' + vals.join(', ') + '}');
+    }
+    return out.join(' | ');
+  });
+  line('--- custom extension getter calls ---');
+  check('new mtvapiA().getIp()', function () {
+    if (typeof window.mtvapiA !== 'function') return 'unavailable';
+    var obj = new window.mtvapiA();
+    return typeof obj.getIp === 'function' ? String(obj.getIp()).slice(0, 120) : 'getter absent';
+  });
+  check('new mtvapiA().getPersonalInfo()', function () {
+    if (typeof window.mtvapiA !== 'function') return 'unavailable';
+    var obj = new window.mtvapiA();
+    return typeof obj.getPersonalInfo === 'function' ? String(obj.getPersonalInfo()).slice(0, 120) : 'getter absent';
+  });
+  check('new mtvapiB().getIp()', function () {
+    if (typeof window.mtvapiB !== 'function') return 'unavailable';
+    var obj = new window.mtvapiB();
+    return typeof obj.getIp === 'function' ? String(obj.getIp()).slice(0, 120) : 'getter absent';
+  });
+  check('SRAF globals', function () {
+    var all = Object.getOwnPropertyNames(window), r = [];
+    for (var y = 0; y < all.length && r.length < 100; y++) {
+      if (!/^sraf_|^SRAF_CMD_/.test(all[y])) continue;
+      var d = Object.getOwnPropertyDescriptor(window, all[y]);
+      if (!d || d.get) { r.push(all[y] + '=getter'); continue; }
+      try { r.push(describeValue(all[y], d.value)); } catch (e) { r.push(all[y] + '=blocked'); }
+    }
+    return r.length ? r.join(' | ') : 'none';
+  });
+  check('sraf_ext properties', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value) return 'unavailable';
+    var p = Object.getOwnPropertyNames(d.value), r = [];
+    for (var z = 0; z < p.length && z < 80; z++) {
+      try { r.push(describeValue('sraf_ext.' + p[z], d.value[p[z]])); } catch (e) { r.push('sraf_ext.' + p[z] + '=blocked'); }
+    }
+    return r.length ? r.join(' | ') : 'no own properties';
+  });
+  check('sraf_ext nested APIs', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value) return 'unavailable';
+    var root = d.value, groups = ['commandType', 'ui', 'browser', 'tabs', 'view'], outGroups = [];
+    for (var g = 0; g < groups.length; g++) {
+      var obj = root[groups[g]], parts = [];
+      if (!obj) { outGroups.push(groups[g] + '=absent'); continue; }
+      var props = Object.getOwnPropertyNames(obj);
+      for (var h = 0; h < props.length && h < 80; h++) {
+        try { parts.push(describeValue(groups[g] + '.' + props[h], obj[props[h]])); } catch (e) { parts.push(groups[g] + '.' + props[h] + '=blocked'); }
+      }
+      outGroups.push(groups[g] + '{' + (parts.length ? parts.join(', ') : 'empty') + '}');
+    }
+    return outGroups.join(' | ');
+  });
+  check('sraf_ext command constants', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value || !d.value.commandType) return 'unavailable';
+    var obj = d.value.commandType, keys = Object.getOwnPropertyNames(obj), out = [];
+    for (var i = 0; i < keys.length && i < 120; i++) {
+      try { out.push(keys[i] + '=' + String(obj[keys[i]]).slice(0, 80)); } catch (e) { out.push(keys[i] + '=blocked'); }
+    }
+    return out.length ? out.join(', ') : 'empty';
+  });
+  check('native-looking function inventory', function () {
+    var names = Object.getOwnPropertyNames(window), out = [];
+    for (var i = 0; i < names.length && out.length < 80; i++) {
+      var n = names[i];
+      if (!/(sraf|mstar|mtv|webui|dial|native|shell|system|command|exec|load)/i.test(n)) continue;
+      try {
+        var d = Object.getOwnPropertyDescriptor(window, n), v = d && d.value;
+        if (typeof v === 'function') out.push(n + '=' + Function.prototype.toString.call(v).replace(/[\r\n]+/g, ' ').slice(0, 160));
+        else out.push(n + '=' + (d && d.get ? 'getter' : typeof v));
+      } catch (e) { out.push(n + '=blocked'); }
+    }
+    return out.length ? out.join(' | ') : 'none';
+  });
+  check('SRAF wrapper source', function () {
+    var wanted = ['sraf_browser_create_elements', 'sraf_load_url_from_link', 'sraf_browser_get_oipf_config_object', 'sraf_openinet_user_js_listener', 'sraf_common_user_js_listener'];
+    var r = [];
+    for (var w = 0; w < wanted.length; w++) {
+      var d = Object.getOwnPropertyDescriptor(window, wanted[w]);
+      if (!d || typeof d.value !== 'function') { r.push(wanted[w] + '=absent'); continue; }
+      var src = '';
+      try { src = Function.prototype.toString.call(d.value).replace(/[\r\n]+/g, ' ').slice(0, 300); } catch (e) { src = 'toString blocked'; }
+      r.push(wanted[w] + '=' + src);
+    }
+    return r.join(' | ');
+  });
+  check('sraf prototype', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf');
+    if (!d || !d.value) return 'unavailable';
+    var p = Object.getPrototypeOf(d.value);
+    return p ? Object.prototype.toString.call(p) : 'null';
+  });
+  line('--- bounded oddities (memory-only) ---');
+  check('URL edge parsing', function () {
+    if (typeof URL !== 'function') return 'URL absent';
+    var values = ['http://a/%2e%2e/b', 'http://a:80', 'data:text/plain,ok', 'about:blank', 'http://[::1]/'];
+    var out = [];
+    for (var u = 0; u < values.length; u++) {
+      try { var parsed = new URL(values[u]); out.push(parsed.protocol + '|' + parsed.hostname + '|' + parsed.pathname); }
+      catch (e) { out.push('exception:' + e.name); }
+    }
+    return out.join(' ; ');
+  });
+  check('Blob/FileReader memory-only', function () {
+    return typeof Blob === 'function' && typeof FileReader === 'function' ? 'present' : 'absent';
+  });
+  check('Blob URL lifecycle', function () {
+    if (typeof Blob !== 'function' || !window.URL || typeof URL.createObjectURL !== 'function') return 'absent';
+    var b = new Blob(['probe'], {type: 'text/plain'}), u = URL.createObjectURL(b);
+    URL.revokeObjectURL(u);
+    return 'create/revoke works';
+  });
+  check('FileReader in-memory read', function () {
+    if (typeof Blob !== 'function' || typeof FileReader !== 'function') return 'absent';
+    var r = new FileReader();
+    r.readAsText(new Blob(['probe'], {type: 'text/plain'}));
+    return 'async read scheduled';
+  });
+  check('base64 round-trip', function () {
+    if (typeof btoa !== 'function' || typeof atob !== 'function') return 'absent';
+    var value = 'TV-probe-\u00e9', encoded = btoa(unescape(encodeURIComponent(value)));
+    return encoded.length + ' bytes / decoder present';
+  });
+  check('crypto random memory-only', function () {
+    if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') return 'absent';
+    var a = new Uint8Array(16); window.crypto.getRandomValues(a); return a.length + ' bytes';
+  });
+  check('chrome namespace inventory', function () {
+    if (!window.chrome) return 'absent';
+    var p = Object.getOwnPropertyNames(window.chrome), out = [];
+    for (var c = 0; c < p.length && c < 60; c++) out.push(p[c] + '=' + typeof window.chrome[p[c]]);
+    return out.length ? out.join(', ') : 'empty';
+  });
+  check('document command/query inventory', function () {
+    var out = [];
+    out.push('execCommand=' + typeof document.execCommand);
+    out.push('queryCommandSupported=' + typeof document.queryCommandSupported);
+    out.push('implementation=' + !!document.implementation);
+    return out.join(', ');
+  });
+  check('execCommand support matrix (no execution)', function () {
+    if (typeof document.queryCommandSupported !== 'function') return 'query API absent';
+    var commands = ['copy', 'cut', 'paste', 'selectAll', 'insertText', 'createLink', 'bold', 'undo', 'redo', 'print'];
+    var out = [];
+    for (var ec = 0; ec < commands.length; ec++) {
+      var supported = false;
+      try { supported = !!document.queryCommandSupported(commands[ec]); } catch (e) { supported = 'exception'; }
+      out.push(commands[ec] + '=' + supported);
+    }
+    return out.join(', ');
+  });
+  check('in-memory data iframe', function () {
+    var f = document.createElement('iframe');
+    f.style.display = 'none'; f.src = 'data:text/plain,probe'; document.body.appendChild(f);
+    setTimeout(function () { try { document.body.removeChild(f); } catch (e) {} }, 300);
+    return 'created and scheduled removal';
+  });
+  line('--- SRAF read-only getter calls ---');
+  check('ui.getHomepageUrl()', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value || !d.value.ui || typeof d.value.ui.getHomepageUrl !== 'function') return 'unavailable';
+    return String(d.value.ui.getHomepageUrl()).slice(0, 200);
+  });
+  check('browser.isEnableCORS()', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value || !d.value.browser || typeof d.value.browser.isEnableCORS !== 'function') return 'unavailable';
+    return String(d.value.browser.isEnableCORS());
+  });
+  check('ui.getKeyboardStatus()', function () {
+    var d = Object.getOwnPropertyDescriptor(window, 'sraf_ext');
+    if (!d || !d.value || !d.value.ui || typeof d.value.ui.getKeyboardStatus !== 'function') return 'unavailable';
+    return String(d.value.ui.getKeyboardStatus());
+  });
+
+  line('--- read-only WebSocket handshake ---');
+  function wsProbe(label, url) {
+    try {
+      var ws = new WebSocket(url), done = false;
+      function finish(result) { if (done) return; done = true; line(label + ': ' + result); try { ws.close(); } catch (e) {} }
+      ws.onopen = function () { finish('open (no message sent)'); };
+      ws.onerror = function () { finish('error'); };
+      ws.onclose = function () { if (!done) finish('closed'); };
+      setTimeout(function () { finish('timeout'); }, 1800);
+    } catch (e) { line(label + ': constructor ' + e.name); }
+  }
+  var probeHost = window.location.hostname;
+  wsProbe('WebUI 3697', 'ws://' + probeHost + ':3697');
+  wsProbe('HbbTV 7681', 'ws://' + probeHost + ':7681');
+  line('RESULT: deep surface inventory only; no file, PDF, MIDI request, exploit, command, navigation, or persistent write attempted.');
+  setTimeout(sendReport, 2200);
+}());
+</script>

@@ -1,0 +1,40 @@
+# .gitignore for the PUBLIC repository (installed as .gitignore by
+# scripts/publish-github.py). The private repo keeps its own .gitignore.
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+*~
+*.swp
+*.swo
+
+# Defense in depth: never let binaries/dumps/keys be committed publicly,
+even by mistake. The publish pipeline already enforces this.
+*.so
+*.o
+*.a
+*.bin
+*.dat
+*.elf
+*.img
+*.ko
+*.ta
+*.dmp
+*.raw
+*.b64
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.exe
+*.dll
+*.class
+*.jar

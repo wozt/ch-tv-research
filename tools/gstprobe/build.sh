@@ -1,0 +1,30 @@
+#!/bin/bash
+# soft-float (armel) build for CHiQ TV — links TV glibc 2.18 + GStreamer 0.10.
+set -e
+OUT=${1:-gstprobe}
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+BENV="${CHIQ_BUILD_ENV:-$ROOT/.buildenv}"
+GSTLIB="$ROOT/analysis/video_decoding/mmplayer/gstlib"
+SOFTINC=$BENV/armel-cross/usr/arm-linux-gnueabi/include
+CFLAGS="-O2 -mfloat-abi=softfp -D_TIME_BITS=32 -fno-stack-protector \
+  -nostdinc -I$SOFTINC -I/usr/arm-linux-gnueabihf/include \
+  -I/usr/lib/gcc-cross/arm-linux-gnueabihf/14/include \
+  -I/usr/include"
+arm-linux-gnueabihf-gcc $CFLAGS -c "$(dirname "$0")/gstprobe.c" -o /tmp/gstprobe_main.o
+printf '.global _start\n_start:\n mov r0, sp\n bl tv_start\n' > /tmp/gstprobe_start.s
+arm-linux-gnueabihf-gcc -c /tmp/gstprobe_start.s -o /tmp/gstprobe_start.o
+arm-linux-gnueabihf-gcc $CFLAGS -c "$ROOT/tools/dfbtest/tvstart.c" -o /tmp/gstprobe_tvstart.o
+arm-linux-gnueabihf-gcc -nostdlib -Wl,--allow-shlib-undefined -Wl,--export-dynamic -o "$OUT" \
+  /tmp/gstprobe_main.o /tmp/gstprobe_tvstart.o /tmp/gstprobe_start.o \
+  -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
+  -Wl,-rpath,/mslib -Wl,-rpath,/mslib/utopia -Wl,-rpath,/mslib/gstreamer-0.10 -Wl,-rpath,/config \
+  -Wl,-rpath-link,$GSTLIB -Wl,-rpath-link,$BENV/mslib -Wl,-rpath-link,$BENV/rfs/root/lib \
+  -L$GSTLIB \
+  $GSTLIB/libgstreamer-0.10.so.0 $GSTLIB/libgobject-2.0.so.0 $GSTLIB/libglib-2.0.so.0 \
+  -L$BENV/rfs/root/lib \
+  -ldl -lpthread -lrt -lm \
+  -lgcc \
+  $BENV/rfs/root/lib/ld-2.18.so \
+  $BENV/rfs/root/lib/libm-2.18.so \
+  $BENV/rfs/root/lib/libc-2.18.so
+echo "built $OUT"

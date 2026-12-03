@@ -1,0 +1,51 @@
+# irserv-remote keymap: linux keycode -> DFB symbol + MVK keyid
+# generated from /cusdata/config/ir/mufirkeymap (stock IR mapping)
+keycode 0x02  = 1            = 0x0031   #MVK_NUM_1
+keycode 0x03  = 2            = 0x0032   #MVK_NUM_2
+keycode 0x04  = 3            = 0x0033   #MVK_NUM_3
+keycode 0x05  = 4            = 0x0034   #MVK_NUM_4
+keycode 0x06  = 5            = 0x0035   #MVK_NUM_5
+keycode 0x07  = 6            = 0x0036   #MVK_NUM_6
+keycode 0x08  = 7            = 0x0037   #MVK_NUM_7
+keycode 0x09  = 8            = 0x0038   #MVK_NUM_8
+keycode 0x0a  = 9            = 0x0039   #MVK_NUM_9
+keycode 0x0b  = 0            = 0x0030   #MVK_NUM_0
+keycode 0x1c  = ENTER        = 0x000d   #MVK_SELECT
+keycode 0x16d = EPG          = 0xf01b   #MVK_EPG
+keycode 0x49  = UPDATE       = 0xf06b   #MVK_UPDATE QMenu
+keycode 0x71  = MUTE         = 0xf04e   #MVK_MUTE
+keycode 0x3f  = REVEAL       = 0xf074   #MVK_REVEAL P.mode
+keycode 0x74  = POWER        = 0xf00f   #MVK_POWER
+keycode 0x4f  = MIX          = 0xf06d   #MVK_MIX WebUI Source/Home
+keycode 0x1d4 = TTX          = 0xf06a   #MVK_TTX MENU/TTX
+keycode 0x166 = INFO         = 0xf014   #MVK_INFO
+keycode 0x18b = CHANNEL_FAV_LIST = 0xf019 #MVK_CHANNEL_LIST
+keycode 0x67  = UP           = 0xf002   #MVK_UP
+keycode 0x73  = VOLUME_UP    = 0xf04c   #MVK_VOLUME_PLUS
+keycode 0x192 = CHANNEL_UP   = 0xf046   #MVK_CHANNEL_PLUS
+keycode 0x1d2 = MTS          = 0xf070   #MVK_MTS I/II
+keycode 0x6c  = DOWN         = 0xf003   #MVK_DOWN
+keycode 0x72  = VOLUME_DOWN  = 0xf04d   #MVK_VOLUME_MINUS
+keycode 0x193 = CHANNEL_DOWN = 0xf047   #MVK_CHANNEL_MINUS
+keycode 0x9e  = CHANNEL_RETURN = 0xf075 #MVK_CHANNEL_RETURN backspace
+keycode 0xae  = EXIT         = 0xf062   #MVK_EXIT back
+keycode 0x69  = LEFT         = 0xf000   #MVK_LEFT
+keycode 0x6a  = RIGHT        = 0xf001   #MVK_RIGHT
+keycode 0x77  = PLAYPAUSE    = 0xf00a   #MVK_PAUSE
+keycode 0x18e = RED          = 0xf042   #MVK_RED
+keycode 0x18f = GREEN        = 0xf043   #MVK_GREEN
+keycode 0x190 = YELLOW       = 0xf044   #MVK_YELLOW
+keycode 0x191 = BLUE         = 0xf045   #MVK_BLUE
+keycode 0x9f  = FASTFORWARD  = 0xf049   #MVK_FORWARD >>
+keycode 0xa8  = REWIND       = 0xf077   #MVK_BACKWARD <<
+keycode 0x52  = CUSTOM0      = 0x0052   #MVKP_CUSTOMER97 Prime Video
+keycode 0xa7  = RECORD       = 0xf056   #MVK_RECORD
+keycode 0x80  = STOP         = 0xf052   #MVK_STOP
+keycode 0x6d  = DIAL_YTTV    = 0xf008   #MVK_PAGE_DOWN YouTube
+keycode 0x56  = NEXT         = 0xf05c   #MVK_NEXT >>|
+keycode 0xcf  = PLAY         = 0xf051   #MVK_PLAY
+keycode 0x68  = DIAL_NFLX    = 0xf007   #MVK_PAGE_UP Netflix
+keycode 0x59  = PREVIOUS     = 0xf05b   #MVK_PREVIOUS |<<
+keycode 0x188 = AUDIO        = 0xf561   #MVK_AUDIO S.MODE
+keycode 0x1d5 = PIP          = 0xf07b   #MVKP_PIP USB
+keycode 0x1d7 = INTERNET     = 0x0053   #Browser

@@ -1,0 +1,199 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Chromium 47 focused safe probe</title>
+<style>body{background:#101820;color:#e8f0f8;font:15px monospace;margin:2em}h1{color:#7fd}pre{white-space:pre-wrap}</style>
+<h1>FOCUSED SAFE PROBE</h1>
+<pre id="out">starting...</pre>
+<script>
+(function () {
+  var out = document.getElementById('out'), report = [];
+  function line(s) { report.push(s); out.textContent += '\n' + s; }
+  function check(name, fn) { try { line(name + ': ' + fn()); } catch (e) { line(name + ': EXCEPTION ' + e.name); } }
+  function props(obj, limit) {
+    if (!obj) return 'absent';
+    var p = Object.getOwnPropertyNames(obj), r = [], i;
+    for (i = 0; i < p.length && i < (limit || 30); i++) r.push(p[i] + '=' + typeof obj[p[i]]);
+    return r.length ? r.join(', ') : 'empty';
+  }
+  function sendReport() {
+    try { new Image().src = '/report?data=' + encodeURIComponent(report.join('\n')); } catch (e) {}
+  }
+  out.textContent = 'FOCUSED SAFE PROBE';
+  line('URL: ' + location.href);
+  line('UA: ' + navigator.userAgent);
+
+  line('--- execution boundary inventory ---');
+  check('eval', function () { return eval('6*7') === 42 ? 'works' : 'unexpected'; });
+  check('Function', function () { return Function('return 42')() === 42 ? 'works' : 'unexpected'; });
+  check('chrome namespace', function () { return typeof window.chrome; });
+  check('FileReader/Blob only', function () { return typeof FileReader + '/' + typeof Blob; });
+  check('URL blob lifecycle', function () {
+    if (!window.URL || typeof URL.createObjectURL !== 'function') return 'absent';
+    var u = URL.createObjectURL(new Blob(['x'], {type:'text/plain'})); URL.revokeObjectURL(u); return 'works';
+  });
+  check('document command API (not executed)', function () {
+    return 'exec=' + typeof document.execCommand + ', query=' + typeof document.queryCommandSupported;
+  });
+  check('command support (not executed)', function () {
+    var c = ['copy','paste','selectAll','insertText','createLink','print'], r = [], i;
+    for (i = 0; i < c.length; i++) r.push(c[i] + '=' + (document.queryCommandSupported ? document.queryCommandSupported(c[i]) : 'n/a'));
+    return r.join(', ');
+  });
+  line('--- non-JS parser/media surfaces ---');
+  check('HTML parser memory-only', function () {
+    if (typeof DOMParser !== 'function') return 'absent';
+    var d = new DOMParser().parseFromString('<root><item id="p"/></root>', 'text/html');
+    return d && d.documentElement ? d.documentElement.nodeName : 'no document';
+  });
+  check('XML parser memory-only', function () {
+    if (typeof DOMParser !== 'function') return 'absent';
+    var d = new DOMParser().parseFromString('<root><item/></root>', 'application/xml');
+    return d && d.documentElement ? d.documentElement.nodeName : 'no document';
+  });
+  check('SVG DOM memory-only', function () {
+    var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    var r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    r.setAttribute('width', '4'); r.setAttribute('height', '3'); s.appendChild(r);
+    return typeof s.createSVGRect + '/' + typeof r.getBBox;
+  });
+  check('CSS parser memory-only', function () {
+    var st = document.createElement('style');
+    st.textContent = '.probe-css{display:block;color:#123456}'; document.head.appendChild(st);
+    var ok = !!st.sheet; try { document.head.removeChild(st); } catch (e) {}
+    return ok ? 'stylesheet parsed' : 'no sheet';
+  });
+  check('media decoder inventory (no load)', function () {
+    var v = document.createElement('video'), a = document.createElement('audio');
+    var types = ['video/mp4', 'video/webm', 'video/ogg', 'audio/mpeg', 'audio/ogg', 'audio/wav'];
+    var out = [], i;
+    for (i = 0; i < types.length; i++) {
+      try { out.push(types[i] + '=' + (types[i].indexOf('video/') === 0 ? v.canPlayType(types[i]) : a.canPlayType(types[i]))); }
+      catch (e) { out.push(types[i] + '=exception'); }
+    }
+    return out.join(', ');
+  });
+  check('WebSQL presence only', function () { return typeof window.openDatabase; });
+  check('IndexedDB presence only', function () { return typeof window.indexedDB; });
+  check('AppCache presence only', function () { return typeof window.applicationCache; });
+  check('protocol parser inventory', function () {
+    var values = ['about:blank', 'data:text/plain,x', 'file:///etc/passwd', 'javascript:void(0)', 'chrome://version/'];
+    var out = [], i, a;
+    for (i = 0; i < values.length; i++) { a = document.createElement('a'); a.href = values[i]; out.push(a.protocol + '|' + a.pathname); }
+    return out.join(' ; ');
+  });
+  function internalPage(label, url) {
+    try {
+      var f = document.createElement('iframe'), done = false;
+      f.style.display = 'none';
+      function finish(v) {
+        if (done) return; done = true; line(label + ': ' + v);
+        try { document.body.removeChild(f); } catch (e) {}
+      }
+      f.onload = function () {
+        var access = 'inaccessible';
+        var text = '';
+        try {
+          access = f.contentDocument && f.contentDocument.location ? 'loaded' : 'no-document';
+          if (f.contentDocument && f.contentDocument.body) text = String(f.contentDocument.body.innerText || f.contentDocument.body.textContent || '').replace(/\s+/g, ' ').slice(0, 420);
+        } catch (e) { access = 'loaded/inaccessible'; }
+        finish('load/' + access + (text ? ' text=' + text : ''));
+      };
+      f.onerror = function () { finish('error'); };
+      document.body.appendChild(f); f.src = url;
+      setTimeout(function () { finish('timeout'); }, 1200);
+    } catch (e) { line(label + ': constructor ' + e.name); }
+  }
+  internalPage('chrome://version', 'chrome://version/');
+  internalPage('chrome://plugins', 'chrome://plugins/');
+  internalPage('chrome://gpu', 'chrome://gpu/');
+
+  line('--- native bridge inventory ---');
+  check('window.sraf', function () { return typeof window.sraf + ' {' + props(window.sraf, 20) + '}'; });
+  check('sraf_ext', function () {
+    if (!window.sraf_ext) return 'absent';
+    return props(window.sraf_ext, 30);
+  });
+  check('sraf_ext send descriptors', function () {
+    if (!window.sraf_ext) return 'absent';
+    return 'send=' + typeof window.sraf_ext.send + ', sendSync=' + typeof window.sraf_ext.sendSync;
+  });
+  check('sraf groups', function () {
+    if (!window.sraf_ext) return 'absent';
+    return ['ui','browser','tabs','view'].map(function (k) { return k + '=' + props(window.sraf_ext[k], 18); }).join(' | ');
+  });
+  check('native constructors', function () {
+    return 'mtvapiA=' + typeof window.mtvapiA + ', mtvapiB=' + typeof window.mtvapiB;
+  });
+  check('native prototype names', function () {
+    var r = [], k, d, p;
+    for (k = 0; k < 2; k++) {
+      d = Object.getOwnPropertyDescriptor(window, k ? 'mtvapiB' : 'mtvapiA');
+      p = d && d.value && d.value.prototype;
+      r.push((k ? 'B' : 'A') + '=' + (p ? Object.getOwnPropertyNames(p).join(',') : 'absent'));
+    }
+    return r.join(' | ');
+  });
+  check('SRAF MIME/plugin names', function () {
+    var r = [], i, m;
+    if (!navigator.mimeTypes) return 'mimeTypes absent';
+    for (i = 0; i < navigator.mimeTypes.length; i++) {
+      m = navigator.mimeTypes[i];
+      if (/sraf|oipf|hbbtv|mstar/i.test(String(m.type) + ' ' + String(m.description || ''))) r.push(m.type);
+    }
+    return r.length ? r.join(', ') : 'no SRAF-like MIME';
+  });
+  check('SRAF object plugin inventory', function () {
+    var o = document.createElement('object'), p, r = [];
+    o.type = 'application/sraf+base'; o.id = 'sraf_probe_object';
+    o.style.display = 'none'; document.body.appendChild(o);
+    try {
+      p = Object.getOwnPropertyNames(o);
+      for (var oi = 0; oi < p.length && oi < 40; oi++) r.push(p[oi] + '=' + typeof o[p[oi]]);
+      if (o.__proto__) r.push('proto=' + Object.getOwnPropertyNames(o.__proto__).slice(0, 40).join(','));
+    } finally {
+      try { document.body.removeChild(o); } catch (e) {}
+    }
+    return r.length ? r.join(', ') : 'empty';
+  });
+  check('OIPF/HbbTV object inventory', function () {
+    var types = ['application/oipfconfiguration', 'application/oipfapplicationmanager', 'application/hbbtvcsmanager', 'application/oipfgatewayinfo'];
+    var out = [], i, o, p, j, names;
+    for (i = 0; i < types.length; i++) {
+      o = document.createElement('object'); o.type = types[i]; o.style.display = 'none'; document.body.appendChild(o);
+      names = [];
+      try {
+        p = Object.getOwnPropertyNames(o);
+        for (j = 0; j < p.length && j < 25; j++) names.push(p[j] + '=' + typeof o[p[j]]);
+        if (o.__proto__) names.push('proto=' + Object.getOwnPropertyNames(o.__proto__).slice(0, 25).join(','));
+      } catch (e) { names.push('exception:' + e.name); }
+      try { document.body.removeChild(o); } catch (e2) {}
+      out.push(types[i] + '{' + (names.length ? names.join(',') : 'empty') + '}');
+    }
+    return out.join(' | ');
+  });
+  check('SRAF command constants', function () {
+    var a = [], n = Object.getOwnPropertyNames(window), i;
+    for (i = 0; i < n.length && a.length < 35; i++) if (/^SRAF_CMD_/.test(n[i])) a.push(n[i] + '=' + window[n[i]]);
+    return a.length ? a.join(', ') : 'none';
+  });
+
+  line('--- local transport only ---');
+  check('same-origin fetch presence', function () { return typeof window.fetch; });
+  check('WebSocket constructors', function () { return typeof WebSocket; });
+  function ws(label, url) {
+    try {
+      var w = new WebSocket(url), done = false;
+      function finish(v) { if (done) return; done = true; line(label + ': ' + v); try { w.close(); } catch (e) {} }
+      w.onopen = function () { finish('open; no frame sent'); };
+      w.onerror = function () { finish('error'); };
+      w.onclose = function () { if (!done) finish('closed'); };
+      setTimeout(function () { finish('timeout'); }, 1400);
+    } catch (e) { line(label + ': constructor ' + e.name); }
+  }
+  var probeHost = window.location.hostname;
+  ws('WebUI 3697', 'ws://' + probeHost + ':3697');
+  ws('HbbTV 7681', 'ws://' + probeHost + ':7681');
+  line('RESULT: inventory only; no file read, native call, command, navigation, malformed frame, or persistent write.');
+  setTimeout(sendReport, 1800);
+}());
+</script>
