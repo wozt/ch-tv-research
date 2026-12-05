@@ -163,3 +163,19 @@ The next acceptable memory experiment, after its pool id and full lifecycle
 are recovered, is `MApi_CMA_Pool_*`. It must allocate, map, synchronize, and
 release every buffer it supplies. Never use a VDEC frame PA returned from a
 service-owned stream as input to EGL, DirectFB, or a CPU mapping.
+
+## CMA ioctl envelopes are not allocation authority (2026-12-05)
+
+The `/dev/cmapool` ioctl sizes and word positions can be recovered from
+`liblinux.so`, but the stock `cmapool` driver source is absent. Do not turn
+that partial ABI into a live probe by guessing a pool ID, flags, address
+meaning, or cache operation. `MApi_CMA_Pool_GetMem` exposes an output only
+under a driver-returned flag; it does not prove that output is a PA or that it
+belongs to the caller's VDEC instance.
+
+The constructor VDEC dynamic-CMA path is callback-driven by HVD/MVD and uses
+private main/backward buffer classes. Those classes are not `/dev/cmapool`
+pool IDs. A direct pool allocation without the same driver-mediated VPU state
+could reproduce the ES-reader failure or cause unsynchronised DMA. Until a
+complete allocate/map/cache/return/release contract is demonstrated, run only
+the offline `cma_contract` self-test; do not open `/dev/cmapool` on the TV.

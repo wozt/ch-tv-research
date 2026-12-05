@@ -19,6 +19,20 @@
 > vendor CMA caller, then perform a
 > reversible allocate/map/free-only test before stream acquisition.
 
+> **Dec 5, 2026 — CMA ABI recovered, but the allocation contract is not
+> complete.** `liblinux.so` establishes the exact ioctl envelopes for
+> `/dev/cmapool`: INIT `0xc0285000` (40 bytes), GET_MEM `0xc0205002`
+> (32), PUT_MEM `0xc0185003` (24), and RELEASE `0x40045004` (4). A
+> map-capable init registers its returned range through MPool; release
+> removes that range and unmaps it. The stock VDEC module's dynamic-CMA
+> path instead works through HVD/MVD allocation callbacks and its private
+> main/backward buffer classes (1/3); those are not demonstrated CMA pool
+> IDs. The actual `cmapool` driver source, legal pool ID, request-field
+> semantics, returned-address meaning, and cache hand-off remain absent.
+> Therefore a functional standalone allocation/VDEC prototype is still
+> unsafe. `tools/vdecprobe/cma_contract.c` is an offline-only ABI/marshalling
+> self-test and performs no device I/O. No TV test was run.
+
 > **Dec 5, 2026 — native PIP re-integration is blocked at boot-time
 > provisioning, not at an undocumented XC call.** MBoot parses the boot
 > `mmap.ini` layout and establishes the `LX_MEM*` topology consumed by the

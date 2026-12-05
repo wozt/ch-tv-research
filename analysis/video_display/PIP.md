@@ -371,3 +371,17 @@ zero-copy decision is deferred until the standalone VDEC allocator can supply
 an owned allocation, plane geometry, cache/sync rules, and safe lifetime.
 The only acceptable fallback is a controlled copy through an allocator-supplied
 CPU mapping into GLES2 textures. There is no safe direct PA mapping fallback.
+
+## 2026-12-05 — CMA investigation gates the custom VDEC producer
+
+The CMA study recovered the `/dev/cmapool` ioctl envelopes and the library's
+pool-map teardown sequence, but not a legal pool ID, returned-address
+semantics, cache hand-off, or the stock driver's allocation policy. The
+constructor's VDEC module uses a separate HVD/MVD dynamic-CMA callback path;
+its main/backward selectors are not user-visible CMA pool identifiers.
+
+Consequently, neither zero-copy EGL import nor a CPU YUV copy can start yet:
+both require a standalone VDEC allocation whose ownership, CPU mapping, cache
+state, and VPU release are demonstrated. The offline `cma_contract` checker
+documents only the recovered binary ABI and has no hardware path. HDMI3, XC,
+MMPlayerService buffers, and physical address mappings remain untouched.

@@ -1118,3 +1118,55 @@ the allocation and synchronization information required by that descriptor.
 The controlled-copy fallback likewise requires a CMA-provided CPU mapping and
 cache contract; luma/chroma PAs must never be mapped directly. No EGL import
 or copy test is safe yet.
+
+## 2026-12-05 — CMA pool contract: exact envelopes, incomplete authority
+
+The SDK copy does not contain the stock `/dev/cmapool` driver source. Static
+analysis of the matching `liblinux.so` nevertheless recovers the user-space
+ABI exactly enough to reject invented requests:
+
+| Operation | ioctl | payload | library marshalling |
+| --- | --- | --- | --- |
+| pool init | `0xc0285000` | 40 bytes / 10 words | request: pool ID at word 0, flags at word 1; result words 0, 2, 6, 7, and 8 are copied to caller offsets 28, 32, 40, 44, and 48 |
+| allocate | `0xc0205002` | 32 bytes / 8 words | quantity at 0/1, request word at 3, fixed `0x1000` alignment at 4, returned pool handle at 6, flags at 7 |
+| return allocation | `0xc0185003` | 24 bytes / 6 words | pool handle at 0; caller words at offsets 8, 12, and 16 become payload words 2, 3, and 4 |
+| release pool | `0x40045004` | 4 bytes | returned pool handle |
+
+`GetMem` accepts an ioctl success only when the returned allocation flags have
+bit 2 set; only then does it copy driver word 2 to caller offset 24. The
+binary does not establish whether that word is a PA, bus address, offset, or
+opaque token, so it must not be used as any of those. `Init` keeps a
+process-local table of at most ten map-capable pools. Its flag bit 0 selects
+`mmap(PROT_READ|PROT_WRITE, MAP_SHARED)` and MPool PA-to-VA registration;
+flag bit 1 selects the MPool cached/non-cached attribute inversely to the
+library's `bNonCache` argument. `Release` removes the registered range and
+unmaps it, but does not prove that outstanding allocations were returned.
+Correct order is consequently: stop VPU/GPU access, return every allocation,
+then release the pool.
+
+The related PA-info (`0xc0285005`), user-VA (`0xc0105006`), and user-page
+unmap (`0xc0085007`) requests are also recovered by size, but their driver
+field semantics are not. No per-allocation cache flush/invalidate is present
+in these wrappers. The mapping attribute alone is not a cache-coherence
+protocol; a CPU-write-to-VPU and VPU-write-to-CPU hand-off still needs a
+vendor-proven synchronization operation. This remains a hard blocker.
+
+Static analysis of the stock `utpa2k.ko` makes the VDEC relationship more
+precise. Its dynamic-CMA allocation callback polls HVD/MVD allocation and
+release status, receives allocation information through private driver calls,
+and supplies it to the internal NDEC allocator. V2 initialisation retrieves
+registered buffer information for class 1 (main) and class 3 (backward), then
+sets its maximum CMA sizes. The function named
+`_VDEC_EX_NdecAllocator_CMAPoolSelect` accepts only selector 3, but this is
+an internal buffer-class selector, not evidence that CMA pool ID 3 is valid
+for `/dev/cmapool`. The module imports the four CMA wrapper symbols weakly,
+yet the recovered allocation callback does not make a direct user-pool call.
+
+This explains why a guessed `MApi_CMA_Pool_Init` sequence cannot yet repair
+the ES-reader timeout: VDEC needs the driver-mediated allocation state and
+its VPU shared/control-memory registration, not merely a user process that
+can open a pool. The missing driver source or a fully decoded, safe vendor
+caller is required before a live allocation-only experiment. Until then,
+`tools/vdecprobe/cma_contract.c` is deliberately an offline marshalling
+self-test: it opens no device and cannot allocate, map, initialise VDEC, or
+release a frame.

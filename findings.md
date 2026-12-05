@@ -3250,3 +3250,30 @@ and carries `private_data` at offset 34 plus `queue_index` at offset 38.
 needs a different, private versioned descriptor and does not accept a VDEC
 frame record directly. These findings rule out raw PA import and any attempt
 to release a service frame.
+
+## Dec 5 — CMA pool ABI is recoverable; standalone ownership is not yet proven
+
+`liblinux.so` defines the observed `/dev/cmapool` request envelopes: INIT
+`0xc0285000`/40 bytes, GET_MEM `0xc0205002`/32 bytes, PUT_MEM
+`0xc0185003`/24 bytes, and RELEASE `0x40045004`/4 bytes. Init copies a
+returned pool handle to caller offset 28. With its map flag set, it maps the
+returned pool range and registers it through `MsOS_MPool_Add_PA2VARange`; the
+matching release removes that mapping and unmaps it. GetMem always requests
+`0x1000` alignment and exposes a returned driver word only when its result
+flags carry bit 2.
+
+Those facts are insufficient to make an allocation safe. The stock driver
+source is not present, so the pool ID namespace, flag meanings, output-word
+meaning, allocation ownership, and cache synchronization rules remain
+unknown. In particular, the returned word is not proven to be a PA or a CPU
+mapping. The wrapper supplies no per-allocation cache maintenance.
+
+The stock VDEC module confirms that its dynamic-CMA lifecycle is driver-led:
+it receives allocation/release data from HVD/MVD callbacks and uses internal
+buffer classes 1 (main) and 3 (backward). These are not demonstrated
+`/dev/cmapool` pool IDs. Thus direct CMA wrapper calls cannot currently be
+used to cure `ES Reader Check timeout`; they could create an unrelated or
+incorrectly synchronized allocation. An offline-only ABI checker now asserts
+the recovered layouts and request marshalling; it has no device I/O. No
+hardware test, allocation, VDEC init, MMPlayerService access, or physical
+mapping was performed.
