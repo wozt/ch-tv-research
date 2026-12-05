@@ -278,6 +278,28 @@ def main():
                 return 0
         print("ERR ssh push failed on both hosts")
         return 1
+    elif cmd == "exec":
+        # tvctl.py exec <shell command> — run a command on the TV over
+        # direct SSH (no tvtool socket needed). stdout+stderr returned.
+        import subprocess
+        arg = " ".join(sys.argv[2:])
+        if not arg:
+            print("usage: tvctl.py exec <shell command>")
+            return 1
+        key = os.path.expanduser("~/.ssh/tv_chiq_key")
+        opts = ["-i", key, "-o", "StrictHostKeyChecking=no",
+                "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
+                "-o", "UserKnownHostsFile=/dev/null"]
+        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+            r = subprocess.run(
+                ["ssh"] + opts + [f"root@{ip}", arg],
+                capture_output=True)
+            if r.returncode != 255:  # 255 = ssh-level failure, try next host
+                sys.stdout.buffer.write(r.stdout)
+                sys.stderr.buffer.write(r.stderr)
+                return r.returncode
+        print("ERR ssh exec failed on both hosts")
+        return 1
     elif cmd in ("qseq", "fullboot", "bootoad", "rootfsboot",
                  "gocustom", "gostock", "stock"):
         # qseq "cmd1;cmd2;..."  — queue+run a literal U-Boot sequence
@@ -292,7 +314,7 @@ def main():
         # gostock / stock        — CUSTOM->STOCK: plain reboot -> stock autoboot
         print(ctl([cmd + (" " + arg if arg else "")]).decode(errors="replace").strip())
     else:
-        print(f"unknown cmd {cmd!r} — try: ping status uart seq dif send sendtcp tcpshell tcrecv tctail raw recv tail dump expect patch autopatch spam flash reboot poweroff quit restartgui sh get put getdir gettree qseq fullboot bootoad rootfsboot gocustom gostock help")
+        print(f"unknown cmd {cmd!r} — try: ping status uart seq dif send sendtcp tcpshell tcrecv tctail raw recv tail dump expect patch autopatch spam flash reboot poweroff quit restartgui sh get put getdir gettree exec qseq fullboot bootoad rootfsboot gocustom gostock help")
         return 1
     return 0
 

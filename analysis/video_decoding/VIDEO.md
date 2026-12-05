@@ -901,3 +901,68 @@ ou OPTEE TA via cmd). Puis PushDecQ/GetNextDispFrame.
 - A explorer: comment le stock (libmmsdk/MMAPInfo) appelle
   MPool_Mapping/Add_PA2VARange pour les regions VDEC de mmap.ini,
   et avec quels MIU/offset.
+
+## SESSION 2026-12-04 — FW TROUVE + charge via blob embarque; blocker = sharemem/ES-reader
+
+### Percée 1: PA->VA mappings (confirme)
+- vdecprobe/v2probe appellent desormais MsOS_MPool_Mapping_Dynamic sur les
+  4 regions VDEC de /config/mmap.ini avant Init: PA2KSEG1(NULL) -> VA
+  valides (0xb5d10000, 0xb4cb0000, 0xaa12c000...). Hypothese PA2KSEG1
+  CONFIRMEE comme cause du "null va" userspace.
+
+### Percée 2: VPU firmware = blob embarque dans utpa2k.ko
+- HAL_VPU_EX_LoadCode (ko 0x365414) disasm complet: param={dst@0,?@4,
+  size@8,src@12,type@16}. Switch sur type: 2(FLASH)->ret 0 TOUJOURS,
+  1(DRAM)->copy/decompress depuis src, autre(NONE=0)->chemin par defaut
+  avec src LITTERAL .rodata+0x40ca8, taille copy 0x118278, src
+  decompress 0xD75D0.
+- Les 3 literals (0x3657b0/b4/b8) sont R_ARM_ABS32 vers .rodata ->
+  blob a l'offset fichier 0x436fd8+0x40ca8 = 0x43BC80.
+- Blob[0..7] = "VDEC32R2@M732200" : b[6]=0x52('R'), b[7]=0x32('2') =
+  exactement le check LoadCode. GetPerf (0x3642c4) verifie magic
+  "VDEC32" a +0 ET +0xe8 -> si magic: ms_VDECDecompress (FW COMPRESSE),
+  sinon memcpy brut. Le blob .ko a le magic -> chemin decompress.
+- Donc eFWSourceType=NONE(0) charge le FW embarque automatiquement.
+  FW source DRAM possible: passer le blob (ou extrait) a PA connu,
+  kernel choisit copy vs decompress via GetPerf(src).
+
+### Résultat run fwsrc=0 (cold boot, stream OK sid=0x4040)
+- PLUS de "Load VDEC f/w code in Normal World" / "LoadCode fail".
+- FW decompressé, task VPU creee, mailbox commands envoyees.
+- NOUVEAU BLOCKER: "Task 0 ES Reader Check timeout" ->
+  HAL_VPU_EX_CheckEsReaderSupport poll GetData(0x1316)==2 pendant ~1s
+  -> timeout -> "Check ES Reader Support failed!" -> Task create fail.
+- Symptomes sharemem:
+  * "set PA ShareInfoAddr[0] = 0xffffffff" (share info jamais enregistree)
+  * "task share info offset = 0xffffffff"
+  * ctl_init_done: version=0x3e907a85 statue=0x943538ac ... = GARBAGE
+    (le CPU lit le control block la ou le FW ecrit -> pas au meme endroit)
+  * "Send ARG 0x100000 to HVD" en boucle = attend ack FW jamais recu.
+- GetSHMAddr (VPU 0x3678d4): retourne ctx[0xbd] seulement si ctx[0xc5]!=0,
+  sinon 0 -> SetShareInfoAddr(taskid,0) DESACTIVE le share info.
+  ctx[0xbd]/[0xc5] sont des flags bytes (strb) remplis par le chemin
+  InitShareMem (HAL_HVD_EX_InitShareMem 0x35d420, memzero 0x2000 sur
+  GetShmAddr(0x35b5c8)).
+- Ordre suspect dans le log: SetShareInfoAddr (1088.465882) AVANT
+  InitShareMem (1088.465990) -> share info enregistree avant d'etre
+  ecrite? a verifier.
+- NDec allocator: "Out: PB addr=0x08C00000 size=0x60000" = DrvProc place
+  DANS la region Bitstream (probablement by design). "Out: FB size=0"
+  a verifier (FB=0x9c00000/ac00000fourni mais Out FB size=0).
+- PreSetControl SHAREMEM_BASE(0x2303)=0x8AC0000 -> ret 0x5 (pas 0x1!).
+
+### Pistes suivantes (par cout)
+1. Capturer le dmesg d'une LECTURE VIDEO STOCK reussie (chicken/mmplayer)
+   pour comparer: FW type utilise, ShareInfoAddr value, GetSHMAddr path,
+   ordre InitShareMem vs SetShareInfoAddr. Reference trace = cle.
+2. RE qui remplit ctx[0xc5]/ctx[0xbd] (InitShareMem 0x35d420 suite) et
+   pourquoi l'ordre semble mauvais -> peut-etre un PreSetControl manquant
+   (SHAREMEM_BASE ret 0x5 = rejet?) ou un champ InitParam non rempli
+   (u32DrvProcBufAddr sharemem? VlcBinarySrcAddr?).
+3. Vérifier layout SysConfig: kernel a affiche Drv=0x8c00000 (pas notre
+   0x8AC0000) -> soit by-design (PB dans BS), soit offset decode
+   different. Comparer avec ce que stock vdplayer ecrit (sp+0x28..0xa0
+   dans libvdplayer 0x4358e298+).
+4. V2 API (v2probe): bloque plus tot sur RegisterBufferInfo — la voie
+   V2 exige buffers enregistres (RegisterBufferInfoByInitParm); peut
+   contourner tout ce chemin V1. A retester avec les mappings MPool OK.

@@ -220,8 +220,17 @@ Note `u8Volume` is steep at the bottom: percent 1 -> 0x4700,
 
 #### Still open
 
+- VALIDATED 2026-12-03: full-track playback of clair.mp3 (9.1 MB,
+  ~10 min) via runaudhw.sh auto volume — fed=100%, okF=13079, errF=0,
+  clean self-exit (DECCMD_STOP + ExitAudioSystem), no leftover process.
+- `audhw` argv[5] = max duration seconds (0 = whole file); exits by
+  itself with DECCMD_STOP + ExitAudioSystem. SIGTERM/SIGINT/SIGHUP also
+  trigger the same clean early-stop path (no FileEnd, ~1.5 s drain).
+  NEVER kill audhw mid-play externally — that left the MAD DSP in
+  PLAYFILE state and froze the TV (2026-12-03 incident).
 - Audio glitches: ~0.5 s stale fragment at start (reduced from ~2 s by
-  full-ring zeroing), random mid-track skip, "tadadada" stutter at end.
+  full-ring zeroing), random mid-track skip. (The "tadadada" heard at end of
+  Clair de Lune playback was the music itself, not a glitch.)
   ES feed is complete (`fed`=file size, `okF`≈all frames, `errF`=0,
   pcm drains to 0). Suspects: decoder bit-reservoir on ring wrap,
   residual PCM mid-ring, EOF padding semantics.
@@ -254,6 +263,9 @@ clips / direct /dev/snd writer / mpg123 own output module.
   HAL_SOUND_GetAbsoluteVolume.
 - UI volume source of truth: `tbl_SoundSetting.Volume` in
   /Customer/user_setting.db (SQLite, 0-100 scale — matches OSD).
+  `tools/audhw/getvol` reads it live (libsqlite3, read-only open);
+  runaudhw.sh vol arg "auto" (default) uses it, explicit 0-100 or -1
+  overrides.
 - DO NOT restore raw T3 MMIO regs — they don't carry the effective
   volume. Always go through MApi_AUDIO_SetAbsoluteVolume.
 - Optional recalibration: inject KEY_VOLUMEDOWN(114)+KEY_VOLUMEUP(115)

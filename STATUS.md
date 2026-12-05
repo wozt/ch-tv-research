@@ -1,5 +1,35 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 5, 2026 — dfbplay WORKS end-to-end**: `tools/dfbplay/dfbplay`
+> plays video into OUR DirectFB window rect on the HDMI3 display,
+> hardware-decoded via playbin2/mdmp + tvos MMPlayerService, no chicken
+> involvement. Key facts: (1) `MM_CreateMediaItem` is refused unless the
+> system input source is STORAGE(34) — dfbplay saves the current source
+> via TvManager (`setInputSource` is a STATIC method, first arg = source
+> not `this`), switches to 34 before pipeline start, restores it on exit
+> (incl. SIGINT/SIGTERM). (2) `dfbvideosink surface=` injection memcpy's
+> raw frames only — DEAD END for YUV->RGB; the working path is
+> `video-sink=fakesink` (DFBVID=fakesink) + mdmp `rect_x/y/width/height/
+> rect_set/rect_video_mute=0` props so the SERVICE display plane draws
+> at our coords while our DF window stays as overlay UI. (3) mdmp never
+> posts a bus EOS — dfbplay detects end via playbin2 position/duration
+> query (GST_FORMAT_TIME). File can live anywhere readable
+> (`/home/media500/test.mp4`), USB stick not needed. Clean exit verified:
+> "position -> EOS", `setInputSource(25)`, "good bye". Remaining: real
+> overlay UI in the DF window, audio path (currently fakesink = silent),
+> longer files / seek / loop. See findings.md.
+
+> **Dec 4, 2026 — video-in-our-surface path found**: decode works via
+> playbin2/mdmp when chicken's USB file selector is open (input source
+> STORAGE). Image was invisible because playbin2 routes decoded frames
+> to `dfbvideosink`, which creates its own window on video layer 2 —
+> behind the chicken UI. KEY FINDING: `dfbvideosink` has a `surface`
+> property (gpointer = IDirectFBSurface*) — inject OUR DF surface and
+> the sink memcpy's frames into it => video appears exactly where OUR
+> window is ("a la place de la mire"). Built `tools/dfbplay/` (caps ->
+> DSPF map, layer-selectable DF window, surface injection). UNTESTED.
+> See findings.md.
+
 > **Dec 3, 2026 (night) — workspace reorganization**: full eMMC backup
 > verified in `backup_02_12_2026/` (raw image == device size, 21
 > per-partition extracts + boot0/boot1; RPMB not readable — secure

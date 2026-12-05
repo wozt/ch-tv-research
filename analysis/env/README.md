@@ -10,5 +10,11 @@ MStar env layout (verified on real dumps):
 - Required vars enforced by `tools/envfix/` (runs at boot + 60s watchdog):
   `partial_partition=ON` (cold-boot panel/cusdata mount) and `db_table=1`
   (keeps MBOOT on read_dbtable instead of rewriting the MPOOL panel record).
+- Root cause of the OFF flip (SDK source MsSecureBoot.c): MBOOT
+  authenticates RFS/MSLIB/APP every boot; with partial auth ON it checks
+  ONE RANDOM sub-image per partition. A transient Secure_doAuthentication
+  failure (bad eMMC read / crypto glitch) → DisablePartialAuthentication
+  → setenv OFF + saveenv → Secure_HaltCPU. envfix repairs the symptom;
+  the transient itself is not preventable from user space.
 - History: partial_partition flipped OFF twice → "Panle is not ready"
   warmboot loop. See `../secureboot/unbrick/UNBRICK.md` and `../findings.md`.

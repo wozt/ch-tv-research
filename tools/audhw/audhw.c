@@ -12,6 +12,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <signal.h>
+#include <time.h>
 
 typedef unsigned char  MS_U8;
 typedef unsigned short MS_U16;
@@ -175,8 +177,15 @@ static int mmio_absvol(int path) {
     return ((hi & 0x7f) << 8) | (lo >> 5);
 }
 
+static volatile sig_atomic_t g_stop = 0;
+static void on_sig(int s) { (void)s; g_stop = 1; }
+
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/Customer/skrillex_128b.mp3";
+    // argv[5] = max play duration in seconds (0/absent = whole file).
+    // SIGTERM/SIGINT/SIGHUP also trigger a clean early stop.
+    double maxsec = argc > 5 ? atof(argv[5]) : 0.0;
+    signal(SIGTERM, on_sig); signal(SIGINT, on_sig); signal(SIGHUP, on_sig);
     setbuf(stdout, NULL);
     printf("audhw2: file=%s\n", path);
 
@@ -509,17 +518,26 @@ int main(int argc, char **argv) {
 
         unsigned fed = 0;
         long idle = 0;
+        time_t t0 = time(NULL), last_prt = 0, last_vol = 0;
+        int timed_out = 0;
         for (long i = 0; fed < (unsigned)st_size; i++) {
+            if (g_stop || (maxsec > 0 && difftime(time(NULL), t0) >= maxsec)) {
+                timed_out = 1; break;
+            }
             unsigned waddr = 0, wbytes = 0;
             int req = MApi_AUDIO_CheckInputRequest(&waddr, &wbytes);  // classic path -> DEC1
-            if (i % 40 == 0)
+            time_t now = time(NULL);
+            if (now - last_prt >= 2) {
+                last_prt = now;
                 printf("t=%ld req=%d addr=0x%x bytes=%u fed=%u dec=%d okF=%lld rate=%lld bufA=0x%llx bufSz=%llu\n",
                        i, req, waddr, wbytes, fed, MApi_AUDIO_GetDecStatus(),
                        MApi_AUDIO_GetCommAudioInfo(INFO_ADEC1_okFrmCnt),
                        MApi_AUDIO_GetCommAudioInfo(INFO_ADEC1_sampleRate),
                        MApi_AUDIO_GetCommAudioInfo(0x0A),
                        MApi_AUDIO_GetCommAudioInfo(0x09));
-            if (i % 20 == 0) {
+            }
+            if (now - last_vol >= 10) {
+                last_vol = now;
                 printf("vol:");
                 for (int p = 0x30; p <= 0x37; p++)
                     printf(" %x=%x", p, HAL_SOUND_GetAbsoluteVolume(p));
@@ -554,12 +572,25 @@ int main(int argc, char **argv) {
             MApi_AUDIO_SetInput();           // notify DSP: data written
             MsOS_FlushMemory();
         }
-        printf("uboot fed=%u / %ld done=%u cmd0=%d cmd1=%d\n", fed, st_size,
-               MApi_AUDIO_CheckPlayDone(), MApi_AUDIO_GetCommand(0), MApi_AUDIO_GetCommand(1));
+        printf("uboot fed=%u / %ld done=%u cmd0=%d cmd1=%d%s\n", fed, st_size,
+               MApi_AUDIO_CheckPlayDone(), MApi_AUDIO_GetCommand(0), MApi_AUDIO_GetCommand(1),
+               timed_out ? " EARLY-STOP" : "");
+        if (timed_out || g_stop) {
+            // clean early exit: no FileEnd (file not finished), brief drain,
+            // STOP the decoder, leave no DSP state hanging for the next run
+            for (int i = 0; i < 15 && !g_stop; i++) {
+                usleep(100000);
+                if (MApi_AUDIO_GetCommAudioInfo(INFO_ADEC1_pcmBuf_level) <= 0) break;
+            }
+            MApi_AUDIO_SetCommand(DECCMD_STOP);
+            usleep(30000);
+            MApi_AUDIO_ExitAudioSystem();
+            close(fd); return 0;
+        }
         MApi_AUDIO_FileEndDataHandle(0);
         MApi_AUDIO_FileEndNotification();
         // drain: wait until the PCM buffer empties (decoder keeps playing out)
-        for (int i = 0; i < 600; i++) {
+        for (int i = 0; i < 600 && !g_stop; i++) {
             usleep(100000);
             long long lvl = MApi_AUDIO_GetCommAudioInfo(INFO_ADEC1_pcmBuf_level);
             if (i % 10 == 0)

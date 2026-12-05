@@ -2931,3 +2931,164 @@ names. Full chain documented in `analysis/video_decoding/HDMI3_RE.md`.
   its whole logmsg() to UART cyan.
 - Deployed: /home/chiq + /Customer for ulog/phoneblock/envfix/irserv;
   FastLogo.sh updated. Verified live: colored bars visible on UART.
+
+## TimerManager "Fail to connect" — RESOLVED (not a network issue)
+
+- `/mslib/libtimermanager.so` + `libtimermanagerservice.so` are **Binder
+  IPC libs**, not a daemon: `mstar.ITimerManagerService` is hosted inside
+  **tvos** (`TimerManagerService::instantiate`, pid under svcmgr).
+  chicken is the CLIENT ("Fail to connect to TimerManager service.").
+- Local IPC only — phoneblock cannot block it. The error is a **boot
+  race**: chicken connects before tvos finishes service instantiation,
+  then retries/succeeds.
+- The on-screen error seen during the cold-boot incidents was a
+  *symptom* of `partial_partition=OFF` (missing cusdata/panel data →
+  degraded tvos/chicken init), not an independent fault. envfix covers it.
+- Verified live: tvos pid running under svcmgr, 0 TimerManager errors
+  in /tmp/db.log, chicken (MSystem::Run) sleeping normally.
+- No bypass needed — nothing to bypass. If it ever wedges, restarting
+  tvos via svcmgr re-registers the service.
+
+## partial_partition OFF flip — ROOT CAUSE IDENTIFIED (SDK source)
+
+Source: `analysis/sdk/mstar-mboot/MstarApp/src/secure/MsSecureBoot.c`
+(strings in MBOOT.bin match verbatim → same build).
+
+Boot flow (`FileSystem_Authentication`, runs every boot):
+- Authenticates only `{"RFS","MSLIB","APP"}` — stock signed partitions,
+  NOT our mods (customer/cusdata are not in the list).
+- `partial_partition=ON` → `IsDoingPartialAuthentication()` TRUE →
+  `IsImageRight()` checks only ONE **random** sub-image per partition
+  (`partition_num = getRandNum() % numOfSubImage`) — fast boot.
+- `OFF`/absent → checks ALL sub-images (full auth).
+- On `Secure_doAuthentication` failure (RSA verify + SHA256 memcmp of
+  the image bytes read back from storage):
+  `DisablePartialAuthentication()` → `setenv OFF` + **`saveenv`**
+  (persists!) → return -1 → `Secure_HaltCPU()` (boot_error.jpg + hang).
+- After all partitions pass → `EnablePartialAuthentication()` → ON.
+
+So the OFF flip = a **transient authentication failure** on a randomly
+picked sub-image: bad eMMC read (this 4 GB chip is old), DMA/cache
+glitch, or RSA-engine hiccup — NOT a software trigger we control.
+Once OFF is saved, the next boot's panel/cusdata mount path breaks
+("Panle is not ready") → warmboot brick loop until env is repaired.
+
+envfix remains the correct mitigation (repairs all 4 env copies post-
+boot). There is no user-side way to prevent the transient failure;
+the only stronger fix would be patching MBOOT (signed — not feasible).
+
+## MMPlayerService client path — major progress (video decode via service)
+
+Goal: play video into our own surface via the stock MMPlayer stack.
+
+Architecture discovered:
+- chicken movie playback = `MSrv_MediaBrowser` (libmsrv_mmbrowser_ipc,
+  linked) -> `MSrv_MediaFilePlayer` -> `MSrv_MM_PlayerInterface`
+  (libmsrv_mmplayer_ipc.so, binder transport) -> `mstar.mmplayer`
+  binder service hosted inside **tvos** (it dlopens
+  libmsrv_mmplayer_ipc.so).
+- tvos ALSO hosts the legacy AppIpc/shm `MMPlayerService`
+  (libmmplayerservice.so) used by gst `mdmp`/`playbin2` — same backend
+  (vdplayer/mmsdk), same service log prefix.
+- gst path works up to `MM_CreateMediaItem`:
+  `filesrc ! typefind ! mdmp` crashes in `prebufferSpy` unless a
+  `playbin2` ancestor exists; `playbin2 uri=file://...` reaches PLAYING,
+  service accepts client (`MM_Initialize OK`), then fails:
+  `[ERR][PT_Display_InitializeEx] InitializeDisplayPath FAIL` ->
+  `MM_CreateMediaItem Fail: Invalid argument` (was ENOENT once).
+- Root cause candidate: `PT_Display_InitializeEx` (libmmsdk_porting,
+  runs in tvos) calls `MSrv_Control::GetCurrentInputSource()` and
+  requires STORAGE(34) or RVU(41). tvos's per-process MSrv_Control
+  mirrors the SYSTEM input source, which chicken sets to STORAGE via
+  `TvManager::setInputSource` (binder `mstar.TvManager`) when entering
+  the media file selector (call site inside
+  `DMPFileSelectorFrame::ProcessDMFileSelectFrameEvent`). Our gst
+  client never sets it -> display path init fails -> CreateMediaItem
+  fails downstream.
+- EINVAL is probably a cascade of the same display-path failure, not a
+  media-info problem: service `Client::MM_CreateMediaItem` just
+  forwards ST_MEDIA_INFO to `MSrv_MM_PlayerInterface`.
+
+Tool built: `tools/setsrc/` — calls `TvManager::setInputSource(int)`
+via dlopen (TvManager ctor + binder). First version HUNG (no binder
+threadpool -> TvManager::connect() registers ITvManagerClient, service
+may call back synchronously -> deadlock -> WDT reboot). v2 adds
+`ProcessState::self()->startThreadPool()` + step prints. UNTESTED.
+
+Pending test sequence (when TV usable):
+1. `setsrc 25` (HDMI3, sanity: prints current source, binder works?)
+2. `setsrc 34` (STORAGE)
+3. `gst-launch playbin2 uri=file:///Customer/usb/sda1/test.mp4`
+4. `setsrc 25` restore
+Watch: does screen show video (probably on TV's own display path, not
+our DF surface yet — window/rect still to be specified via
+MM_SetDisplayRectangle or UN_MM_INTERFACE_INIT).
+
+Open questions:
+- Does EINVAL persist after input source fix?
+- Which surface does the service render into by default (full screen?
+  does it need SetDisplayRectangle/window handle)?
+- Chicken's `MM_Interface_Init(UN_MM_INTERFACE_INIT)` /
+  `ST_MEDIA_BROWSER_INIT` struct layout not yet RE'd (large Init in
+  libmsrv_mmbrowser_ipc) — may carry the DF window/native window id.
+
+## 2026-12-04 — video display path cracked: dfbvideosink "surface" property
+
+- Working decode confirmed: with chicken's USB **file selector** open
+  (system input source = STORAGE), `gst-launch playbin2
+  uri=file:///Customer/usb/sda1/test.mp4` decodes fully
+  (init-ok/playing-ok/decode done/EOS) — audio heard, no image.
+- `libgstmdmp` `mdmp` element: decoder-style, src pads `video_src`
+  (video/x-raw-yuv ANY) + `audio_src` (audio/x-raw-int). playbin2
+  autoplugs `dfbvideosink` (only videosink on the box).
+- `dfbvideosink` (custom MStar, libgstdfbvideosink.so, Thumb-2) has a
+  **`surface` GObject property = gpointer = IDirectFBSurface***
+  (g_value_get_pointer, stored at obj+0x1f0). When set, the sink Locks
+  it and memcpy's decoded frames into it ("memcpy to an external
+  surface subsurface"), so **the surface pixel format must match the
+  negotiated caps fourcc** (I420/YV12/NV12/NV21/NV16/YUY2/UYVY/ARGB
+  all mapped to DSPF_*).
+- Without a foreign surface the sink creates its own window on the
+  video-capable layer (log: "layer 2 Gwin") which sits BEHIND the
+  chicken DF UI -> audio OK, image invisible. That is why nothing
+  showed.
+- `MDMP_SetDisplayRectangleEx` works (verified X/Y/W/H reaching
+  service) but positions the SERVICE-side plane, not the gst client
+  path — irrelevant once frames go to our surface.
+- `rect-video-mute` defaults TRUE on mdmp; `media-type-hint` Movie=2,
+  `app-type-hint`/`apptype-hint-string` exist (values still unknown).
+
+Tool built: `tools/dfbplay/` — playbin2 + PAUSED autoplug discovery of
+`mdmp0`/`dfbvideosink0`, reads negotiated caps (width/height/fourcc)
+from the sink pad, maps fourcc->DSPF_*, creates OUR OWN DF window +
+surface at (x,y) on a selectable layer (auto order 2,0,1,3..15),
+Injects the surface into the sink via `surface` prop, then PLAYING.
+Usage: `dfbplay <uri> [x y] [layer] [pixfmt]`. UNTESTED on TV.
+
+## Dec 5 — dfbplay validated end-to-end (service display path)
+
+The `dfbvideosink surface=` injection turned out to be a dead end for
+YUV->RGB: the sink only memcpy's raw frames (no colorspace conversion),
+and DF cannot scan out I420 anyway. The WORKING architecture:
+
+- `video-sink=fakesink` (env DFBVID=fakesink) discards gst frames; the
+  decoded video is shown by the SERVICE display plane instead, placed at
+  our coordinates via mdmp props `rect_x/rect_y/rect_width/rect_height/
+  rect_set` + `rect_video_mute=0` (set for the first ~2 s of playback).
+- Our own DF window stays on top as the overlay UI layer.
+- `MM_CreateMediaItem` is refused unless system input source == STORAGE
+  (34): dfbplay reads/restores it through TvManager. GOTCHA:
+  `TvManager::setInputSource*` are STATIC — first arg is the source
+  value, NOT a `this` pointer (passing an object ptr gave "value too
+  high"). dfbplay saves `getCurrentInputSource()`, switches to 34 before
+  pipeline start, restores it on exit and on SIGINT/SIGTERM.
+- mdmp never posts a bus EOS (it renders via the service); end-of-stream
+  is detected by polling playbin2 position vs duration
+  (gst_element_query + GST_FORMAT_TIME) every ~500 ms.
+- File location is irrelevant to the service as long as the path is
+  readable (`/home/media500/test.mp4` works; USB stick not needed).
+- Verified: 3/3 consecutive runs clean, rect 640x360@100,100 and
+  1280x720@0,0 both smooth, EOS -> setInputSource(25) -> "good bye".
+- UART noise during playback ([VIDEO][DEBUG] getVideoDelay / "Update
+  FW_DS zoom info" / DS:ADDR=0x88CD700 scaler writes) is stock tvos
+  debug logging, not an error.
