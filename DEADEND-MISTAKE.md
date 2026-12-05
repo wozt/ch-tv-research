@@ -148,3 +148,18 @@ updating refcounts and freeing an HVD/MVD/MJPEG frame. A descriptor received
 from an MMPlayerService-owned decoder must never be released, retained, or
 repurposed by an independent process. Build and validate an independent VDEC
 context first; use its matching V2 acquire/release pair.
+
+## Raw VDEC carve-out mapping is not an allocator (2026-12-05)
+
+Do not use `MsOS_MPool_Mapping_Dynamic`, `/dev/miomap`, or fixed VDEC
+addresses from `mmap.ini` to bootstrap an independent VDEC V2 instance. The
+old `v2probe` experiment proved only that an application can create a local
+PA-to-VA entry; it did not create an allocator-owned CPU/VPU shared region and
+led to the ES-reader/control-block failure path. `v2probe` is now an ABI-only
+audit and contains no such mapping or decoder initialization; the older
+`vdecprobe` fails closed before its mapping/release code.
+
+The next acceptable memory experiment, after its pool id and full lifecycle
+are recovered, is `MApi_CMA_Pool_*`. It must allocate, map, synchronize, and
+release every buffer it supplies. Never use a VDEC frame PA returned from a
+service-owned stream as input to EGL, DirectFB, or a CPU mapping.

@@ -37,6 +37,18 @@ extern VDEC_EX_Result MApi_VDEC_EX_IsAllBufferEmpty(VDEC_StreamId *pStreamId);
 
 int main(int argc, char **argv)
 {
+    /*
+     * This legacy probe embeds fixed VDEC carve-out addresses and includes a
+     * stream-release mode. Neither is valid for an independently-owned VDEC
+     * session. Keep the source as an RE reference, but make the executable
+     * fail closed until it is replaced by a CMA-owned implementation.
+     */
+    (void)argc;
+    (void)argv;
+    fputs("vdecprobe is disabled: fixed VDEC mappings and foreign-stream release are unsafe.\n",
+          stderr);
+    return 64;
+
     MS_U32 r;
     const MSIF_Version *ver = NULL;
     const VDEC_EX_Info *info = NULL;

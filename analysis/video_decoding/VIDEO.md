@@ -1056,3 +1056,65 @@ continuous retrieval. It is not yet a GPU export: recover the matching V2
 acquisition call, descriptor layout, cache rules, and import/copy mechanism.
 Do not query or release frames belonging to MMPlayerService, and do not map
 descriptor values as physical memory.
+
+## 2026-12-05 — independent V2 audit: allocator contract before ES-reader retry
+
+The former `v2probe` runtime path has been retired. It registered stock VDEC
+carve-outs with `MsOS_MPool_Mapping_Dynamic` and fed their fixed physical
+addresses to VDEC. That is neither an owned allocation nor a valid CPU/VPU
+shared-memory contract, and it must not be used by an independent decoder.
+
+Static analysis corrects one older ambiguity: `MApi_VDEC_EX_V2_Init` at
+`0x41e865e0` accepts `VDEC_EX_V2_StreamId *` followed by
+`VDEC_EX_V2_InitParam *`. It reads the packed id from `StreamId.u32Id` at
+offset 4, exactly as defined by the SDK. The former failure was therefore a
+resource/context failure, not an incompatible call shape. The initializer
+creates allocation tasks, configures HVD/MVD, and calls `MsOS_PA2KSEG1` for
+the CPU-visible VPU control/shared-memory path. A shared-memory PA alone is
+insufficient: its allocation must be registered for the current process.
+
+`liblinux.so` identifies the candidate supported allocation path.
+`MApi_CMA_Pool_Init` uses `/dev/cmapool` ioctl `0xc0285000`; on a successful
+map-capable pool it calls `MsOS_MPool_Add_PA2VARange` itself.
+`MApi_CMA_Pool_GetMem` then uses ioctl `0xc0205002`, and `PutMem` uses
+`0xc0185003`. This is materially different from an application mapping a
+guessed or stock PA. The exact pool identifier, allocation-request fields,
+and teardown requirements remain unrecovered, so no CMA call was made on
+hardware.
+
+This leaves the `ES Reader Check timeout` unresolved but bounded: do not
+retry it until all VDEC buffers and the shared control area are allocated,
+mapped, and released by the CMA-pool contract. Reusing the stock carve-outs
+or attempting to repair the VPU control block with a static PA is unsafe.
+
+## 2026-12-05 — V2 acquisition/release wire contract and Mali import boundary
+
+`_MApi_VDEC_EX_V2_GetNextDispFrame` fills a caller descriptor after obtaining
+the backend display record. The shipping library uses a packed 42-byte wire
+layout: luma PA 0, chroma PA 4, timestamp 8, IDs 12/16, pitch/width/height
+20/22/24, frame-type 26, field-type 30, firmware private data 34, and display
+queue index 38. The last two fields are required: `ReleaseFrame` validates
+them against its per-stream queue before it decrements ownership and calls the
+HVD/MVD/MJPEG free-frame method. The acquired descriptor must remain unchanged
+until GPU work has completed, then be released exactly once by its decoder.
+
+The SDK C declaration does not reproduce this packing with the host compiler,
+so `tools/vdecprobe/v2probe.c` now records the recovered wire form only as an
+ABI audit. It has no physical mapping, stream acquisition, VDEC init, or
+frame-release path. The legacy `vdecprobe` executable now fails closed before
+its fixed-address mapping or foreign-stream release code. Both ARM builds
+succeed; neither executable was deployed or run.
+
+Mali's `EGL_MST_image_native_buffer` accepts a separate native-buffer object,
+not a `VDEC_EX_V2_DispFrame`. Its checked fields are version `0x100` at 0,
+flags at 4, a driver-table format at 8, width/height/stride at 12/16/20, and
+backing fields through offset 40. The physical-import branch passes the
+fields at 24 and 32 through its page-alignment helper; flag bit 2 instead
+selects an existing Mali/UMP-handle path using offset 40. It does not derive
+a DMA-BUF, frame token, or plane description from a VDEC descriptor.
+
+Zero-copy remains possible only after independently-owned VDEC frames expose
+the allocation and synchronization information required by that descriptor.
+The controlled-copy fallback likewise requires a CMA-provided CPU mapping and
+cache contract; luma/chroma PAs must never be mapped directly. No EGL import
+or copy test is safe yet.

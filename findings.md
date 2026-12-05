@@ -3227,3 +3227,26 @@ references, then invokes the appropriate hardware free-frame call. The
 missing pieces are V2 frame acquisition, descriptor layout, cache/import
 semantics, and successful independent decoder initialisation. No live VDEC
 API call or frame mapping was performed.
+
+## Dec 5 — VDEC V2 requires CMA-owned shared memory before frame work
+
+`MApi_VDEC_EX_V2_Init` was rechecked against `libapiVDEC.so`: its first
+argument is the SDK `VDEC_EX_V2_StreamId *`, with the packed id at offset 4.
+The former interpretation that the signature was incompatible with `sid *`
+was incorrect. The actual blocker is the allocation context: the initializer
+sets up VPU tasks and calls `MsOS_PA2KSEG1`, so the CPU/VPU shared region must
+be allocated and registered for this process, not merely named by a fixed PA.
+
+`MApi_CMA_Pool_Init` in `liblinux.so` is the candidate supported mechanism.
+It uses `/dev/cmapool` ioctl `0xc0285000` and registers a successfully mapped
+pool with `MsOS_MPool_Add_PA2VARange`; `GetMem`/`PutMem` use
+`0xc0205002`/`0xc0185003`. This is the correct category of mechanism for a
+future standalone VDEC allocator. Pool selection and the complete request
+layout are still incomplete, so no call was made on the TV.
+
+The V2 frame acquisition descriptor used by the library is packed to 42 bytes
+and carries `private_data` at offset 34 plus `queue_index` at offset 38.
+`ReleaseFrame` validates both against the acquired stream. A native Mali image
+needs a different, private versioned descriptor and does not accept a VDEC
+frame record directly. These findings rule out raw PA import and any attempt
+to release a service frame.

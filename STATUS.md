@@ -1,5 +1,24 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 5, 2026 — custom VDEC V2/GPU PIP: safe allocator boundary
+> recovered.** The goal remains HDMI3 on the primary plane plus a
+> GPU-composed hardware-decoded overlay, without official PIP or XC SUB.
+> `MApi_VDEC_EX_V2_Init` accepts `VDEC_EX_V2_StreamId *` correctly; the
+> former V2 failure is a memory/context failure, not a parameter mismatch.
+> The ES-reader timeout must not be retried with static VDEC carve-outs:
+> V2 expects CPU-visible, allocator-registered VPU shared memory.
+> `MApi_CMA_Pool_Init/GetMem/PutMem/Release` is the candidate path because
+> it maps a kernel CMA pool and registers its PA→VA range itself. Pool id,
+> allocation fields, and teardown are still under RE; no live CMA call or
+> VDEC init was performed. The managed V2 acquisition/release descriptor
+> has required ownership fields at offsets 34 and 38. Mali's
+> `EGL_MST_image_native_buffer` takes a separate private descriptor, not a
+> generic VDEC frame. `tools/vdecprobe/v2probe.c` is now an ABI-only,
+> non-destructive audit; legacy `vdecprobe` now fails closed. Their ARM
+> builds passed locally and neither was run on TV. Next: recover a standalone
+> vendor CMA caller, then perform a
+> reversible allocate/map/free-only test before stream acquisition.
+
 > **Dec 5, 2026 — native PIP re-integration is blocked at boot-time
 > provisioning, not at an undocumented XC call.** MBoot parses the boot
 > `mmap.ini` layout and establishes the `LX_MEM*` topology consumed by the

@@ -350,3 +350,24 @@ This is a viable independent-producer lead, but it does not authorise
 borrowing service frames or mapping descriptor values. Recover V2 acquisition,
 descriptor layout, cache rules, and a GPU import/copy mechanism before any
 implementation or hardware test.
+
+## 2026-12-05 — independent VDEC/GPU boundary refined
+
+The custom path remains HDMI3 on the primary plane plus a DirectFB/EGL GPU
+overlay. It must not enable an XC secondary plane and must not consume any
+MMPlayerService allocation.
+
+The VDEC V2 display descriptor carries lifecycle data in a packed wire form,
+including firmware private data and a queue index. Those values must survive
+from acquisition through EGL rendering and are required for the decoder's
+matching release call. They are not a Mali native-buffer descriptor and must
+not be treated as a physical-memory import recipe.
+
+`EGL_MST_image_native_buffer` is present in `libMali.so`, but its input is a
+separate versioned descriptor with a private format table and backing-memory
+fields. The driver has a physical-memory import branch and a Mali/UMP-handle
+branch; neither accepts VDEC luma/chroma addresses alone. Consequently the
+zero-copy decision is deferred until the standalone VDEC allocator can supply
+an owned allocation, plane geometry, cache/sync rules, and safe lifetime.
+The only acceptable fallback is a controlled copy through an allocator-supplied
+CPU mapping into GLES2 textures. There is no safe direct PA mapping fallback.
