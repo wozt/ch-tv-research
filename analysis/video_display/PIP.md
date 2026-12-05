@@ -1,0 +1,189 @@
+# PIP / dual-display paths on MSD6886 (m7322 "monaco")
+
+Research log for displaying a hardware-decoded video in a sub-window
+while HDMI3 stays on the main window. See also
+`analysis/video_decoding/VIDEO.md`.
+
+## TL;DR (current state)
+
+- Firmware is built **PIP_ENABLE=0, TRAVELING_ENABLE=1** — the PIP/POP
+  policy layer is compiled out of `libmsrv_control.so`; the XC scaler
+  hardware and `libapiXC.so` sub-window API are intact but unreachable
+  in practice (see below).
+- The XC kernel module is **exclusive**: `UtopiaOpen("XC")` fails with
+  "UtopiaOpen XC failed" from any second process — only tvos holds the
+  instance. Direct XC control from our process is dead while tvos runs.
+- `E_MMAP_ID_XC_SUB_FB` is **not allocated** in `mmap.ini` — the sub
+  window has no dedicated framebuffer in this build.
+- **BREAKTHROUGH (partial)**: decoded video frames DO reach our process —
+  `appsink` plugged into playbin2 receives real I420 buffers
+  (640x360, fcc `I420`) produced by the VPU through mdmp. If we can keep
+  the decode alive while the system source stays on HDMI3, we can render
+  those frames ourselves (DF surface / GOP) — no XC sub-window needed.
+
+## PIP_ENABLE investigation (compile-time, not runtime)
+
+- `PIP_ENABLE` comes from `default_config.mk` in the MStar SDK
+  (`-DPIP_ENABLE=1` at build time). There is **no runtime flag**: no env
+  var, no config file read at boot, no DB setting consumed by the
+  deployed libs.
+- Verified on-device: `libmsrv_control.so` exports Traveling-mode
+  symbols (`InitTravelingMode`, `StartTravelingMode`, ...) but **no**
+  `EnablePopMM`/`EnablePopTV`/`SetPIPSubInputSource`/`setPipMode`
+  symbols and no POP strings — PIP/POP code was `#if`'d out.
+- `libMStarSDK.so` DOES contain mapi_video PIP code
+  (`SetPipMode`, `IsPipMode`, `SetPipMainSubInputSourceType`,
+  `Get_mapi_submvop`, DualView strings) — the low-level SDK layer kept
+  it, but nothing calls `XC_SUB_FB` allocation or `EnableSubWindow`
+  (only `Is_SubWindowEanble` queries).
+- `libpipmanager.so`/`libpipmanagerservice.so` exist in tvos with a
+  Binder API (`enablePipMm`, `enablePopMm`, `enablePopTv`, traveling),
+  chicken has the client — but the service-side implementations are
+  gated by the same compile-time flag, so the calls are no-ops/absent.
+- Traveling mode is a **capture-to-memory** engine (frames -> JPEG
+  previews for the file browser), not a display path; its sub-window
+  branch is also `#if(PIP_ENABLE)`.
+
+Conclusion: enabling native PIP would require rebuilding
+`libmsrv_control.so`/tvos from the graciezhou SDK tree with
+`PIP_ENABLE=1` — a persistent, risky modification. Parked.
+
+## XC hardware layer (libapiXC.so)
+
+- Full sub-window API exported: `MApi_XC_EnableSubWindow`,
+  `DisableSubWindow`, `SetInputSource(src, SCALER_WIN)`,
+  `EnableWindow`, `Is_SubWindowEanble`, `SkipSWReset`, `GetChipCaps`,
+  plus `MApi_XC_EX_*` multi-device variants (`E_XC_EX_DEVICE0/1`,
+  `E_XC_SUPPORT_DEVICE1` cap 0x40 exists).
+- `INPUT_SOURCE_TYPE_t`: HDMI3=25, STORAGE=34, STORAGE2=38, DTV2=37,
+  SCALER_OP=40; `E_MUX_INPUTPORT`: INPUT_PORT_MVOP=100/101/102;
+  `E_DEST_TYPE`: OUTPUT_SCALER_SUB_WINDOW=10.
+- **BLOCKER**: every entry point requires a per-process instance
+  (`MApi_XC_Init` / `MApi_XC_EX_Init` -> `UtopiaOpen`). On the TV,
+  `UtopiaOpen XC failed` — the kernel XC module grants a single
+  exclusive client (tvos). `pipprobe xcinit` confirmed: init impossible
+  from our process.
+- SDK reference (`mapi_video.cpp` in
+  `analysis/sdk/graciezhou-test/.../MStarSDK/src/video/`):
+  `EnablePopMM(main,...)` = `EnablePopTV(main, STORAGE, ...)` — the
+  exact target architecture (main=HDMI3, sub=STORAGE decode) exists in
+  source but is compiled out.
+
+## VDEC frames via GStreamer appsink — current lead
+
+- `libgstapp-0.10.so.0.24.0` exports `gst_app_sink_pull_buffer`;
+  `libgstapp.so` plugin registers `appsink`/`appsrc`.
+- `tools/pipprobe/mdmptap.c`: playbin2 with `video-sink=appsink`,
+  audio=fakesink, mdmp `media-type-hint=2`. Result: **appsink receives
+  real decoded I420 buffers** (caps `640x360 fcc=I420`) — the VPU
+  decode output is accessible in-process.
+- GstBuffer layout is nonstandard (MStar gst build); header words show a
+  per-buffer pointer (~0xb1f0xxxx) — exact data/size offsets TBD.
+- Caveat: mdmp may not stream ALL frames through gst (service display
+  path may consume the rest). Only ~2 buffers seen in the first probe —
+  needs verification whether the full stream flows or just preroll.
+- KEY OPEN EXPERIMENT: does decode continue if we switch the input
+  source back to HDMI3 mid-playback (`MIDRESTORE` env in mdmptap)?
+  If buffers keep arriving, we have everything needed: VPU decode +
+  frames in our process + HDMI3 untouched on the main window.
+
+## Files
+
+- `tools/pipprobe/pipprobe.c` — XC API probe (dlopen libapiXC/libapiGOP,
+  modes: exinfo / xcinit). Result: UtopiaOpen exclusive -> dead end.
+- `tools/pipprobe/mdmptap.c` — playbin2+appsink frame tap (Alt B probe).
+- `tools/pipprobe/gstpads.c` — pad template dumper (unbuilt, no gst
+  headers; externs approach used instead).
+
+## STORAGE-lock bypass via runtime RAM patch (WORKS for decode)
+
+`_PT_Display_InitializeDisplayPath` in `libmmsdk_porting.so` (runs inside
+tvos) checks `MSrv_Control::GetCurrentInputSource()` and requires
+STORAGE(34) or RVU(41), else returns 0 -> `MM_CreateMediaItem` fails.
+
+Disassembly (vaddr == runtime addr, lib is prelinked at 0x460e0000):
+
+```
+460ed070  GetInstance()
+460ed07c  vtable[0x74]()          ; GetCurrentInputSource
+460ed080  cmp r0, #34 ; beq OK
+460ed098  cmp r0, #41 ; beq OK
+460ed0a0  -> return 0
+460ed0b8  OK: Get_mapi_video(34) + display init calls
+```
+
+Patch applied with `tools/mempatch` (pwrite /proc/<tvos_pid>/mem, NO
+ptrace attach -> tvos keeps running; RAM-only, gone on reboot):
+
+- addr `0x460ecfb0` (function entry) <- `01 00 a0 e3 1e ff 2f e1`
+  = `mov r0,#1 ; bx lr`  => InitializeDisplayPath becomes no-op success.
+
+RESULT (mdmptap NOSWITCH=1, source stays HDMI3=25):
+- `MM_CreateMediaItem` SUCCEEDED, playback ran full 10 s, AUDIO played.
+- appsink still only got 2 preroll buffers -> mdmp does NOT stream the
+  decoded frames through gst pads; real frames stay in VDEC FB -> XC.
+- Screen went black (no display path) and tvos later crashed on a
+  source switch (assert GetMSrvVga) -> cold boot needed.
+
+LESSON: skipping display init entirely is too blunt — teardown/state
+becomes inconsistent. Next variant: bypass ONLY the source check (patch
+`beq`->`b` at 0x460ed084) so display init still runs for STORAGE, OR
+find where decoded frames can be grabbed (VDEC FB phys addrs are in
+mmap.ini; mdmp pads may expose them differently).
+
+## VDEC framebuffer direct read — attempt + blocker
+
+Goal: read decoded frames straight from `E_MMAP_ID_VDEC_FRAMEBUFFER`
+(PA 0x09C00000, len 0xAC00000 = 172MB, MIU0 UNCACHE) — the buffer is
+hardware-only (VDEC writes, XC reads; NOT mapped in tvos/chicken/mdmptap
+userspace maps; only 4 small /dev/miomap control regions are mapped).
+
+- `/dev/mem` refuses the region ("Bad address" — STRICT_DEVMEM, it's
+  carved RAM). Device regions (Mali regs) DO read fine.
+- `/dev/miomap` is world-rw but its mmap offset is an allocated handle,
+  not a PA: blind `mmap(off=0x14000000)` => kernel panic (see
+  DEADEND-MISTAKE.md). The correct path is the miomap ioctl protocol
+  (liblinux.so / MsOS_Mapping_SharedMem uses ioctl 0x5302/0x5308 for a
+  different shared-mem mechanism; the mmap.ini regions are mapped by the
+  kernel at boot and handed out via miomap alloc ioctls — RE needed).
+- appsink only ever receives ~2 preroll buffers (mdmp
+  `show-preroll-frame`); real frames never enter gst.
+
+## fdsink attempt = tvos crash + panel loop (2026-12-05)
+
+`mdmptap` with `FDSINK=/path` (fdsink video-sink): `MM_CreateMediaItem`
+got further than before but tvos crashed mid-run; next cold boot hit
+the MBOOT panel-init loop (restore needed). fdsink received 0 bytes —
+mdmp does not stream decoded frames to arbitrary sinks. DEAD END:
+see DEADEND-MISTAKE.md. Known-good sinks: dfbvideosink (real frames,
+chroma/format issue -> green), appsink (2 preroll buffers only).
+
+## tvos RAM patch set — current best (2026-12-05)
+
+All patches are 4-byte writes to `/proc/<tvos_pid>/mem` (no ptrace),
+RAM-only, gone on reboot. `tools/dfbplay` now applies+restores them
+automatically (env `NOPATCH=1` disables):
+
+| addr | orig | patch | role |
+|---|---|---|---|
+| 0x460ed084 (libmmsdk_porting) | `0b00000a` beq | `0b0000ea` b | bypass STORAGE/RVU gate in `_PT_Display_InitializeDisplayPath` |
+| 0x4318375c (libMStarSDK) | `58ffff0a` beq | `58ffffea` b | bypass "Main window re-initialized" assert -> force fresh-init path |
+
+Notes:
+- Without patch 2, the SECOND media item crashes tvos (assert at
+  mapi_video_base.cpp:3102 -> abort). With it, playback survives but the
+  forced re-init can make the service display path take over the main
+  window (pink/stretched video + HDMI3 glitches) and teardown leaves a
+  black screen; bouncing the input source then crashes tvos
+  (GetMSrvVga assert) — NEVER bounce source while patched.
+- Skipping the two vtable init calls entirely (patch at 0x460ed104 ->
+  `b 0x460ed130`) makes CreateMediaItem succeed but NO frames reach the
+  gst sink (decoder runs, audio plays, video starves) — display init is
+  required for the frame-done pipeline.
+- enDstWin=SUB_WINDOW (patch `mov r2,#0`->`#1` at 0x460ed108):
+  KERNEL PANIC — sub-window scaler resources were never allocated
+  (PIP_ENABLE=0, no XC_SUB_FB). Dead end, documented in
+  DEADEND-MISTAKE.md.
+- dfbplay also prints the ACTUAL DF surface pixel format via
+  IDirectFBSurface::GetPixelFormat (vtable void** index 8) — needed to
+  fix the green/pink chroma issue in dfbvideosink rendering.

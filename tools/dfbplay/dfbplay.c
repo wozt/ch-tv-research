@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 /* dfbplay - play media via playbin2/mdmp and render video into OUR OWN
  * DirectFB window surface by injecting it into the dfbvideosink "surface"
  * property BEFORE the pipeline leaves NULL state (the sink does its DF
@@ -18,6 +19,9 @@
 #include <string.h>
 #include <strings.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <dirent.h>
 #include <directfb.h>
 
 /* ---- gstreamer/glib (no headers on build host) ---- */
@@ -31,7 +35,6 @@ extern int  g_object_set(void *object, const char *first_property_name, ...);
 extern void *g_main_loop_new(void *context, int is_running);
 extern void  g_main_loop_run(void *loop);
 extern unsigned int g_timeout_add(unsigned int interval, void *function, void *data);
-extern void  usleep(unsigned int usec);
 extern void *gst_element_get_bus(void *element);
 extern void *gst_bus_timed_pop_filtered(void *bus, unsigned long long timeout, unsigned int types);
 extern void *gst_message_get_structure(void *message);
@@ -62,6 +65,7 @@ static void *g_mdmp, *g_sink, *g_bin, *g_bus, *g_loop;
 static int g_done, g_argc;
 static char **g_argv;
 static int g_prev_src = -1;   /* input source to restore on exit */
+static int g_no_switch;       /* NOSWITCH env: never touch input source */
 static IDirectFB *g_dfb;
 static IDirectFBDisplayLayer *g_layer;
 static IDirectFBWindow *g_win;
@@ -203,7 +207,105 @@ static int try_layer(DFBDisplayLayerID id, int w, int h, DFBSurfacePixelFormat f
     g_layer = layer; g_win = win; g_surf = surf;
     fprintf(stderr, "[dfbplay] window on layer %u %dx%d %s at %d,%d\n",
             id, w, h, df_fmt_name(fmt), g_x, g_y);
+    {
+        /* IDirectFBSurface vtable: priv,magic then fn ptrs; GetPixelFormat
+         * is IDATA slot 6 -> void** index 8. Print the format the layer
+         * ACTUALLY gave us (CreateWindow may silently substitute). */
+        typedef int (*gpf_t)(void *, int *);
+        void **vt = (void **)surf;
+        int actual = -1;
+        gpf_t gpf = vt ? (gpf_t)vt[8] : NULL;
+        if (gpf && gpf(surf, &actual) == 0)
+            fprintf(stderr, "[dfbplay] surface actual pixfmt=%d (%s)\n",
+                    actual, df_fmt_name((DFBSurfacePixelFormat)actual));
+        else
+            fprintf(stderr, "[dfbplay] GetPixelFormat failed\n");
+    }
     return 0;
+}
+
+/* tvos RAM patch table: gate bypass + re-init assert bypass. Applied at
+ * startup (STORAGE source gate would refuse MM_CreateMediaItem while the
+ * real input stays HDMI3) and restored on exit so the service returns to
+ * stock behavior. RAM-only: gone on reboot anyway. */
+static const struct { unsigned long addr; unsigned char patch[4]; unsigned char orig[4]; } g_tvos_patches[] = {
+    { 0x460ed084, {0x0b, 0x00, 0x00, 0xea}, {0x0b, 0x00, 0x00, 0x0a} },
+    /* re-init assert bypass: DISABLED by default — forcing the re-init
+     * path makes the service display path take over the main window
+     * (fullscreen pink video). Only needed if a second media item hits
+     * the assert; set TVOS_ASSERT_PATCH=1 to enable. */
+};
+static const struct { unsigned long addr; unsigned char patch[4]; unsigned char orig[4]; } g_tvos_patch_assert =
+    { 0x4318375c, {0x58, 0xff, 0xff, 0xea}, {0x58, 0xff, 0xff, 0x0a} };
+
+static int tvos_mem_write(const unsigned char *b, int restore)
+{
+    DIR *d = opendir("/proc");
+    struct dirent *de;
+    int n, i, f, m;
+    char path[64], comm[32];
+    if (!d)
+        return -1;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9')
+            continue;
+        snprintf(path, sizeof path, "/proc/%s/comm", de->d_name);
+        f = open(path, O_RDONLY);
+        if (f < 0)
+            continue;
+        n = read(f, comm, sizeof comm - 1);
+        close(f);
+        if (n <= 0)
+            continue;
+        comm[n] = 0;
+        if (strncmp(comm, "tvos", 4))
+            continue;
+        snprintf(path, sizeof path, "/proc/%s/mem", de->d_name);
+        m = open(path, O_RDWR);
+        if (m < 0)
+            break;
+        int cnt = (int)(sizeof g_tvos_patches / sizeof g_tvos_patches[0]);
+        int i;
+        /* restore always covers the assert patch too (writing orig bytes
+         * is a no-op if it was never applied) */
+        for (i = 0; i < cnt + ((restore || getenv("TVOS_ASSERT_PATCH")) ? 1 : 0); i++) {
+            const unsigned char *w;
+            unsigned long addr;
+            if (i == cnt) {
+                addr = g_tvos_patch_assert.addr;
+                w = restore ? g_tvos_patch_assert.orig : g_tvos_patch_assert.patch;
+            } else {
+                addr = g_tvos_patches[i].addr;
+                w = restore ? g_tvos_patches[i].orig : g_tvos_patches[i].patch;
+            }
+            if (pwrite(m, w, 4, (off_t)addr) != 4) {
+                fprintf(stderr, "[dfbplay] tvos patch write failed @%lx\n", addr);
+                break;
+            }
+        }
+        close(m);
+        closedir(d);
+        return 0;
+    }
+    closedir(d);
+    return -1;
+}
+
+static void tvos_apply_patches(void)
+{
+    if (!getenv("NOPATCH") && tvos_mem_write(NULL, 0) == 0)
+        fprintf(stderr, "[dfbplay] tvos RAM patches applied\n");
+    else if (!getenv("NOPATCH"))
+        fprintf(stderr, "[dfbplay] WARNING: tvos not found, no patches\n");
+}
+
+/* restore stock bytes inside tvos RAM: undo the runtime patches applied
+ * for the STORAGE-gate bypass so the service is back to unmodified
+ * behavior before we exit (clean teardown, safe source switches) */
+static void tvos_restore_patches(void)
+{
+    if (tvos_mem_write(NULL, 1) == 0)
+        fprintf(stderr, "[dfbplay] tvos RAM patches restored\n");
 }
 
 /* glib timeout: bus watch (EOS/ERROR -> quit) + report sink caps once */
@@ -358,8 +460,14 @@ int main(int argc, char **argv)
 
     /* remember the input source now; the switch to STORAGE happens only
      * once our DF window exists, so early DF failures change nothing */
+    g_no_switch = getenv("NOSWITCH") != NULL;
     g_prev_src = src_get();
-    fprintf(stderr, "[dfbplay] input source was %d\n", g_prev_src);
+    fprintf(stderr, "[dfbplay] input source was %d noswitch=%d\n",
+            g_prev_src, g_no_switch);
+
+    /* patch tvos RAM: bypass the STORAGE source gate so media items are
+     * accepted while the real input stays on HDMI3 (restored on exit) */
+    tvos_apply_patches();
 
     /* DirectFB FIRST: the videosink must see our surface before it leaves
      * NULL state, so the window/surface has to exist up front */
@@ -388,7 +496,7 @@ int main(int argc, char **argv)
 
     /* media items are refused unless the input source is STORAGE (34):
      * switch now that our window exists, restore on exit */
-    if (g_prev_src >= 0 && g_prev_src != 34)
+    if (!g_no_switch && g_prev_src >= 0 && g_prev_src != 34)
         src_set(34);
 
     /* build playbin2 with real sinks and inject our surface immediately */
@@ -458,8 +566,12 @@ int main(int argc, char **argv)
 
     /* restore the input source (HDMI3 etc.) so the TV is not left on the
      * black storage screen */
-    if (g_prev_src >= 0 && g_prev_src != 34)
+    if (!g_no_switch && g_prev_src >= 0 && g_prev_src != 34)
         src_set(g_prev_src);
+
+    /* undo our tvos RAM patches last: the service goes back to stock
+     * behavior so nothing is left in a patched/broken state */
+    tvos_restore_patches();
 
     return 0;
 }
