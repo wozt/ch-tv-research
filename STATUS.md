@@ -1,5 +1,55 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 5, 2026 — native PIP re-integration is blocked at boot-time
+> provisioning, not at an undocumented XC call.** MBoot parses the boot
+> `mmap.ini` layout and establishes the `LX_MEM*` topology consumed by the
+> kernel; TVOS's `libMMAPInfo.so` later parses the same file only as an
+> address lookup and cannot reserve memory.  Thus an LD_PRELOAD/config
+> overlay cannot create an XC SUB or VDEC SUB carve-out.  A read-only audit of the
+> active mmap confirms `XC_MAIN_FB` (0x38f82000, 0x05800000) and primary VDEC
+> buffers exist, but `XC_SUB_FB` and VDEC SUB buffers do not.  SDK
+> `PIP_ENABLE=1` consumes those physical regions during TVOS XC startup,
+> before the normal MAIN/SUB source lifecycle.  TVOS already owns exclusive
+> XC; its loaded PipManager Binder ABI and low-level XC symbols cannot make
+> the absent boot allocations appear.  Do not invoke Binder PIP methods or
+> `EnableSubWindow`.  The viable route requires an exact, boot-integrated
+> PIP-enabled TVOS/Control/MStarSDK build and mmap regeneration, which would
+> modify signed-system components and needs separate explicit approval.
+> Details: `analysis/video_display/PIP.md`.
+
+> **Dec 5, 2026 — custom VPU-to-GPU PIP is blocked at frame export, not
+> GPU composition.** The DirectFB/EGL overlay is already viable, and the
+> Mali build has EGLImage/native-buffer facilities, but mdmp's GStreamer
+> pads emit only synthetic preroll/notification buffers. Decoded frames
+> remain in MMPlayerService/VDEC; `dfbvideosink` cannot retrieve them because
+> it is only a conventional GstBuffer-to-DirectFB copy sink. A no-switch,
+> unpatched mdmptap control run was cleanly refused by MMPlayerService while
+> HDMI3 stayed active. Next: recover the service/vdplayer presentation
+> callback or supported VDEC/CMA frame API before creating `tools/pip/`.
+
+> **Dec 5, 2026 — the MMPlayer "video data buffer" method is not a frame
+> export API.** Its complete static route ends in
+> `MMSDK_ES_GetDataBufferInfo(item, selector, &u32)` and returns only a
+> scalar 32-bit value plus status over Binder transaction `0x18`. It provides
+> no descriptor/FD/fence/release lifecycle suitable for EGL import. Selector
+> semantics are not yet recovered and no live query has been issued. Do not
+> map or dereference any hypothetical returned address; continue with the
+> vdplayer presentation callback or a sanctioned VDEC allocator API.
+
+> **Dec 5, 2026 — the service only consumes VDEC frame metadata.** Static
+> tracing shows `vdplayer` calls `GetDecFrameInfo`/`GetDispFrameInfo` to
+> update presentation-state fields, not to give clients a reusable frame.
+> `libapiVDEC` does expose a separate V2 frame/capture/release API family;
+> recover that documented-in-binary lifetime contract and create an
+> independent, VDEC-owned decode instance before any new runtime test.
+
+> **Dec 5, 2026 — VDEC V2 is the first viable managed-frame lead.** Its
+> display-frame descriptor has an explicit release operation that verifies
+> stream/index/identity, tracks refs, and frees through HVD/MVD/MJPEG. This
+> is not permission to access service-owned frames. Next static work:
+> recover the matching V2 acquisition path, descriptor layout, cache rules,
+> and GPU import/copy route before any new runtime test.
+
 > **Dec 5, 2026 — dfbplay WORKS end-to-end**: `tools/dfbplay/dfbplay`
 > plays video into OUR DirectFB window rect on the HDMI3 display,
 > hardware-decoded via playbin2/mdmp + tvos MMPlayerService, no chicken

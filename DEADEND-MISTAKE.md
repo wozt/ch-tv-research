@@ -97,3 +97,54 @@ XC/scaler resources that were never allocated (no E_MMAP_ID_XC_SUB_FB
 in mmap.ini, PIP_ENABLE=0 build). Do NOT retry SUB_WINDOW init — the
 hardware path is not provisioned. Any init that reaches real XC
 registers for SUB is fatal.
+
+## PIP Binder API is not a safe workaround (2026-12-05)
+
+`libpipmanager.so` and `libpipmanagerservice.so` expose `enablePip*` and
+`enablePop*` Binder methods, but the live memory map has no XC SUB or VDEC
+SUB allocation and TVOS exclusively owns XC.  Do not call these methods as a
+"harmless probe": they may enter the same unprovisioned SUB lifecycle that
+already panicked.  First produce and validate an exact boot-time PIP memory
+configuration and full Control/TVOS lifecycle.
+
+## mdmp sink substitution is not VPU frame capture (2026-12-05)
+
+`libgstmdmp.so` supplies only a short synthetic/preroll GStreamer buffer
+path; its decoded frames remain in the MMPlayerService/VDEC presentation
+path. `appsink` seeing two I420 buffers is therefore not continuous image
+capture. `dfbvideosink` merely consumes the same `GstBuffer` and copies it
+to a DirectFB surface; it has no private VPU-frame export channel.
+
+Do not retry appsink/fakesink/dfbvideosink substitution as if it could
+produce a video-rate VPU stream. `fdsink` is specifically prohibited by
+the TVOS-crash incident above. A `NOSWITCH=1` mdmp run is safe as an
+admission-control probe, but it is expected to be rejected by
+`MM_CreateMediaItem` while HDMI remains active and cannot validate decode.
+
+## MMPlayer buffer-info scalar is not a frame-export handle (2026-12-05)
+
+`MM_GetVideoDataBufferInfo` is a Binder metadata query (`0x18`), not a
+buffer-sharing ABI. Its request is `(item, selector)` and its reply is one
+32-bit scalar plus status. It does not carry an FD, native-buffer object,
+EGLImage, fence, or release token. Do not treat a returned scalar as a
+physical address or map it through `/dev/miomap`; that would bypass ownership
+and cache/lifetime control. Recover selector semantics and a sanctioned
+frame-release interface first.
+
+## VDEC service frame-info calls are status reporting, not frame borrowing (2026-12-05)
+
+`vdplayer` uses `MApi_VDEC_EX_GetDecFrameInfo` and
+`MApi_VDEC_EX_GetDispFrameInfo` to update its own presentation state. The
+observed consumer copies metadata fields only; it receives no client-owned
+frame object or release capability. Do not interpose on these calls or reuse
+the service's VDEC context. If pursuing VDEC directly, recover the V2
+allocation/capture/release contract in `libapiVDEC.so` and initialise an
+independent decoder instance.
+
+## Do not mix VDEC V2 descriptors across owners (2026-12-05)
+
+V2 `ReleaseFrame` checks stream, buffer index, and frame identity before
+updating refcounts and freeing an HVD/MVD/MJPEG frame. A descriptor received
+from an MMPlayerService-owned decoder must never be released, retained, or
+repurposed by an independent process. Build and validate an independent VDEC
+context first; use its matching V2 acquire/release pair.

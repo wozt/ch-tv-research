@@ -187,3 +187,166 @@ Notes:
 - dfbplay also prints the ACTUAL DF surface pixel format via
   IDirectFBSurface::GetPixelFormat (vtable void** index 8) — needed to
   fix the green/pink chroma issue in dfbvideosink rendering.
+
+## Native PIP re-integration audit (2026-12-05)
+
+This is a static audit plus read-only inspection of the running stock TV.
+It does **not** make the SUB window safe to activate.  No PIP Binder call,
+XC call, memory allocation, TVOS patch, or partition write was performed.
+
+### What `PIP_ENABLE=1` actually changes
+
+The reference `mapi_video.cpp` initialises XC from `E_MMAP_ID_XC_MAIN_FB`.
+With `PIP_ENABLE=1`, it additionally obtains `E_MMAP_ID_XC_SUB_FB` and
+`E_MMAP_ID_XC_SUB_FRCM_FB`, passes their physical address and size in the
+XC init structure, advertises `bpip` to the video customer layer, and only
+then marks the SUB path usable if `MApi_XC_GetInfo()->u8MaxWindowNum >= 2`.
+Startup blackens and disables both windows before normal source routing.
+
+The `MSrv_Control_common` PIP path is a lifecycle, not a single XC call:
+
+1. Validate the main/sub pair against `SystemInfo` policy and reject 3D or
+   unsupported 4K cases.
+2. Set PIP mode and record the two input-source types in `mapi_video`.
+3. Disable conflicting DMS/PQ state, configure the PIP rectangle, then
+   route MAIN and SUB through the normal `SetInputSource(..., SCALER_WIN)`
+   path.
+4. On disable, route SUB to NONE, restore MAIN/PQ/DMS/audio state and clear
+   the sub rectangle.
+
+For `EnablePipMM`, the SDK selects `STORAGE` as the SUB source.  The
+reference memory-map table also contains `E_MMAP_ID_VDEC_SUB_FRAMEBUFFER`
+and `E_MMAP_ID_VDEC_SUB_BITSTREAM`: a complete PIP build therefore reserves
+both scaler and second-decode resources at boot.
+
+### Stock-TV evidence
+
+Read-only inspection of the active `/config/mmap.ini` found:
+
+| Region | Address | Size | State |
+|---|---:|---:|---|
+| `E_MMAP_ID_VDEC_BITSTREAM` | `0x08c00000` | `0x01000000` | allocated |
+| `E_MMAP_ID_VDEC_FRAMEBUFFER` | `0x09c00000` | `0x0ac00000` | allocated |
+| `E_MMAP_ID_XC_MAIN_FB` | `0x38f82000` | `0x05800000` | allocated |
+| `E_MMAP_ID_XC_SUB_FB` | — | — | **absent** |
+| `E_MMAP_ID_VDEC_SUB_*` | — | — | **absent** |
+
+The running `tvos` process maps `libMStarSDK.so`, `libmsrv_control.so`,
+`libpipmanager.so`, and `libpipmanagerservice.so`.  The hardware API is
+therefore already owned by TVOS; a second-process `MApi_XC_Init` has already
+been shown to fail its exclusive Utopia open.  The current libraries export
+the PipManager Binder client/service ABI and the low-level XC SUB APIs, but
+the deployed `libmsrv_control.so` lacks exported `EnablePip*`, `EnablePop*`,
+`DisablePip`, and `SetPipSubwindow` control methods.  Thus an available
+Binder method name is not evidence that the required Control lifecycle is
+compiled into this firmware.
+
+### Strategy decision
+
+- **Reuse Binder service:** not safe to test.  It cannot establish the
+  missing boot-time memory reservations, and its exact implementation must
+  first be recovered statically.  Calling it could reach the known-fatal SUB
+  initialisation path.
+- **Independent native helper:** blocked.  XC is exclusive to TVOS and the
+  helper cannot supply the physical buffers that `MApi_XC_Init` consumes.
+- **Rebuild the PIP stack:** the only technically coherent route.  It needs
+  an exact-version build of TVOS/Control/MStarSDK plus generated mmap data
+  reserving non-overlapping XC SUB and VDEC SUB buffers.  This changes
+  boot-time, signed-system components and is outside the authorised write
+  scope until a recoverable image and explicit approval exist.
+
+No `tools/pip/` prototype has been created: a program that merely calls
+`EnableSubWindow` would repeat the recorded kernel-panic vector rather than
+validate native PIP.
+
+## mmap.ini ownership and boot-time reservation (2026-12-05)
+
+The terms "parse mmap.ini" and "reserve a media buffer" refer to separate
+stages.  They must not be conflated when assessing a possible PIP overlay.
+
+1. **MBoot is the boot-time layout authority.** In the MStar MBoot source,
+   `MstarApp/src/MsMmap.c::LoadMMAP()` mounts `CONFIG` and reads
+   `mmap.ini`; `_get_mmap()` reads each `E_*_ADR` / `E_*_LEN` pair.
+   `MsEnvironment.c::syncMmap2bootargs()` derives `LX_MEM`, `LX_MEM2`, and
+   related boot arguments from that layout.  The active unit booted with
+   `LX_MEM=0x5400000` and `LX_MEM2=0x37100000,0x21e00000`.
+2. **The Linux kernel consumes the boot topology, not mmap.ini text.** It
+   exposes `LX_MEM_setup` and `LX_MEM2_setup`, along with MStar SYS,
+   MIOMAP, MPOOL, XC, and VDEC support.  These components govern media
+   mappings and buffer ownership after boot.
+3. **TVOS makes an independent metadata lookup.** `/config/libMMAPInfo.so`
+   contains `MMAPInfo::Init`, `MMAPFileParser`, and `get_mmap`; MMSDK's
+   `PT_MMAP_Initialize` has the same role.  This gives TVOS static physical
+   addresses to put in XC/VDEC initialisation structures.  It does not
+   reserve pages, allocate a carve-out, or alter the kernel map.
+
+MBoot is itself MStar/U-Boot-derived, so its source labels and logging use
+`UBOOT_*`; this does not make ordinary U-Boot environment handling a
+separate post-boot reservation mechanism.
+
+### Consequence for XC SUB and secondary VDEC
+
+The stock map has neither `XC_SUB_FB` nor VDEC SUB entries.  A PIP image
+needs those fixed regions before its PIP-enabled TVOS startup passes them
+to `MApi_XC_Init`, plus the normal second-stream/Control lifecycle.
+
+The primary VDEC ranges are outside the Linux System-RAM banks.  By
+contrast, `XC_MAIN_FB` (`0x38f82000`, length `0x05800000`) lies within the
+visible `LX_MEM2` System-RAM bank, and `/proc/iomem` does not identify a
+separate XC reservation.  It is therefore not evidence of spare RAM: it is
+an already-used, vendor-managed fixed media range whose exact ownership is
+not safely reproducible from userspace.
+
+A temporary config or library overlay can only change a userspace lookup.
+It cannot create the missing boot layout, claim pages from the kernel,
+establish VDEC CMA/allocator metadata, reinitialise TVOS's singleton XC
+instance, or enable code compiled out by `PIP_ENABLE=0`.  An invented SUB
+address could make XC/VDEC DMA overwrite Linux or existing media memory.
+It is consequently neither sufficient nor safe for native PIP; no overlay
+or activation test is authorised.
+
+## Custom VPU-to-GPU PIP status (2026-12-05)
+
+The replacement architecture deliberately avoids XC SUB and keeps HDMI as
+the primary source. Its immediate blocker is frame extraction, not GLES2
+composition: the DirectFB/EGL overlay has already been validated.
+
+`mdmp` does not provide the required continuous image stream. Ghidra
+analysis shows that its GStreamer source-pad code manufactures capped
+`GstBuffer` notifications; decoded frames remain owned by the
+MMPlayerService/VDEC presentation path. `appsink` therefore obtains only
+the short preroll/notification output. `dfbvideosink` has no hidden VPU
+transport: it consumes ordinary buffers and copies them into a DirectFB
+surface. It cannot be used as a frame-export adaptor.
+
+The Mali-470 driver supports EGLImage-related extensions and a private
+MStar native-buffer extension, but no VDEC-compatible native-buffer handle
+has been obtained. Do not create `tools/pip/` until a continuous,
+documented frame producer with lifetime/release semantics exists. The next
+safe work item is static recovery of the MMPlayerService/vdplayer
+frame-presentation callback or the sanctioned VDEC/CMA frame API; neither
+requires touching MBoot, mmap.ini, XC SUB, or raw physical mappings.
+
+The candidate MMPlayer method named `MM_GetVideoDataBufferInfo` does not
+change that conclusion. Its Binder transaction returns one 32-bit value plus
+a status code, after forwarding `(item, selector, out-u32)` to
+`MMSDK_ES_GetDataBufferInfo`. There is no native buffer, DMA-BUF fd,
+EGLImage, fence, or release callback in the reply ABI. It can only become a
+diagnostic aid after its selectors are understood; it is not a GPU-import
+interface and must not be used to guess a physical mapping.
+
+`vdplayer` itself confirms the distinction: it asks VDEC for decoded and
+display frame information, then copies a small set of fields into service
+state for the presentation state machine. That code does not export a frame
+object to its caller. The potential independent route remains the direct
+VDEC V2 API family, which includes explicit frame-release and capture/
+display operations; its allocation and lifetime contract must be recovered
+before any implementation or hardware test.
+
+Static work in `libapiVDEC.so` now confirms an enforced V2 lifetime:
+`ReleaseFrame` verifies stream, buffer index, and frame identity, maintains
+reference counts, then dispatches the matching HVD/MVD/MJPEG free operation.
+This is a viable independent-producer lead, but it does not authorise
+borrowing service frames or mapping descriptor values. Recover V2 acquisition,
+descriptor layout, cache rules, and a GPU import/copy mechanism before any
+implementation or hardware test.

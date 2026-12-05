@@ -966,3 +966,93 @@ ou OPTEE TA via cmd). Puis PushDecQ/GetNextDispFrame.
 4. V2 API (v2probe): bloque plus tot sur RegisterBufferInfo — la voie
    V2 exige buffers enregistres (RegisterBufferInfoByInitParm); peut
    contourner tout ce chemin V1. A retester avec les mappings MPool OK.
+
+## 2026-12-05 — mdmp pad output is not the continuous VPU frame stream
+
+Static analysis in the existing Ghidra project and a read-only runtime
+check resolve the apparent appsink/dfbvideosink discrepancy.
+
+- `libgstmdmp.so` has a normal GStreamer output path. Its pad-management
+  function creates `GstBuffer` objects, assigns raw-I420 caps, and pushes
+  them downstream with `gst_pad_push`. This code has no VDEC framebuffer
+  mapping, VPU-frame callback, surface descriptor, or copy from a decoded
+  frame. It is a synthetic notification/preroll path around the service
+  pipeline, not the continuous video plane.
+- `libgstdfbvideosink.so` is also an ordinary GStreamer consumer. Its
+  `gst_dfbvideosink_show_frame` receives a `GstBuffer`; with an external
+  DirectFB surface it locks that surface and performs a CPU `memcpy`.
+  It does not expose a proprietary VPU-frame pull API and cannot recover
+  frames that mdmp did not push.
+- Consequently, the two I420 buffers observed by `mdmptap` are not a
+  usable continuous decode stream. Replacing appsink with dfbvideosink,
+  fakesink, or fdsink cannot turn those notifications into decoded frames.
+  `fdsink` remains prohibited because its previous run crashed TVOS.
+- A no-source-switch control run (`NOSWITCH=1`, no RAM patch) kept HDMI3
+  untouched and failed cleanly at `MM_CreateMediaItem`; appsink received
+  zero buffers. This confirms that the current MMPlayerService client path
+  remains coupled to its source/display admission policy. No kernel error
+  or TVOS crash was observed.
+
+Mali supports GLES2, `EGL_KHR_image`, `GL_OES_EGL_image`,
+`GL_OES_EGL_image_external`, `EGL_MST_platform_directfb`, and the private
+`EGL_MST_image_native_buffer`; its build identifies a DirectFB/DMA-BUF
+variant. This is useful only after obtaining a supported native-buffer
+descriptor. No such descriptor is present in mdmp's GstBuffer path, so it
+does not establish a VDEC-to-EGL zero-copy route. The safe next RE target
+is the MMPlayerService/vdplayer presentation callback or the proper
+VDEC/CMA allocation and frame-release interface.
+
+## 2026-12-05 — MMPlayer video-buffer query is scalar metadata, not an export
+
+The MMPlayer IPC ABI was traced statically from the client through the TVOS
+service into MMSDK. `BpMMPlayer::MM_GetVideoDataBufferInfo` submits Binder
+transaction `0x18` with an item id and an 8-bit selector. Its reply contains
+exactly two `int32` values: one scalar output and the status. It carries no
+file descriptor, native-buffer object, surface handle, or frame-release
+token.
+
+`MMPlayerService::Client` accepts selectors below 20 and dispatches to the
+per-item service object. `MSrv_MM_PlayerInterface::MM_GetVideoDataBufferInfo`
+then calls `MMSDK_ES_GetDataBufferInfo(item, selector, &value)`. The MMSDK
+front end validates a media-item slot and forwards the request to that
+item's player implementation. Thus the API may document useful decoder
+buffer attributes, but its fixed scalar ABI cannot itself provide a
+continuous VDEC-to-EGL frame transport.
+
+No live call was made: selector meanings, valid player state, and any
+possible side effects remain to be recovered from the implementation. A
+future query-only probe must use a service-created item and verified
+selectors; it must not infer that a returned address is safe to map or
+access.
+
+## 2026-12-05 — vdplayer confirms the service consumes frame information
+
+`libvdplayer.so` calls `MApi_VDEC_EX_GetDecFrameInfo` and
+`MApi_VDEC_EX_GetDispFrameInfo` while driving the normal decode state
+machine. The returned structures are copied into service-visible status
+fields (two 32-bit values and three 16-bit values in the display-info path)
+for presentation/state reporting. The caller does not receive a frame
+pointer, DMA-BUF, EGL resource, or release token from either path.
+
+The underlying `libapiVDEC.so` does expose the more relevant direct APIs:
+V2 frame-info retrieval, `MApi_VDEC_EX_ReleaseFrame`, and V2 capture/display
+operations. These are the correct next static target for a standalone
+decoder, because they may define the buffer ownership and release contract
+that the service deliberately hides. They must be recovered and exercised
+only with correctly initialised VDEC-owned buffers; no service frame or
+physical address may be borrowed.
+
+## 2026-12-05 — VDEC V2 has a managed frame-descriptor lifecycle
+
+`_MApi_VDEC_EX_V2_GetDispFrameInfo` obtains a hardware frame record from the
+HVD/MVD/MJPEG backend and normalises it into a caller descriptor.
+`_MApi_VDEC_EX_V2_ReleaseFrame` validates that descriptor's stream, buffer
+index, and frame identity, decrements tracked reference counts, and only then
+calls the matching HVD/MVD/MJPEG free-frame operation. Invalid or stale
+identities are rejected.
+
+This is the first identified interface with the required ownership model for
+continuous retrieval. It is not yet a GPU export: recover the matching V2
+acquisition call, descriptor layout, cache rules, and import/copy mechanism.
+Do not query or release frames belonging to MMPlayerService, and do not map
+descriptor values as physical memory.

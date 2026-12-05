@@ -3092,3 +3092,138 @@ and DF cannot scan out I420 anyway. The WORKING architecture:
 - UART noise during playback ([VIDEO][DEBUG] getVideoDelay / "Update
   FW_DS zoom info" / DS:ADDR=0x88CD700 scaler writes) is stock tvos
   debug logging, not an error.
+
+## Dec 5 — Native PIP/POP boot-provisioning audit
+
+Read-only live inspection and static comparison established that the native
+PIP path cannot be safely revived by calling an exported XC or Binder method.
+
+- Active `/config/mmap.ini` reserves primary VDEC bitstream
+  (`0x08c00000`, `0x01000000`), primary VDEC framebuffer (`0x09c00000`,
+  `0x0ac00000`), and `XC_MAIN_FB` (`0x38f82000`, `0x05800000`), but has no
+  `E_MMAP_ID_XC_SUB_FB`, `E_MMAP_ID_XC_SUB_FRCM_FB`,
+  `E_MMAP_ID_VDEC_SUB_FRAMEBUFFER`, or `E_MMAP_ID_VDEC_SUB_BITSTREAM`.
+- Reference `PIP_ENABLE=1` code fills XC init-data SUB fields from those
+  MMAP identifiers, tests `u8MaxWindowNum >= 2`, then initialises both
+  windows before source switching.  It also routes `EnablePipMM(main, rect)`
+  as `EnablePipTV(main, STORAGE, rect)` through pair-policy, PQ/DMS, player,
+  and teardown logic.
+- TVOS maps the deployed PipManager client/service, Control, and MStarSDK
+  libraries.  PipManager exposes a complete Binder surface
+  (`enablePipMm/Tv`, `enablePopMm/Tv`, disable/query/window methods), while
+  the deployed Control library has no exported high-level PIP/POP control
+  entry points.  Low-level `libapiXC.so` still exports SUB APIs, but XC is
+  exclusively open in TVOS.
+- The source SDK tree is a useful behavioural reference, not a build match:
+  its default configuration itself sets `PIP_ENABLE=0` and
+  `TRAVELING_ENABLE=0`.  It cannot be copied into the deployed firmware
+  without an exact product configuration, generated memory map, ABI audit,
+  and boot integration.
+
+No PIP activation test was run.  It would violate the known-safe boundary:
+the previous SUB-window test panicked because the exact required resources
+are absent.  See `analysis/video_display/PIP.md` for the resulting strategy
+decision.
+
+## Dec 5 — mmap.ini ownership and reservation chain confirmed
+
+Read-only source, binary, and live-kernel inspection separates the two
+different uses of `mmap.ini`:
+
+- **MBoot is the boot-time parser and layout authority.** Its MStar source
+  (`MstarApp/src/MsMmap.c`) mounts `CONFIG`, reads `mmap.ini`, and parses
+  the `E_*_ADR` / `E_*_LEN` definitions.  Its environment code can convert
+  `E_LX_MEM` and `E_LX_MEM2` into `LX_MEM` and `LX_MEM2` boot arguments.
+  The running unit has exactly those arguments:
+  `LX_MEM=0x5400000` and `LX_MEM2=0x37100000,0x21e00000`.
+- **Linux does not parse the text file.** The stock kernel has
+  `LX_MEM_setup` and `LX_MEM2_setup` handlers and accepts the boot-supplied
+  RAM banks.  Its MStar MIOMAP/MPOOL/SYS and Utopia drivers provide the
+  physical-memory mapping and media-buffer mechanisms used after boot.
+- **TVOS parses the file only as metadata.** `/config/libMMAPInfo.so`
+  exports `MMAPInfo::Init`, `MMAPFileParser`, and `get_mmap`; its parser
+  returns the static physical addresses for TVOS/MStarSDK.  The MMSDK
+  `PT_MMAP_Initialize` path performs the same lookup.  Neither reserves
+  RAM or changes the kernel map.
+- **"U-Boot" is not a separate runtime owner here.** MBoot is the
+  MStar/U-Boot-derived boot component that performs the relevant work;
+  ordinary U-Boot environment edits cannot add a post-boot XC/VDEC region.
+
+The VDEC primary buffers are below the Linux RAM banks, while the active
+`XC_MAIN_FB` range (`0x38f82000`, `0x05800000`) falls inside the visible
+`LX_MEM2` System-RAM bank.  `/proc/iomem` does not expose a distinct XC
+child reservation there.  That range therefore must be treated as an
+already-owned fixed MStar media region, not as free RAM: ownership/mapping
+is mediated by the vendor kernel stack and existing TVOS XC instance.
+
+An LD_LIBRARY_PATH/LD_PRELOAD or private `mmap.ini` overlay could only
+spoof a lookup result.  It cannot create a MBoot layout, establish kernel
+ownership/CMA state, re-run the singleton XC initialisation, or compile in
+the `PIP_ENABLE` Control lifecycle.  Supplying an invented SUB address
+would risk DMA into kernel pages or an existing media region; VDEC may also
+reject it because its allocator requires registered/CMA-backed buffers.
+Consequently, a temporary userspace overlay is not a safe or sufficient
+route to native PIP.  No files on the TV, eMMC partitions, firmware, or
+runtime services were modified during this audit.
+
+## Dec 5 — Custom PIP: mdmp/appsink is a control path, not VPU frame export
+
+The custom VPU-to-GPU PIP direction remains valid, but `mdmp` is not its
+frame provider. Ghidra analysis of `libgstmdmp.so` found that its
+GStreamer source-pad path allocates capped synthetic buffers and pushes
+them with `gst_pad_push`; it does not map a VDEC frame buffer or transfer
+a hardware-surface descriptor. That explains why `mdmptap` sees only two
+I420 preroll/notification buffers instead of a video-rate stream.
+
+`libgstdfbvideosink.so` does not implement a separate MStar frame-receive
+mechanism. Its `show_frame` path accepts the same normal `GstBuffer` and,
+when given a foreign DirectFB surface, locks it and copies the buffer with
+`memcpy`. Changing the sink cannot export frames that remain inside the
+MMPlayerService display path.
+
+A control experiment rebuilt `mdmptap`, deployed it only to `/home/chiq`,
+and ran it with `NOSWITCH=1`, no TVOS RAM patch, and no physical-memory
+operation. With HDMI3 unchanged, `MM_CreateMediaItem` was refused and
+appsink received zero buffers; the process exited cleanly and the kernel
+log had no panic/OOPS/segfault marker. This proves the current service
+client remains admission-coupled to source/display state while preserving
+the primary HDMI path.
+
+The Mali-470 stack advertises `EGL_KHR_image`, `GL_OES_EGL_image`,
+`GL_OES_EGL_image_external`, `EGL_MST_platform_directfb`, and the private
+`EGL_MST_image_native_buffer`; its build is explicitly a DirectFB/DMA-BUF
+variant. These capabilities do not yet provide zero-copy because mdmp does
+not yield a compatible native-buffer descriptor. The next target is the
+service/vdplayer presentation callback or a supported VDEC/CMA frame API.
+Do not start the reusable PIP library before that producer and its buffer
+lifetime are validated.
+
+## Dec 5 — MMPlayer buffer-info IPC is metadata only
+
+Static Ghidra tracing established the complete route for
+`MM_GetVideoDataBufferInfo`: MMPlayer client -> Binder transaction `0x18` ->
+TVOS `MSrv_MM_PlayerInterface` -> `MMSDK_ES_GetDataBufferInfo`. The client
+sends only an item identifier and selector; the reply is one `int32` value
+and a status code. The service limits selectors to values below 20. This ABI
+has no buffer descriptor, fd, EGL/DirectFB object, fence, or lifecycle
+operation, so it cannot directly export decoded frames to the Mali GPU.
+
+The selector semantics and player implementation remain under static
+analysis. No query was sent to the TV: a scalar that happens to resemble an
+address would not authorise physical mapping or establish buffer ownership.
+
+`libvdplayer.so` provides corroborating evidence: its normal state machine
+calls `MApi_VDEC_EX_GetDecFrameInfo` and `MApi_VDEC_EX_GetDispFrameInfo`,
+then records only presentation metadata in service state. It does not hand a
+frame object to a client. `libapiVDEC.so` nevertheless exports V2 frame-info
+operations alongside explicit release, capture, and display functions. That
+direct API family is now the primary static RE target; it must use its own
+initialised buffers and release protocol, never a service-owned frame.
+
+The direct VDEC path now has a concrete ownership lead. V2
+`GetDispFrameInfo` builds a caller descriptor from the HVD/MVD/MJPEG backend;
+V2 `ReleaseFrame` verifies stream, buffer index, and frame identity, tracks
+references, then invokes the appropriate hardware free-frame call. The
+missing pieces are V2 frame acquisition, descriptor layout, cache/import
+semantics, and successful independent decoder initialisation. No live VDEC
+API call or frame mapping was performed.
