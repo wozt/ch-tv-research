@@ -9,5 +9,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
   "$ROOT/tools/pip/offline_test.c" \
   "$ROOT/tools/pip/video_parser.c" \
   "$ROOT/tools/pip/frame_queue.c" \
+  "$ROOT/tools/pip/yuv_rgb.c" \
   -o "$OUT"
 echo "built $OUT"

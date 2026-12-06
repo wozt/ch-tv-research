@@ -1,0 +1,143 @@
+/*
+ * Independent PIP application interfaces for CHiQ U43H7L.
+ *
+ * This code deliberately contains no CMA, VDEC, MIOMAP, XC, or TVOS-service
+ * calls.  A VDEC backend can only be enabled after its independently-owned
+ * allocation, cache, acquire, and release contract has been demonstrated.
+ */
+#ifndef CHIQ_PIP_H
+#define CHIQ_PIP_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <signal.h>
+
+enum pip_status {
+    PIP_OK = 0,
+    PIP_ERR_ARGUMENT = 2,
+    PIP_ERR_IO = 3,
+    PIP_ERR_FORMAT = 4,
+    PIP_ERR_STATE = 5,
+    PIP_ERR_UNAVAILABLE = 77,
+};
+
+struct pip_config {
+    const char *input_path;
+    int x;
+    int y;
+    int width;
+    int height;
+    unsigned duration_seconds;
+    int loop;
+    int inspect_only;
+    int overlay_test;
+    int self_test;
+};
+
+struct pip_h264_info {
+    uint32_t nal_units;
+    uint32_t vcl_units;
+    uint32_t idr_units;
+    uint32_t sps_units;
+    uint32_t pps_units;
+    size_t bytes;
+};
+
+/* Incremental Annex-B state; no complete elementary stream is retained. */
+struct pip_h264_parser {
+    struct pip_h264_info info;
+    unsigned zero_bytes;
+    int expecting_nal_header;
+    int saw_start_code;
+};
+
+typedef void (*pip_frame_release_fn)(void *opaque, uint8_t *data);
+
+/* A CPU-owned staging frame. It intentionally has no physical address. */
+struct pip_frame {
+    uint8_t *data;
+    size_t bytes;
+    unsigned width;
+    unsigned height;
+    unsigned pitch;
+    uint64_t sequence;
+    pip_frame_release_fn release;
+    void *release_opaque;
+};
+
+struct pip_frame_queue {
+    struct pip_frame *entries;
+    size_t capacity;
+    size_t head;
+    size_t count;
+};
+
+struct pip_renderer {
+    void *directfb;
+    void *layer;
+    void *window;
+    void *surface;
+    void *egl_display;
+    void *egl_surface;
+    void *egl_context;
+    unsigned gl_program;
+    unsigned gl_texture_y;
+    unsigned gl_texture_u;
+    unsigned gl_texture_v;
+    int width;
+    int height;
+};
+
+/* I420 is three application-owned CPU planes. No physical addresses exist. */
+struct pip_i420_frame {
+    const uint8_t *y;
+    const uint8_t *u;
+    const uint8_t *v;
+    unsigned width;
+    unsigned height;
+    unsigned y_pitch;
+    unsigned chroma_pitch;
+};
+
+extern volatile sig_atomic_t pip_stop_requested;
+
+void pip_config_defaults(struct pip_config *config);
+int pip_config_parse(struct pip_config *config, int argc, char **argv);
+void pip_print_usage(const char *argv0);
+
+int pip_h264_inspect_file(const char *path, struct pip_h264_info *info);
+void pip_h264_parser_init(struct pip_h264_parser *parser);
+int pip_h264_parser_feed(struct pip_h264_parser *parser, const uint8_t *data,
+                         size_t bytes);
+int pip_h264_parser_finish(const struct pip_h264_parser *parser,
+                           struct pip_h264_info *info);
+int pip_h264_self_test(void);
+
+int pip_frame_queue_init(struct pip_frame_queue *queue, size_t capacity);
+int pip_frame_queue_push(struct pip_frame_queue *queue,
+                         const struct pip_frame *frame);
+int pip_frame_queue_pop(struct pip_frame_queue *queue, struct pip_frame *frame);
+void pip_frame_release(struct pip_frame *frame);
+void pip_frame_queue_destroy(struct pip_frame_queue *queue);
+int pip_frame_queue_self_test(void);
+
+/* This is deliberately fail-closed until the standalone VDEC contract exists. */
+int pip_vdec_start(const struct pip_config *config, const struct pip_h264_info *info);
+void pip_vdec_stop(void);
+
+int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *config);
+int pip_renderer_draw_wait(struct pip_renderer *renderer, unsigned seconds);
+int pip_renderer_egl_open(struct pip_renderer *renderer);
+int pip_renderer_draw_i420(struct pip_renderer *renderer,
+                           const struct pip_i420_frame *frame);
+void pip_renderer_egl_close(struct pip_renderer *renderer);
+int pip_renderer_egl_offline_self_test(void);
+void pip_renderer_close(struct pip_renderer *renderer);
+
+void pip_yuv_to_rgb(uint8_t y, uint8_t u, uint8_t v, uint8_t rgb[3]);
+int pip_yuv_rgb_self_test(void);
+
+void pip_log(const char *level, const char *message);
+void pip_logf(const char *level, const char *format, ...);
+
+#endif

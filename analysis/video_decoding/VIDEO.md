@@ -1211,3 +1211,55 @@ This establishes a safe insertion point for a future V2 backend, but does
 not solve `ES Reader Check timeout`. The next static target remains the
 constructor's allocation/callback registration path, not a guessed CMA pool
 request or a raw VDEC memory mapping.
+
+## 2026-12-06 — stock constructor transaction and V2 CMA callback gate
+
+The stock H.264 constructor in `libvdplayer.so` was re-read from its call
+site at virtual address `0x4358e11c`. This is static evidence from the
+pulled stock binary, not a call recipe. It establishes the following order
+before the constructor invokes `MApi_VDEC_EX_Init`:
+
+1. `MApi_VDEC_EX_GetFreeStream` obtains a stream ID, using the constructor's
+   selected main/sub stream type and codec.
+2. A conditional `MApi_VDEC_EX_SystemPreSetControl(0x2202, ...)` is issued.
+   The exact condition and parameter are constructor state, so this must not
+   be copied as a guessed security setting.
+3. A local wrapper is called with selectors `0x300` and `0x301`. Its first
+   branch calls `MApi_VDEC_EX_PreSetControl(stream, 0x2318, ...)`. Its second
+   branch calls raw preset `0x2319` only when two fields in the framework
+   allocation record are non-zero, with a local structure whose first word is
+   `0x201`. Public headers place known preset controls at `0x2300+`, but
+   conditional Utopia header variants change later enum numbering. The exact
+   names of `0x2318` and `0x2319` on this target are therefore unresolved.
+4. `MApi_VDEC_EX_SetControl(stream, 20, ...)` precedes init.
+5. The call site clears 0x8d bytes and constructs the init record. Firmware
+   and code addresses both come from one framework VA/size pair; frame,
+   bitstream, and driver-process fields come from further framework VA/size
+   pairs after `MsOS_VA2PA`; the driver-process size is literal `0xf000`.
+   The VLC section remains zero in this H.264 path. It sets source mode and
+   timestamp type to `2`, then calls `MApi_VDEC_EX_Init`.
+
+This corrects the former comparison with `vdecprobe`/`v2probe`: those probes
+passed fixed stock carve-out addresses and did not demonstrate the
+constructor's allocation owner, VA-to-PA registrations, conditional presets,
+or media-framework state. The observation does not authorise reuse of the
+stock buffers; it explains why matching only the public init struct did not
+establish the VPU context required by ES Reader.
+
+The target module adds a second concrete dependency. `utpa2k.ko` exports
+`MApi_VDEC_EX_V2_Init` at raw ELF address `0x00316f48` and contains the local
+`_VDEC_EX_AllocateCMAActionCallBack` at `0x0030183c`. Static references from
+two V2-init paths install that callback with event mask `0x00020000`; the
+public M7322 header identifies that mask as `E_VDEC_EX_EVENT_DEC_CMA_ACTION`.
+The callback exchanges allocate/release status and allocation data with
+`MDrv_HVD_EX_*CMA*` and `MDrv_MVD_EX_*Allocate*` methods, then mediates the
+NDEC allocation classes. It is not evidence that a standalone application
+may substitute arbitrary `MApi_CMA_Pool_*` calls.
+
+The remaining, test-blocking gaps are precise: identify the configuration
+that enables this V2 callback branch; recover the owner that creates the
+constructor's CPU/VPU shared records; prove its pool/heap choice, CPU mapping,
+cache hand-off, and HVD/MVD release order; and map raw presets `0x2318` and
+`0x2319` against the target's actual Utopia public-header variant. Only then
+can an allocate/init/release-only hardware procedure be proposed. No VDEC,
+CMA, mapping, or TV test was performed during this analysis.

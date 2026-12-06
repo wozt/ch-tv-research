@@ -21,12 +21,14 @@ static int run_self_test(void)
 {
     int parser = pip_h264_self_test();
     int queue = pip_frame_queue_self_test();
+    int yuv = pip_yuv_rgb_self_test();
 
-    if (parser != PIP_OK || queue != PIP_OK) {
-        pip_logf("ERROR", "offline self-test failed (parser=%d queue=%d)", parser, queue);
+    if (parser != PIP_OK || queue != PIP_OK || yuv != PIP_OK) {
+        pip_logf("ERROR", "offline self-test failed (parser=%d queue=%d yuv=%d)",
+                 parser, queue, yuv);
         return PIP_ERR_STATE;
     }
-    pip_log("INFO", "offline parser and owned-frame queue self-test passed");
+    pip_log("INFO", "offline parser, owned-frame queue, and YUV-to-RGB self-test passed");
     pip_log("INFO", "self-test made no TV API, CMA, VDEC, GPU, or physical-memory call");
     return PIP_OK;
 }

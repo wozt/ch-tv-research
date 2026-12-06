@@ -255,9 +255,9 @@ compiled into this firmware.
   boot-time, signed-system components and is outside the authorised write
   scope until a recoverable image and explicit approval exist.
 
-No `tools/pip/` prototype has been created: a program that merely calls
-`EnableSubWindow` would repeat the recorded kernel-panic vector rather than
-validate native PIP.
+`tools/pip/` now exists only as an independent, fail-closed overlay and
+renderer boundary. It neither calls `EnableSubWindow` nor initialises XC, so
+it does not alter this native-PIP conclusion.
 
 ## mmap.ini ownership and boot-time reservation (2026-12-05)
 
@@ -396,11 +396,20 @@ objects. It does not switch input, initialise XC, request an XC SUB window,
 or create a TVOS media item. It was compiled but not deployed or run on the
 TV during this work.
 
-The renderer is deliberately not yet a YUV/GLES implementation. A direct
-Mali native-image import needs an independently-owned VDEC frame plus the
-separate MStar descriptor, valid format/plane metadata, cache/fence handoff,
-and a GPU-completion point before V2 `ReleaseFrame`. The CPU-copy fallback
-needs the same ownership and CPU mapping proof. Until that is recovered, the
-application accepts an H.264 elementary stream only for offline inspection
-and refuses the VDEC start. Thus the new directory is not a native PIP or XC
-SUB experiment and cannot consume an MMPlayerService frame.
+`tools/pip/renderer_egl.c` now contains an actual GLES2 I420 renderer for
+application-owned CPU planes. It validates even I420 dimensions, uploads Y/U/V
+as separate `GL_LUMINANCE` textures, performs a bounded row copy only when a
+plane pitch is not tight, and applies full-range BT.601 conversion in the
+fragment shader. `build_egl_offline_test.sh` creates a host pbuffer, renders a
+synthetic neutral I420 frame, and validates the RGB readback. This proves the
+renderer independently of VDEC; it neither accepts physical addresses nor
+imports a VDEC descriptor.
+
+A direct Mali native-image import still needs an independently-owned VDEC
+frame plus the separate MStar descriptor, valid format/plane metadata,
+cache/fence handoff, and a GPU-completion point before V2 `ReleaseFrame`.
+The controlled-copy fallback likewise needs the allocator-proven CPU mapping
+and cache contract. Until that is recovered, the application accepts an H.264
+elementary stream only for offline inspection and refuses VDEC start. Thus
+the directory is not a native PIP or XC-SUB experiment and cannot consume an
+MMPlayerService frame.

@@ -1,84 +1,93 @@
 #include "pip.h"
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static int start_code_length(const uint8_t *data, size_t available)
+void pip_h264_parser_init(struct pip_h264_parser *parser)
 {
-    if (available >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
-        return 3;
-    if (available >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
-        return 4;
-    return 0;
+    memset(parser, 0, sizeof(*parser));
 }
 
-static int inspect_annex_b(const uint8_t *data, size_t bytes, struct pip_h264_info *info)
+int pip_h264_parser_feed(struct pip_h264_parser *parser, const uint8_t *data,
+                         size_t bytes)
 {
-    size_t cursor = 0;
-    int have_start_code = 0;
+    size_t cursor;
 
-    memset(info, 0, sizeof(*info));
-    info->bytes = bytes;
-    while (cursor < bytes) {
-        int code = start_code_length(data + cursor, bytes - cursor);
+    if (!parser || (!data && bytes))
+        return PIP_ERR_ARGUMENT;
+    for (cursor = 0; cursor < bytes; cursor++) {
+        uint8_t byte = data[cursor];
         uint8_t type;
 
-        if (!code) {
-            cursor++;
+        parser->info.bytes++;
+        if (parser->expecting_nal_header) {
+            if (byte == 0)
+                return PIP_ERR_FORMAT;
+            type = byte & 0x1f;
+            if (!type || type > 23)
+                return PIP_ERR_FORMAT;
+            parser->info.nal_units++;
+            if (type >= 1 && type <= 5)
+                parser->info.vcl_units++;
+            if (type == 5)
+                parser->info.idr_units++;
+            if (type == 7)
+                parser->info.sps_units++;
+            if (type == 8)
+                parser->info.pps_units++;
+            parser->expecting_nal_header = 0;
+            parser->zero_bytes = 0;
             continue;
         }
-        have_start_code = 1;
-        cursor += (size_t)code;
-        if (cursor >= bytes)
-            return PIP_ERR_FORMAT;
-        type = data[cursor] & 0x1f;
-        if (!type || type > 23)
-            return PIP_ERR_FORMAT;
-        info->nal_units++;
-        if (type >= 1 && type <= 5)
-            info->vcl_units++;
-        if (type == 5)
-            info->idr_units++;
-        if (type == 7)
-            info->sps_units++;
-        if (type == 8)
-            info->pps_units++;
-        cursor++;
+        if (byte == 0) {
+            if (parser->zero_bytes < 3)
+                parser->zero_bytes++;
+        } else if (byte == 1 && parser->zero_bytes >= 2) {
+            parser->saw_start_code = 1;
+            parser->expecting_nal_header = 1;
+            parser->zero_bytes = 0;
+        } else {
+            parser->zero_bytes = 0;
+        }
     }
-    return have_start_code ? PIP_OK : PIP_ERR_FORMAT;
+    return PIP_OK;
+}
+
+int pip_h264_parser_finish(const struct pip_h264_parser *parser,
+                           struct pip_h264_info *info)
+{
+    if (!parser || !info)
+        return PIP_ERR_ARGUMENT;
+    if (!parser->saw_start_code || parser->expecting_nal_header)
+        return PIP_ERR_FORMAT;
+    *info = parser->info;
+    return PIP_OK;
 }
 
 int pip_h264_inspect_file(const char *path, struct pip_h264_info *info)
 {
     FILE *file;
-    long size;
-    uint8_t *data;
-    int result;
+    uint8_t data[4096];
+    size_t count;
+    struct pip_h264_parser parser;
+    int result = PIP_OK;
 
     if (!path || !info)
         return PIP_ERR_ARGUMENT;
     file = fopen(path, "rb");
     if (!file)
         return PIP_ERR_IO;
-    if (fseek(file, 0, SEEK_END) || (size = ftell(file)) < 1 ||
-        fseek(file, 0, SEEK_SET)) {
-        fclose(file);
-        return PIP_ERR_IO;
+    pip_h264_parser_init(&parser);
+    while ((count = fread(data, 1, sizeof(data), file)) != 0) {
+        result = pip_h264_parser_feed(&parser, data, count);
+        if (result != PIP_OK)
+            break;
     }
-    data = malloc((size_t)size);
-    if (!data) {
-        fclose(file);
-        return PIP_ERR_IO;
-    }
-    if (fread(data, 1, (size_t)size, file) != (size_t)size) {
-        free(data);
-        fclose(file);
-        return PIP_ERR_IO;
-    }
+    if (ferror(file) && result == PIP_OK)
+        result = PIP_ERR_IO;
     fclose(file);
-    result = inspect_annex_b(data, (size_t)size, info);
-    free(data);
+    if (result == PIP_OK)
+        result = pip_h264_parser_finish(&parser, info);
     return result;
 }
 
@@ -90,10 +99,28 @@ int pip_h264_self_test(void)
         0, 0, 1, 0x65, 0x88, 0x84,
     };
     struct pip_h264_info info;
+    struct pip_h264_parser parser;
+    size_t split;
 
-    if (inspect_annex_b(fixture, sizeof(fixture), &info) != PIP_OK ||
-        info.nal_units != 3 || info.sps_units != 1 || info.pps_units != 1 ||
-        info.idr_units != 1 || info.vcl_units != 1)
+    for (split = 1; split < sizeof(fixture); split++) {
+        pip_h264_parser_init(&parser);
+        if (pip_h264_parser_feed(&parser, fixture, split) != PIP_OK ||
+            pip_h264_parser_feed(&parser, fixture + split, sizeof(fixture) - split) != PIP_OK ||
+            pip_h264_parser_finish(&parser, &info) != PIP_OK ||
+            info.nal_units != 3 || info.sps_units != 1 || info.pps_units != 1 ||
+            info.idr_units != 1 || info.vcl_units != 1)
+            return PIP_ERR_STATE;
+    }
+    pip_h264_parser_init(&parser);
+    if (pip_h264_parser_feed(&parser, fixture, 3) != PIP_OK ||
+        pip_h264_parser_finish(&parser, &info) != PIP_ERR_FORMAT)
+        return PIP_ERR_STATE;
+    pip_h264_parser_init(&parser);
+    if (pip_h264_parser_feed(&parser, fixture, 4) != PIP_OK ||
+        pip_h264_parser_finish(&parser, &info) != PIP_ERR_FORMAT)
+        return PIP_ERR_STATE;
+    pip_h264_parser_init(&parser);
+    if (pip_h264_parser_feed(&parser, (const uint8_t[]){0, 0, 1, 0}, 4) != PIP_ERR_FORMAT)
         return PIP_ERR_STATE;
     return PIP_OK;
 }

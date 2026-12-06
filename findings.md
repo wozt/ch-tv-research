@@ -3335,3 +3335,43 @@ frame or decoder state. This preserves HDMI/XC ownership and prevents a
 repeat of the raw-carve-out and incomplete-CMA ES Reader failure. It is an
 application architecture step, not evidence that standalone VDEC or VDEC to
 Mali interoperability has been solved.
+
+## Dec 6 — ES Reader static reconstruction identifies missing constructor state
+
+The stock `libvdplayer.so` H.264 constructor was traced through the calls
+immediately preceding `MApi_VDEC_EX_Init`. It gets a stream, conditionally
+issues system preset `0x2202`, invokes internal wrapper selectors `0x300` and
+`0x301`, then applies `SetControl(20, ...)`. The wrapper resolves `0x300` to
+raw preset `0x2318`; it resolves `0x301` to raw preset `0x2319` only when an
+auxiliary framework record is present. The actual target meaning of the two
+later raw values remains unknown because public Utopia header variants alter
+the enum sequence, so neither may be replayed as a guessed command.
+
+The same call site clears a 0x8d-byte init record and fills it with
+`MsOS_VA2PA` results from framework-owned VA/size pairs: firmware/code share
+one pair, while frame, bitstream, and driver-process fields use further
+pairs. This is a material difference from the retired `vdecprobe`/`v2probe`
+tests, which used fixed stock carve-outs and never established the framework
+allocation owner, callback state, or CPU/VPU shared-record registration.
+
+Target `utpa2k.ko` supplies another link: its V2 initialisation references
+`_VDEC_EX_AllocateCMAActionCallBack` and registers it with mask `0x20000`,
+identified in the public M7322 header as `E_VDEC_EX_EVENT_DEC_CMA_ACTION`.
+The callback exchanges HVD/MVD allocation/release status and data with the
+NDEC allocator. It is a driver-mediated lifecycle, not proof that an
+application can select a CMA pool or recreate the callback by hand. The
+enabling configuration, target command semantics, allocator owner, and
+cache/shared-control protocol remain the blocking evidence. No hardware
+test, allocation, or VDEC call was made.
+
+## Dec 6 — offline application-owned I420 renderer passes
+
+`tools/pip` now reads Annex-B input incrementally in 4 KiB blocks rather than
+retaining a complete elementary stream. Its parser test covers every two-part
+split of a fixture and incomplete/invalid NAL boundaries; its queue test
+checks full-queue rejection and exactly-once caller release. The GLES2 path
+uses three application-owned I420 planes, safe pitch packing, and a
+full-range BT.601 shader. A host EGL pbuffer test compiled the same shaders,
+uploaded synthetic Y/U/V planes, drew, and read back the expected neutral RGB
+pixel. The soft-float ARM build also passed and has no VDEC, CMA, MPool, or
+MMPlayer symbols. No binary was deployed or executed on the TV.

@@ -59,38 +59,62 @@ void pip_frame_queue_destroy(struct pip_frame_queue *queue)
     memset(queue, 0, sizeof(*queue));
 }
 
-static void free_owned_frame(void *opaque, uint8_t *data)
+struct self_test_owner {
+    unsigned release_count;
+};
+
+static void release_owned_frame(void *opaque, uint8_t *data)
 {
-    (void)opaque;
+    struct self_test_owner *owner = opaque;
+
+    owner->release_count++;
     free(data);
 }
 
 int pip_frame_queue_self_test(void)
 {
     struct pip_frame_queue queue;
-    struct pip_frame input;
+    struct pip_frame first;
+    struct pip_frame second;
     struct pip_frame output;
+    struct self_test_owner owner = {0};
     uint8_t *data = malloc(4);
+    uint8_t *data2 = malloc(4);
     int result;
 
-    if (!data)
+    memset(&queue, 0, sizeof(queue));
+    memset(&output, 0, sizeof(output));
+
+    if (!data || !data2) {
+        free(data);
+        free(data2);
         return PIP_ERR_IO;
+    }
     memset(data, 0xa5, 4);
-    memset(&input, 0, sizeof(input));
-    input.data = data;
-    input.bytes = 4;
-    input.release = free_owned_frame;
+    memset(data2, 0x5a, 4);
+    memset(&first, 0, sizeof(first));
+    first.data = data;
+    first.bytes = 4;
+    first.release = release_owned_frame;
+    first.release_opaque = &owner;
+    second = first;
+    second.data = data2;
     result = pip_frame_queue_init(&queue, 1);
     if (!result)
-        result = pip_frame_queue_push(&queue, &input);
-    if (!result)
-        result = pip_frame_queue_pop(&queue, &output);
-    if (!result && output.data != data)
+        result = pip_frame_queue_push(&queue, &first);
+    if (!result && pip_frame_queue_push(&queue, &second) != PIP_ERR_STATE)
         result = PIP_ERR_STATE;
     if (!result)
+        result = pip_frame_queue_pop(&queue, &output);
+    if (!result && (output.data != data || output.bytes != 4 ||
+                    output.release != release_owned_frame))
+        result = PIP_ERR_STATE;
+    /* A popped frame remains owned by the caller, including on an assertion failure. */
+    if (output.data)
         pip_frame_release(&output);
-    else
-        free(data);
     pip_frame_queue_destroy(&queue);
+    pip_frame_release(&second);
+    if (owner.release_count != 2)
+        result = PIP_ERR_STATE;
     return result;
 }

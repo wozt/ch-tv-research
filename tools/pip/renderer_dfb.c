@@ -68,6 +68,8 @@ int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *co
     renderer->layer = layer;
     renderer->window = window;
     renderer->surface = surface;
+    renderer->width = config->width;
+    renderer->height = config->height;
     pip_logf("INFO", "DirectFB diagnostic overlay created at %d,%d (%dx%d)",
              config->x, config->y, config->width, config->height);
     return PIP_OK;
@@ -127,6 +129,7 @@ void pip_renderer_close(struct pip_renderer *renderer)
 
     if (!renderer)
         return;
+    pip_renderer_egl_close(renderer);
     surface = renderer->surface;
     window = renderer->window;
     layer = renderer->layer;

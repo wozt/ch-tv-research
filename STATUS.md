@@ -1,5 +1,35 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — ES Reader analysis advanced; no VDEC retry is yet safe.**
+> Static reconstruction of the stock `libvdplayer.so` H.264 constructor now
+> shows the missing pre-`MApi_VDEC_EX_Init` transaction: it obtains a stream,
+> conditionally applies system preset `0x2202`, applies two private preset
+> wrappers (`0x300` -> raw preset `0x2318`; `0x301` -> raw preset `0x2319`
+> only when an auxiliary framework record is present), sets control `20`,
+> then builds the 0x8d-byte init record from framework-owned virtual buffers
+> through `MsOS_VA2PA`. The old raw-carve-out probes did not demonstrate any
+> of that allocation ownership or preset state. Separately, target
+> `utpa2k.ko` shows that V2 init conditionally registers
+> `_VDEC_EX_AllocateCMAActionCallBack` for event mask `0x20000`
+> (`E_VDEC_EX_EVENT_DEC_CMA_ACTION`); that callback services HVD/MVD
+> allocation/release requests through the NDEC allocator, rather than being a
+> user-space `/dev/cmapool` loop. The condition which enables it, the exact
+> semantics of raw presets `0x2318/0x2319` in this firmware variant, the
+> independent allocation provider, and its cache/shared-control lifecycle are
+> not yet proven. Therefore no hardware procedure is submitted and no ES
+> Reader/VDEC test was run.
+
+> **Dec 6, 2026 — real offline I420 GLES2 renderer completed.**
+> `tools/pip/` now incrementally parses Annex-B input in 4 KiB chunks and has
+> split-boundary parser, exact-once owned-frame-queue, and BT.601 conversion
+> tests. Its GLES2 path uploads three application-owned I420 planes, making a
+> bounded row copy only for non-tight pitches, and converts them to RGB in a
+> shader. A host EGL pbuffer test exercised shader compilation, texture
+> uploads, drawing, and pixel readback from synthetic data; both it and the
+> ARM soft-float build passed. Zero-copy through `EGL_MST_image_native_buffer`
+> remains blocked because the VDEC frame record is not that descriptor. No
+> binary was deployed or run on the TV; the VDEC backend remains fail-closed.
+
 > **Dec 6, 2026 — independent PIP application scaffold compiled, with VDEC
 > deliberately gated.** `tools/pip/` now contains a soft-float ARM DirectFB
 > application split into configuration, Annex-B H.264 inspection,

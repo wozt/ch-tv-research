@@ -52,6 +52,10 @@ tools/mmbtest/*.c
 tools/mpgdec/*.c
 tools/phoneblock/*.c
 tools/phoneblock/*.sh
+tools/pip/*.c
+tools/pip/*.h
+tools/pip/*.md
+tools/pip/*.sh
 tools/pnlshim/*.c
 tools/pnlshim/*.sh
 tools/secprobe/*.c

@@ -18,8 +18,9 @@ cd "$ROOT/tools/dfbtest"
   "$ROOT/tools/pip/vdec_backend.c" \
   "$ROOT/tools/pip/renderer_dfb.c" \
   "$ROOT/tools/pip/renderer_egl.c" \
+  "$ROOT/tools/pip/yuv_rgb.c" \
   "$ROOT/tools/pip/diagnostics.c" \
   -Wl,-rpath,/mslib/utopia \
   -Wl,-rpath-link,"$ROOT/analysis/video_decoding/vdec" \
   -Wl,--no-as-needed -lgcc_s -Wl,--as-needed \
-  -ldirectfb-1.4 -lfusion-1.4 -ldirect-1.4 -lz -ldl -lpthread -lrt
+  -ldirectfb-1.4 -lfusion-1.4 -ldirect-1.4 -lEGL -lGLESv2 -lz -ldl -lpthread -lrt
