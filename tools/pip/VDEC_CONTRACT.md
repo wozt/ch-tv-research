@@ -7,8 +7,11 @@ stored in its context at offset `+0x324`. Its observed path converts several
 virtual-address fields with `MsOS_VA2PA` before filling VDEC configuration.
 Observed field uses include bitstream VA/size at record `+0x30/+0x34`, firmware
 or code VA/size at `+0x38/+0x3c`, and frame VA/size at `+0x40/+0x44`.
-The constructor selects raw controls `0x2318` or `0x2319` under conditions not
-yet fully recovered. Those raw controls must not be replayed by this project.
+Target dispatch has branches for raw controls `0x2318` and `0x2319`. The
+matching M7322 T31 V2 header names those values `PRESET_STC` and
+`CAL_FRAMERATE`, respectively; the target's full parameter ABI, predicates,
+and side effects remain unproven. Neither control may be replayed by this
+project.
 
 `libvdplayer.so` imports ordinary heap allocation but no direct CMA pool or MMA
 allocation API. It is a consumer, not demonstrated as the allocation owner.
@@ -34,6 +37,32 @@ one-byte validity/type field; and `+0x10`/`+0x14` are copied opaque metadata.
 The rest of the 0x38-byte record is copied verbatim from the `MMAPInfo` entry.
 This describes a lookup of a pre-existing reservation, not an allocation or
 cache-coherency contract.
+
+## Target shared driver contexts (static proof, Dec. 6)
+
+The target's VDEC library has another prerequisite that cannot be supplied by
+an application-owned CPU allocation. Its HVD, MVD, and VPU setup paths call
+`MsOS_SHM_GetId` using the following exact named objects. A first call queries
+the object; only an absent object is created and zeroed. An existing object is
+used as-is.
+
+| Target setup path | Shared-object name | Requested size | Result established by target binary |
+|---|---|---:|---|
+| `HAL_VPU_EX_Init_Share_Mem` | `Linux HAL VPU` | `0x1fd` | Global VPU HAL context |
+| `MDrv_HVD_EX_Init_Share_Mem` | `Linux HVD driver` | `0x68e7` | HVD driver context |
+| `MDrv_MVD_Init_Share_Mem` | `Linux MVD driver` | `0xab0` | MVD driver context |
+| `HAL_HVD_EX_Init_Share_Mem` | `Linux HVD HAL` | `0x10507` | HVD HAL context |
+| `HAL_MVD_Init_Share_Mem` | `Linux MVD HAL` | `0x291b` | MVD HAL context |
+
+The query/create and zero-on-create control flow is directly observed in the
+target. The names and lifecycle model are independently consistent with the
+GPL Amazon T1 reference, but the listed target sizes must not be treated as a
+portable structure ABI. Most importantly, these objects are named global
+driver state: when TVOS has initialised them, another process can attach to
+that state. Separate application buffer ownership is therefore insufficient
+to establish a separate decoder instance, and invoking VDEC initialisation
+could mutate live TVOS VPU/HVD/MVD state. This blocks any active standalone
+VDEC proposal until target-safe isolation is demonstrated.
 
 ## Public-family comparison
 
@@ -129,6 +158,12 @@ The precise HVD route is therefore:
 `MApi_VDEC_EX_V2_Init` -> HVD initialisation -> `HAL_HVD_EX_InitRegCPU` ->
 `HAL_VPU_EX_TaskCreate` -> `HAL_VPU_EX_CheckEsReaderSupport`.
 
+Target disassembly further shows that task creation has already entered VPU
+firmware loading/configuration, CPU setting, command submission, and shared
+control-state handling before this readiness poll. The timeout is thus late in
+a global VPU-task start transaction. It must not be reduced to a CMA allocation
+failure or used as a reason to replay the stock task sequence.
+
 This establishes a narrower diagnosis for the former timeout: the old
 prototype reached VPU task start without proving all preceding decoder state
 and owned buffer registration. It does *not* prove that CMA alone caused the
@@ -166,7 +201,8 @@ layout, or EGL native-buffer compatibility is yet proven. In particular,
 The earlier `ES Reader Check timeout` is consistent with the prototypes lacking
 the constructor's resource registration and ownership chain, but causality is
 not proved. The following evidence is required before an active independent
-VDEC test can be proposed: target allocator identity; target-safe pool or
-non-CMA route; full target structures; callback registration conditions;
-CPU/VPU cache synchronization; ES ownership; and exact frame release path.
+VDEC test can be proposed: target-safe isolation from the named global driver
+contexts; target allocator identity; target-safe pool or non-CMA route; full
+target structures; callback registration conditions; CPU/VPU cache
+synchronization; ES ownership; and exact frame release path.
 Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA call is safe.

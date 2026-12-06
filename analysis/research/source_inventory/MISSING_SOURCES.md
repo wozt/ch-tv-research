@@ -17,3 +17,21 @@ directories in public source trees.
 Until a source is tied to target symbols, ABI, and configuration, it remains a
 reference only. No missing-source gap can be bridged safely with guessed
 addresses, guessed heap IDs, or a hardware test.
+
+## Dec. 6 VDEC-source search result
+
+The exact revisions listed in `VIDEO.md` were inspected for VDEC API, HVD,
+MVD, VPU, NDEC, resource-manager, and multimedia-resource producer paths.
+Amazon T1 supplies GPL implementation-family sources; T31 supplies exact
+M7322 headers and a static `libapiVDEC.a`, but no matching VDEC/HVD/MVD C
+implementation in the examined M7322 paths. T22 and the other locally indexed
+Amazon branches did not provide a closer matching userspace VDEC
+implementation. The Utopia and Toysoft mirrors are non-publishable local
+comparison inputs, not a source of target-compatible code.
+
+Moonlight issue 501 supplies only logs from an LG MStar platform. It supports
+the hypothesis that VPU shared memory and external-port setup precede V2 init,
+but it cannot establish the CHiQ command ABI or safety. The producer of the
+larger resource record consumed by CHiQ `libvdplayer.so` remains unlocated;
+the 0x38-byte `PT_MMAP_GetBuffer` photo/XC table is explicitly excluded as
+that producer.

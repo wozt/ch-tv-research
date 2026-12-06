@@ -1,5 +1,22 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — VDEC contexts are global shared-driver state; no independent
+> VDEC test is safe.** Target `libapiVDEC.so` directly proves that the HVD,
+> MVD, and VPU initialisation paths use named `MsOS_SHM_GetId` objects. The
+> target first queries, then creates only if absent, and zeroes only a newly
+> created context: `Linux HAL VPU` (0x1fd bytes), `Linux HVD driver` (0x68e7),
+> `Linux MVD driver` (0xab0), `Linux HVD HAL` (0x10507), and `Linux MVD HAL`
+> (0x291b). A separate process can therefore attach to existing decoder driver
+> state owned by TVOS; locally allocated buffers would not make that state
+> application-private. This is a new hard gate against calling VDEC
+> initialisation while stock services are active. Target control dispatch and
+> the exact M7322 T31 header correlate `0x2318` with `PRESET_STC` and `0x2319`
+> with `CAL_FRAMERATE`, but neither control nor its parameters may be replayed.
+> The target VPU path performs firmware/CPU/task setup before the ES-reader
+> readiness poll, so the former timeout remains a late symptom rather than an
+> allocation-only diagnosis. No VDEC, CMA, mapping, callback, or TV action was
+> performed. See `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 6, 2026 — NDEC registration and ES Reader timeout chain recovered;
 > still static-only.** Exact source comparison now separates the GPL Amazon T1
 > reference from the proprietary Utopia mirror (kept local and unpublished).

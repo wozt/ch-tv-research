@@ -3523,3 +3523,40 @@ frame-release message. It narrows the missing prerequisites to the complete
 pre-task state, but it does not prove a single cause or justify another active
 VDEC attempt. No TV access, allocation, mapping, callback registration, or
 VDEC call occurred.
+
+## Dec 6 — target VDEC shared-driver contexts and exact M7322 preset labels
+
+Further target-only static analysis changes the safety assessment of a
+"separate" VDEC process. `libapiVDEC.so` does not keep the HVD, MVD, and VPU
+control state solely in caller memory. Its setup paths issue `MsOS_SHM_GetId`
+for named shared objects, first in query mode and then in create mode only when
+the object is absent. The target names and requested sizes are `Linux HAL VPU`
+(0x1fd), `Linux HVD driver` (0x68e7), `Linux MVD driver` (0xab0), `Linux HVD
+HAL` (0x10507), and `Linux MVD HAL` (0x291b). Newly created objects are
+zeroed; an existing object is reused. The target creates these contexts through
+`HAL_VPU_EX_Init_Share_Mem`, `MDrv_HVD_EX_Init_Share_Mem`,
+`MDrv_MVD_Init_Share_Mem`, `HAL_HVD_EX_Init_Share_Mem`, and
+`HAL_MVD_Init_Share_Mem` respectively.
+
+This means an application with separately owned CPU buffers can still attach
+to global decoder driver state already created by TVOS. It does not establish
+an isolated decoder instance, and VDEC initialisation could alter a live VPU
+task, firmware state, or HVD/MVD control area. The public GPL Amazon T1 source
+confirms the query/create/zero-on-create model but does not make the target
+layouts portable. This is now an explicit hard gate: no active VDEC call may
+be proposed until target-safe isolation and ownership are proven.
+
+The exact M7322 T31 header `apiVDEC_EX_v2.h` labels control `0x2318` as
+`E_VDEC_EX_V2_USER_CMD_PRESET_STC` and `0x2319` as
+`E_VDEC_EX_V2_USER_CMD_CAL_FRAMERATE`. Separate target branches in
+`MApi_VDEC_EX_V2_PreSetControl` correlate with both values, and the stock
+constructor calls them. This establishes names only: target parameter
+structures, predicates, effects, and lifecycle are still unproven, so neither
+control may be replayed.
+
+The target task creator reaches the existing ES-reader readiness check only
+after VPU firmware/configuration, CPU setting, command submission, and shared
+control-state work. The former one-second `0x1316 == 2` timeout is therefore a
+late VPU task-start symptom, not evidence that a single CMA operation was
+missing. No TV access, compilation, allocation, mapping, callback
+registration, or VDEC API call was performed.

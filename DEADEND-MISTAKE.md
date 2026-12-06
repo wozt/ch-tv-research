@@ -180,6 +180,17 @@ could reproduce the ES-reader failure or cause unsynchronised DMA. Until a
 complete allocate/map/cache/return/release contract is demonstrated, run only
 the offline `cma_contract` self-test; do not open `/dev/cmapool` on the TV.
 
+## Named VDEC shared-memory contexts are not application-private (2026-12-06)
+
+Target `libapiVDEC.so` creates or reuses named `MsOS_SHM_GetId` contexts for
+the VPU, HVD driver/HAL, and MVD driver/HAL. It queries an existing object
+before it creates one; when TVOS has already initialised a decoder, a separate
+client may bind the same global driver state. Do not describe a process as an
+"independent VDEC instance" merely because its CPU buffers are separately
+allocated. Calling VDEC initialisation could alter shared VPU task, firmware,
+or control state while TVOS is live. No active VDEC call is permitted until a
+target-safe isolation and ownership mechanism is demonstrated.
+
 ## `setsrc` without an explicit source is not a query (2026-12-06)
 
 The historical `setsrc` binary defaults an omitted source argument to
