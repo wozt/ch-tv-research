@@ -1181,8 +1181,9 @@ the INIT/ALLOC/FREE/RELEASE ioctl values already recovered from the binary.
 T31 supplies the matching CMA driver implementation and M7322 configuration.
 
 This is strong ABI evidence, not an authorisation to call the driver. The
-T22 source is a different product/SoC tree and the target stock kernel is
-Linux 3.1.10. Heap IDs are configured at boot, and the source does not prove
+T22 source is a different product/SoC tree, although both it and the target
+stock kernel are Linux 4.9.44-era builds. Heap IDs are configured at boot,
+and the source does not prove
 the target's VDEC HVD/MVD callback installation or CPU/VPU cache handoff.
 The ES Reader timeout remains blocked on that missing VDEC-specific state.
 See `analysis/research/source_inventory/MEMORY.md` for provenance and limits.

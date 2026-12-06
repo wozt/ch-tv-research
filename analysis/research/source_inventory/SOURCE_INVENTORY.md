@@ -45,6 +45,25 @@ were not treated as CHiQ sources.
   position. This is a strong ABI match, not proof that both kernels select
   the same heap configuration.
 
+## Reproducible high-value paths
+
+All T31 links below are pinned to commit
+`d0011b595354dbb8da1671b61d880a683a4d8873`; source files inspected in these
+paths carry `GPL-2.0-only OR BSD-3-Clause` unless their own header says
+otherwise. T22 CMA headers are pinned to
+`5254e59183c97588fce38cb64624997c0ec9bb47`.
+
+| Area | Source material | Direct reference | Content class |
+| --- | --- | --- | --- |
+| M7322 configuration | `.config_m7322_SMP_arm_supernova_emmc_nand_utopia2k` | [T31 config](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/blob/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/.config_m7322_SMP_arm_supernova_emmc_nand_utopia2k) | Generated configuration |
+| CMA driver | `drivers/mstar2/drv/cma_pool/mdrv_cma_pool.c` | [T31 CMA](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/blob/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/drivers/mstar2/drv/cma_pool/mdrv_cma_pool.c) | C implementation |
+| CMA ABI headers | `drivers/mstar2/include/mdrv_cma_pool_{io,st}.h` | [T22 include](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/tree/5254e59183c97588fce38cb64624997c0ec9bb47/kernel/mstar/t22/4.9/drivers/mstar2/include) | Header ABI |
+| M7322 AESDMA | `sboot/src/aesdma/src/{drvAESDMA.c,hal/M7322/halAESDMA.c}` | [T31 SBoot](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/tree/d0011b595354dbb8da1671b61d880a683a4d8873/bootable/bootloader/uboot-mstar/t31/sboot) | C implementation |
+| OP-TEE loader | `sboot/src/optee_loader/ns_uboot_loader_optee.c` | [loader](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/blob/d0011b595354dbb8da1671b61d880a683a4d8873/bootable/bootloader/uboot-mstar/t31/sboot/src/optee_loader/ns_uboot_loader_optee.c) | C implementation |
+| MSD6886 DTS | `arch/arm64/boot/dts/m7322_JVC_MTCMSD6886*.dts` | [DTS directory](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/tree/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/arch/arm64/boot/dts) | DTS/board data |
+| MAD PCM | `drv/alsa_audio_driver/mdrv_audio.c`, `hal/m7322/alsa_audio_driver/mhal_audio.c` | [ALSA driver](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/tree/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/drivers/mstar2/drv/alsa_audio_driver) | C + header |
+| Mali Bifrost | `vendor/.../mali_bifrost_kernel/` | [vendor tree](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/tree/d0011b595354dbb8da1671b61d880a683a4d8873/vendor/mediatek/proprietary_tv/apollo/linux_core/misdk/mali_bifrost_kernel) | C implementation, non-target generation |
+
 ## Deduplication policy
 
 Branch tip commits are recorded before material checkout. Identical paths are
@@ -58,3 +77,23 @@ No public repository currently establishes the exact CHiQ board DTS, panel,
 vendor userspace, signed partitions, or stock-kernel build recipe. The local
 stock library/module comparisons in this inventory are the evidence for each
 strong match.
+
+## Broader public-source search
+
+Outside Amazon, searches found a public T22 SBoot mirror
+(`R0rt1z2/android_bootable_mstar`) and newer public TV BSPs such as
+`TCLOpenSource/mt9653` and `realme-kernel-opensource` MStar/MediaTek trees.
+They cover T22/M7332/MT5862-era platforms, not a confirmed M7322/MSD6886
+target. They are recorded as comparison references only and were not cloned
+into this project. The Amazon T31 M7322 tree remains the highest-confidence
+public source corpus.
+
+## Content-classification rule
+
+Every source mention is classified by material actually present at the cited
+commit: C/assembly implementation, header, Kconfig/Makefile, build script, or
+prebuilt binary. A directory name is never treated as an implementation. For
+example, T31 `xc`, `dolby`, and `utopia2k_builtin` currently contain Kconfig
+only; the empty `ump` directory contains no usable source. Conversely, CMA,
+MMA, MPool, IOMAP, GFLIP, ALSA MAD, SBoot AESDMA, and vendor Bifrost contain
+actual C source, with differing target relevance documented by subsystem.

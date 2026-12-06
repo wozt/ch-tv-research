@@ -3301,3 +3301,19 @@ The central index and confidence-ranked subsystem reports are in
 `analysis/research/source_inventory/`. This was a static collection and
 comparison only: no TV connection, test, firmware change, or source build
 occurred.
+
+## Dec 6 — correction: stock kernel is Linux 4.9.44+, not 3.1.10
+
+The source inventory initially confused the CHiQ firmware version with its
+kernel version. `analysis/stock/kernel/KERNEL.md` is definitive: the target
+reports `Linux version 4.9.44+ #2 SMP PREEMPT` built on 2020-06-24. Amazon
+T31 is therefore a substantially stronger kernel-family comparison because
+it is also Linux 4.9.44 with M7322/Supernova/Utopia2K configuration. It is
+still not an exact CHiQ board/product build.
+
+The inventory was corrected to distinguish actual C/assembly/header material
+from Kconfig/Makefile-only directories. In the reviewed T31 branch, XC,
+Dolby, and Utopia2K builtin are configuration-only; `ump` is empty. CMA,
+MMA, MPool, IOMAP, GFLIP, MAD ALSA, SBoot AESDMA, OP-TEE loader, and vendor
+Mali Bifrost contain real source, with their target relevance separately
+ranked. No kernel compilation or TV interaction was performed.

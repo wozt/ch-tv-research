@@ -5,7 +5,8 @@
 > corpus and an evidence-ranked support matrix under
 > `analysis/research/source_inventory/`. T31 is a direct M7322/Linux 4.9
 > Supernova/Utopia2K reference and includes M7322 plus JVC MSD6886 DTS
-> variants; it is not the CHiQ 3.1.10 build. T22 contributes the previously
+> variants; its exact CHiQ board/product build is not yet confirmed. The
+> stock CHiQ kernel is also Linux 4.9.44+ (not 3.1.10). T22 contributes the previously
 > missing `mdrv_cma_pool_io.h` and `mdrv_cma_pool_st.h`: their 32-bit
 > New-Utopia layouts exactly match the `liblinux.so` CMA ioctl envelopes.
 > This proves the wrapper ABI, not a legal target heap ID, VDEC registration,

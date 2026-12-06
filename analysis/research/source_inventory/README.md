@@ -7,8 +7,9 @@ component.
 
 The primary reference is Amazon's public `android_kernel_mstar_t31` source
 release. It contains M7322 board support, Linux 4.9.44, Supernova/Utopia2K
-configuration, and MStar driver families. It is a strong platform reference,
-but it is not the CHiQ 3.1.10 firmware. Every entry therefore states a
+configuration, and MStar driver families. The stock CHiQ kernel is likewise
+Linux 4.9.44+; its exact board/product configuration remains unconfirmed.
+Every entry therefore states a
 confidence level rather than assuming binary identity.
 
 ## Local third-party trees
@@ -28,6 +29,8 @@ See [SOURCE_INVENTORY.md](SOURCE_INVENTORY.md) for immutable revisions and
 [HARDWARE_SUPPORT_MATRIX.md](HARDWARE_SUPPORT_MATRIX.md) for confidence
 levels. Topic reports are deliberately separated so new evidence can be
 added without turning a source match into an implementation claim.
+The recorded remote refs and which branches were actually materialised are in
+[BRANCHES.md](BRANCHES.md).
 
 ## Confidence vocabulary
 
