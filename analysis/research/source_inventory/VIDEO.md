@@ -46,3 +46,21 @@ isolation mechanism, cache protocol, frame descriptor layout, or EGL native
 buffer/fence contract has been recovered. V2 frame acquisition/release and GPU
 interoperation remain static-only research. Confidence: **strong target binary
 observations plus partial family-source corroboration**.
+
+## Dec. 6 addendum — archive evidence and the multi-instance boundary
+
+The T31 M7322 archive `MstarCore/bsp/M7322/lib/libapiVDEC.a` was examined as
+relocatable ARM objects, not treated as source. `halVPU_EX.o` has a symbol table
+and per-function relocation sections (but no debug section). Its
+`HAL_VPU_EX_GetFreeStream`, `ReleaseFreeStream`, `TaskCreate`, and `TaskDelete`
+relocations use the same synchronization and task-management dependency shape
+as the target. Its function sizes differ materially from `utpa2k.ko`, so it is
+family evidence rather than a binary-compatible implementation.
+
+The target resolves the crucial userspace `MsOS_SHM_*` implementation in
+`liblinux.so`, through `/dev/semutex`, platform ioctls, and `mmap`; the target
+module exposes another kernel-local implementation with a different free
+semantic. The exact relationship between those layers has not been recovered.
+This is why named shared contexts demonstrate attachment, but not a safe
+second-client ownership model. Full evidence is recorded in
+`analysis/video_decoding/MULTI_INSTANCE.md`.

@@ -1,5 +1,21 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — VDEC stream arbitration exists, but does not establish a
+> safe second decoder.** Target `utpa2k.ko` statically exposes V2/HVD/MVD/VPU
+> free-stream and rollback paths; generic-N VPU bookkeeping has 16 slots, while
+> the exact M7322 T31 header configures two decoder records. Neither value
+> proves CHiQ's simultaneous H.264 capacity or coexistence with TVOS. More
+> importantly, target `liblinux.so` and `utpa2k.ko` each implement a different
+> `MsOS_SHM_*` layer: userspace maps a 480-object named table through
+> `/dev/semutex` and has a no-op `FreeId`; the module owns a separate freeing
+> kernel registry. Named attachment is therefore not a per-client lease.
+> `GetFreeStream`, init, rollback, and exit remain prohibited as active probes,
+> because they enter task/security state and can reach VPU task deletion. The
+> constructor middleware is now the preferred static route to recover the
+> resource-record producer and a sanctioned frame-export contract. No TV,
+> VDEC, CMA, mapping, or IPC operation was performed. See
+> `analysis/video_decoding/MULTI_INSTANCE.md`.
+
 > **Dec 6, 2026 — VDEC contexts are global shared-driver state; no independent
 > VDEC test is safe.** Target `libapiVDEC.so` directly proves that the HVD,
 > MVD, and VPU initialisation paths use named `MsOS_SHM_GetId` objects. The

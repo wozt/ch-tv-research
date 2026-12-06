@@ -64,6 +64,52 @@ to establish a separate decoder instance, and invoking VDEC initialisation
 could mutate live TVOS VPU/HVD/MVD state. This blocks any active standalone
 VDEC proposal until target-safe isolation is demonstrated.
 
+## Shared-memory layers and multi-stream reservation (static proof, Dec. 6)
+
+The target contains **two distinct implementations** named `MsOS_SHM_*`; they
+must not be conflated.
+
+* The userspace implementation is exported by target `liblinux.so`:
+  `MsOS_SHM_Init` (`0x41d2eca4`), `MsOS_SHM_GetId` (`0x41d2eed4`), and
+  `MsOS_SHM_FreeId` (`0x41d2f558`). It creates the named
+  `ShareMemoryMutex` through `/dev/semutex`, obtains the platform SHM size
+  with ioctl `0x8004530b`, and maps the SHM through ioctl `0x5302`, ioctl
+  `0x5308`, and `mmap`. Its header is `0x7f90` bytes, holds up to 480
+  0x44-byte name records, and allocates payload offsets on 8-byte boundaries.
+  A pre-existing name must have the exact requested size; otherwise the code
+  reaches its incompatible-library assertion. On lookup it returns the same
+  shared base plus stored offset. It does not increment a per-client reference
+  count, and its `MsOS_SHM_FreeId` is a success-only stub.
+* Target `utpa2k.ko` separately exports `MsOS_SHM_Init` (`0x4bec`),
+  `MsOS_SHM_GetId` (`0x4ca8`), and `MsOS_SHM_FreeId` (`0x4ea4`). Its mutexed
+  480-entry registry allocates kernel storage with `kmalloc` or `vmalloc` and
+  actually clears and frees a matching entry. Static evidence has not proved
+  that any particular userspace named object is the same storage as a
+  particular module entry.
+
+This proves cross-process attachment to the userspace contexts, not a
+per-client lease or permission to mutate them. In particular, the no-op
+userspace release cannot safely unwind state owned by TVOS.
+
+The target module does implement stream arbitration:
+`MApi_VDEC_EX_V2_GetFreeStream` (`0x00324238`) serializes access and delegates
+to HVD, MVD, or MJPEG free-stream routines. HVD reaches
+`HAL_VPU_EX_GetFreeStream` (`0x003658f0`), whose generic-N bookkeeping scans
+16 slots and marks a selected slot busy; rollback calls
+`HAL_VPU_EX_ReleaseFreeStream` (`0x00365b0c`). This is evidence of reservation
+bookkeeping only. It is not proof of sixteen simultaneous H.264 tasks, of a
+second legal decoder on this product, or of an application-owned allocation.
+The exact M7322 T31 public header instead defines `VDEC_EX_V2_MAX_DEC_NUM` as
+two; that compile-time family configuration is not target runtime capability.
+
+Reservation also is not a read-only probe. The target V2 path enters security
+and TEE-related branches before it creates or tears down a task, while the
+exit path reaches HVD/MVD exit and `HAL_VPU_EX_TaskDelete`. Therefore neither
+`GetFreeStream`, release-after-failure, init, nor exit may be called against a
+live TVOS process without a complete target ownership and coexistence contract.
+See `analysis/video_decoding/MULTI_INSTANCE.md` for the evidence and the
+comparison with the constructor middleware route.
+
 ## Public-family comparison
 
 Amazon T1 UTPA2 source commit `30772ada19cadc785c896987c13c026a830b95f6`

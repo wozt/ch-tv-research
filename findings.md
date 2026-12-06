@@ -3560,3 +3560,47 @@ control-state work. The former one-second `0x1316 == 2` timeout is therefore a
 late VPU task-start symptom, not evidence that a single CMA operation was
 missing. No TV access, compilation, allocation, mapping, callback
 registration, or VDEC API call was performed.
+
+## Dec 6 — multi-instance evidence separates reservation from coexistence
+
+The target has genuine VDEC stream-arbitration code. `utpa2k.ko` exports
+`MApi_VDEC_EX_V2_GetFreeStream` at `0x00324238` (size `0x538`),
+`MDrv_HVD_EX_GetFreeStream` at `0x0033afec`, `MDrv_MVD_GetFreeStream` at
+`0x0033681c`, `HAL_VPU_EX_GetFreeStream` at `0x003658f0`, and its rollback at
+`0x00365b0c`. The V2 routine serializes and routes selection to HVD, MVD, or
+MJPEG. The HVD route uses VPU allocation and rolls it back on a later failure.
+The generic-N VPU bookkeeping scans 16 entries before marking one occupied.
+
+This must not be reported as sixteen hardware H.264 decoders. The exact M7322
+T31 header instead declares `VDEC_EX_V2_MAX_DEC_NUM 2`; both facts are
+configuration/bookkeeping evidence, not target runtime capability. Target
+V2/exit paths also enter security/TEE-related handling and can reach HVD/MVD
+exit plus `HAL_VPU_EX_TaskDelete`. A free-stream request is consequently part
+of a live state machine, not a read-only capability query or a safe way to
+discover whether TVOS left capacity unused.
+
+The shared-context interpretation was also made precise. Target userspace
+`liblinux.so` implements `MsOS_SHM_Init` (`0x41d2eca4`), `GetId`
+(`0x41d2eed4`), and a success-only `FreeId` (`0x41d2f558`). It uses a named
+`ShareMemoryMutex` on `/dev/semutex`; SHM-size ioctl `0x8004530b`; mapping
+ioctls `0x5302` and `0x5308`; and `mmap`. Its `0x7f90` shared header has 480
+0x44-byte name records, exact-size matching, and 8-byte payload alignment.
+By contrast, target `utpa2k.ko` exports another `MsOS_SHM_*` implementation
+at `0x4bec`/`0x4ca8`/`0x4ea4`; its mutexed 480-entry registry allocates and
+frees kernel memory. Static evidence does not join any particular entry across
+these layers. A same-name attachment is thus not a transferable ownership
+lease, and userspace `FreeId` cannot clean up TVOS-owned state.
+
+The M7322 T31 archive was examined only as relocatable ARM objects. It has
+symbol and relocation information but no recovered debug section. Its
+free-stream and task functions depend on the same mutex/VPU lifecycle shape as
+the target, while their sizes differ substantially, proving family similarity
+without ABI compatibility.
+
+Finally, the target middleware graph provides a concrete next static target:
+`libmmsdk.so` directly needs `libvdplayer.so`, imports
+`MApp_MediaCodec_Initialize` and `MApp_MediaCodec_Destroy`, and contains
+VDP/VDEC resource-class names. It is a stronger candidate for the missing
+resource-record producer than raw VDEC. This does not identify the producer
+yet, nor does the existing scalar `MM_GetVideoDataBufferInfo` IPC export a
+frame. No VDEC, CMA, IPC, mapping, or TV action was performed.

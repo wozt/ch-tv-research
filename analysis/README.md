@@ -9,7 +9,7 @@ vendor/TV-derived files are kept for reference only.
 | `audio_play/` | Audio playback path: Utopia audio libs, AUDIO.md |
 | `audio_decoding/` | Audio decode pipeline notes (gst/audio probes) |
 | `video_display/` | Framebuffer/DirectFB, schematics, boot/display traces |
-| `video_decoding/` | Video decode: mmpayer, vdec libs, HDMI3, media tests |
+| `video_decoding/` | Video decode: mmplayer, VDEC libraries, HDMI3, media tests, and multi-instance analysis |
 | `input/` | IR remote service (irserv), keymaps |
 | `input_interception/` | Input event grabbing (evgrab/evcap) |
 | `input_masquerade/` | Input injection/spoofing (evinject, uinput) |

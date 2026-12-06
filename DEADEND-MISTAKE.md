@@ -191,6 +191,22 @@ allocated. Calling VDEC initialisation could alter shared VPU task, firmware,
 or control state while TVOS is live. No active VDEC call is permitted until a
 target-safe isolation and ownership mechanism is demonstrated.
 
+## Stream reservation is not a harmless capability probe (2026-12-06)
+
+The target does have `MApi_VDEC_EX_V2_GetFreeStream` and VPU free-stream
+bookkeeping, but reservation is part of the decoder state machine. The same
+target flow enters security/TEE configuration and can lead to task creation;
+its rollback and exit paths reach HVD/MVD exit and VPU task deletion. Do not
+call `GetFreeStream`, a release-after-failure control, init, or exit merely to
+discover whether TVOS left a stream free. No target contract yet proves that
+these operations isolate a second process from TVOS or preserve its task.
+
+Also keep the two `MsOS_SHM_*` layers separate: userspace `liblinux.so` has a
+named `/dev/semutex`-mapped table whose `FreeId` is a no-op, while `utpa2k.ko`
+has a separate mutexed registry which frees kernel allocations. Matching names
+do not establish a transferable lease or authorise deleting either side's
+state.
+
 ## `setsrc` without an explicit source is not a query (2026-12-06)
 
 The historical `setsrc` binary defaults an omitted source argument to

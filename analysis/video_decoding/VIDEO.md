@@ -1311,3 +1311,29 @@ offset, and reports the result back to HVD; its NDEC branch uses allocator
 block records instead. The target's corresponding configuration, structures,
 pool identity, ownership, and cache protocol are not demonstrated. This adds
 requirements to the ES Reader gate; it does not permit a CMA or VDEC test.
+
+## 2026-12-06 — multi-instance arbitration is real but not a safe API boundary
+
+Target `utpa2k.ko` contains `MApi_VDEC_EX_V2_GetFreeStream` (`0x00324238`),
+HVD/MVD free-stream routing, `HAL_VPU_EX_GetFreeStream` (`0x003658f0`), and
+the corresponding rollback/release routine. This establishes that the vendor
+stack manages stream IDs; it does not establish a safe external client.
+The VPU generic-N bookkeeping scans 16 slots, while the exact M7322 T31 public
+header configures two decoder records. These are implementation/configuration
+limits from different evidence layers, not a CHiQ concurrency guarantee.
+
+The shared-memory result was refined at the same time. Target `liblinux.so`
+implements a named 480-entry userspace SHM table using `/dev/semutex`, platform
+ioctls, and `mmap`; lookup requires the exact original object size and its
+`FreeId` is a success-only stub. The module has a separate mutexed SHM registry
+with real kernel allocation/free semantics. Matching `MsOS_SHM_*` names do not
+prove a cross-layer ownership lease, so neither reservation nor exit may be
+used to probe TVOS while it is live.
+
+`libmmsdk.so` dynamically depends on `libvdplayer.so` and imports
+`MApp_MediaCodec_Initialize`/`Destroy`; it also names VDP/VDEC resource
+classes. This makes constructor middleware the highest-value static target for
+the unknown resource-record producer. The existing scalar MMPlayer buffer-info
+IPC and PiP control libraries still do not provide an owned decoded-frame
+export. Full evidence and architecture comparison: `MULTI_INSTANCE.md`. No
+runtime action occurred.
