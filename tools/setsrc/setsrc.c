@@ -1,5 +1,5 @@
 /* setsrc - switch the TV system input source via TvManager binder.
- * Usage: setsrc <source> [b1 b2 b3]   (34 = STORAGE, 25 = HDMI3, ...)
+ * Usage: setsrc --get | <source> [b1 b2 b3]   (34 = STORAGE, 25 = HDMI3, ...)
  *
  * TvManager::setInputSource* are STATIC methods: first arg is the source
  * itself, NOT a this pointer. Passing an object pointer was the old bug
@@ -34,11 +34,21 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
-    int src = argc > 1 ? atoi(argv[1]) : 34;
+    if (argc < 2 || argc > 5) {
+        fprintf(stderr, "usage: %s --get | <source> [b1 b2 b3]\n", argv[0]);
+        return 2;
+    }
+    int query_only = argc == 2 && !strcmp(argv[1], "--get");
+    if (!query_only && !strcmp(argv[1], "--get")) {
+        fprintf(stderr, "usage: %s --get | <source> [b1 b2 b3]\n", argv[0]);
+        return 2;
+    }
+    int src = argc > 1 && !query_only ? atoi(argv[1]) : 34;
     int b1 = argc > 2 ? atoi(argv[2]) : 1;
     int b2 = argc > 3 ? atoi(argv[3]) : 0;
     int b3 = argc > 4 ? atoi(argv[4]) : 0;
-    fprintf(stderr, "[setsrc] start src=%d flags=%d,%d,%d\n", src, b1, b2, b3);
+    fprintf(stderr, "[setsrc] start %s src=%d flags=%d,%d,%d\n",
+            query_only ? "query" : "set", src, b1, b2, b3);
 
     void *hmd = dlopen("libmdroid.so", 2 | 0x100);
     fprintf(stderr, "[setsrc] libmdroid: %s\n", hmd ? "ok" : dlerror());
@@ -118,6 +128,9 @@ int main(int argc, char **argv)
         int cur = getsrc();
         fprintf(stderr, "[setsrc] current input source: %d\n", cur);
     }
+
+    if (query_only)
+        return 0;
 
     int ret;
     if (setsrc4) {

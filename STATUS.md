@@ -1,5 +1,29 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — GPU overlay validation succeeded on the target; VDEC remains
+> static-only.** `tools/pip` was built locally and deployed only beneath
+> `/home/chiq/pip`. With HDMI3 selected, its DirectFB/EGL path rendered
+> application-owned I420 content and released cleanly: synthetic 640x360,
+> 854x480, and 1280x720 runs completed; a looping 640x360 raw-I420 sequence
+> was paced at 30.2 fps using 9.7% CPU. The renderer exercised BT.601 and
+> BT.709, full and limited ranges. A final read-only TvManager query returned
+> source 25 (HDMI3), and post-run kernel logs contained no OOPS, panic, or
+> segfault. The first launch with an incomplete library path was rejected by
+> DirectFB before a window was created; it made no display or kernel change.
+> No VDEC/CMA API, physical mapping, XC call, MMPlayerService resource, or
+> stock frame was used. The VDEC path remains fail-closed pending the complete
+> constructor allocation, callback, cache, and release contract.
+
+> **Dec 6, 2026 — stock resource-record handoff localized.** In
+> `libvdplayer.so`, internal routine `0x43588738` stores a caller-supplied
+> resource-record pointer into the constructor context at `+0x324`; it does
+> not allocate it. Two internal paths call that setter (`0x4356c6d8` and
+> `0x43576c54`). The latter first passes the same record through routines that
+> derive framework subregions. `libvdplayer.so` imports neither
+> `MApi_CMA_Pool_*` nor `MsOS_MMA_Alloc`, so it is not the independent CMA
+> allocator owner. This narrows the ES Reader prerequisite to the framework
+> producer of that record; no attempt was made to synthesize it.
+
 > **Dec 6, 2026 — ES Reader analysis advanced; no VDEC retry is yet safe.**
 > Static reconstruction of the stock `libvdplayer.so` H.264 constructor now
 > shows the missing pre-`MApi_VDEC_EX_Init` transaction: it obtains a stream,

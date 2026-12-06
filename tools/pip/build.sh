@@ -18,6 +18,7 @@ cd "$ROOT/tools/dfbtest"
   "$ROOT/tools/pip/vdec_backend.c" \
   "$ROOT/tools/pip/renderer_dfb.c" \
   "$ROOT/tools/pip/renderer_egl.c" \
+  "$ROOT/tools/pip/gpu_test.c" \
   "$ROOT/tools/pip/yuv_rgb.c" \
   "$ROOT/tools/pip/diagnostics.c" \
   -Wl,-rpath,/mslib/utopia \

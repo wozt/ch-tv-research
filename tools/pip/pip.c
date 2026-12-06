@@ -64,6 +64,9 @@ int main(int argc, char **argv)
         return result;
     }
 
+    if (config.gpu_test)
+        return pip_gpu_test_run(&config);
+
     result = pip_h264_inspect_file(config.input_path, &input);
     if (result != PIP_OK) {
         pip_logf("ERROR", "cannot parse Annex-B H.264 input '%s' (status %d)",

@@ -3375,3 +3375,56 @@ full-range BT.601 shader. A host EGL pbuffer test compiled the same shaders,
 uploaded synthetic Y/U/V planes, drew, and read back the expected neutral RGB
 pixel. The soft-float ARM build also passed and has no VDEC, CMA, MPool, or
 MMPlayer symbols. No binary was deployed or executed on the TV.
+
+## Dec 6 — target GPU-overlay validation: application-owned I420 only
+
+The independent `tools/pip` ARM binary was deployed only under
+`/home/chiq/pip` and run using the established DirectFB/EGL library path. It
+does not call VDEC, CMA, MPool, MIOMAP, XC, MMPlayerService, or source-switch
+APIs. Its memory is either a bounded `malloc` I420 frame or a raw I420 file
+read into that frame; all planes therefore belong to the process.
+
+The target created the DirectFB diagnostic window and EGL 1.4 context, drew
+and released each run cleanly. The results reported by the application were:
+
+| Source / conversion | Size | Cadence | CPU | Result |
+| --- | ---: | ---: | ---: | --- |
+| synthetic I420, BT.601 full | 640x360 | unpaced 45.8 fps | 102.0% | clean |
+| synthetic I420, BT.601 limited | 854x480 | unpaced 25.3 fps | 101.3% | clean |
+| synthetic I420, BT.709 full | 1280x720 | unpaced 12.4 fps | 101.0% | clean |
+| synthetic I420, BT.709 limited | 640x360 | paced 30.1 fps | 67.1% | clean |
+| looping raw I420, BT.601 limited | 640x360 | paced 30.2 fps | 9.7% | clean |
+
+The synthetic pattern uses colour bars, a horizontal grey ramp, and a moving
+vertical marker, providing a visual check for colour conversion and
+orientation. The raw sequence was generated off-target from an I420 test
+source and was not committed. The initial incomplete `LD_LIBRARY_PATH` test
+was rejected by DirectFB before window creation. No kernel panic, OOPS, or
+segfault appeared in the post-run kernel-log checks. A read-only TvManager
+query after the runs returned source `25`, confirming HDMI3 remained active.
+
+An old `setsrc` executable was discovered to treat an omitted source argument
+as default STORAGE(34), rather than as a query. It briefly selected source 34
+and was immediately restored to HDMI3(25). `tools/setsrc` now has an explicit
+`--get` query path, which was used for the final source check. Do not invoke
+that tool without an explicit source or `--get`.
+
+## Dec 6 — constructor allocation-record ownership is upstream of VDEC calls
+
+Static disassembly of stock `libvdplayer.so` adds a precise ownership link.
+Internal routine `0x43588738` accepts a non-null resource-record pointer in
+`r0` and stores it in the constructor context at offset `0x324`. It performs
+state validation only; it has no CMA/MMA call. It has two direct callers:
+`0x4356c6d8`, which supplies an internal framework record, and `0x43576c54`,
+which first passes a supplied record through `0x4357f8f0` and `0x4359e8a4`.
+The former copies the record's address/length fields into framework state and
+derives further subregions; it is consumption/registration, not allocation.
+
+The H.264 constructor later reads this same `context+0x324` record to build
+the `MApi_VDEC_EX_Init` structure through `MsOS_VA2PA`. The library import
+table contains `malloc`, `realloc`, and `free`, but neither `MsOS_MMA_Alloc`
+nor any `MApi_CMA_Pool_*` symbol. Therefore `libvdplayer.so` cannot itself be
+the independent CMA provider; the record's producer remains in the upstream
+media framework. This eliminates another unsafe hypothesis: fabricating the
+record or replaying its consumer routines cannot establish VPU allocation
+ownership, CMA callback registration, cache coherency, or release authority.

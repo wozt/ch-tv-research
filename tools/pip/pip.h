@@ -21,6 +21,16 @@ enum pip_status {
     PIP_ERR_UNAVAILABLE = 77,
 };
 
+enum pip_yuv_matrix {
+    PIP_YUV_BT601 = 0,
+    PIP_YUV_BT709 = 1,
+};
+
+enum pip_yuv_range {
+    PIP_YUV_FULL_RANGE = 0,
+    PIP_YUV_LIMITED_RANGE = 1,
+};
+
 struct pip_config {
     const char *input_path;
     int x;
@@ -31,7 +41,14 @@ struct pip_config {
     int loop;
     int inspect_only;
     int overlay_test;
+    int gpu_test;
     int self_test;
+    const char *raw_i420_path;
+    unsigned source_width;
+    unsigned source_height;
+    unsigned target_fps;
+    enum pip_yuv_matrix yuv_matrix;
+    enum pip_yuv_range yuv_range;
 };
 
 struct pip_h264_info {
@@ -97,6 +114,8 @@ struct pip_i420_frame {
     unsigned height;
     unsigned y_pitch;
     unsigned chroma_pitch;
+    enum pip_yuv_matrix matrix;
+    enum pip_yuv_range range;
 };
 
 extern volatile sig_atomic_t pip_stop_requested;
@@ -134,7 +153,13 @@ void pip_renderer_egl_close(struct pip_renderer *renderer);
 int pip_renderer_egl_offline_self_test(void);
 void pip_renderer_close(struct pip_renderer *renderer);
 
+/* GPU-only test source; it creates no VDEC, CMA, or physical-memory state. */
+int pip_gpu_test_run(const struct pip_config *config);
+
 void pip_yuv_to_rgb(uint8_t y, uint8_t u, uint8_t v, uint8_t rgb[3]);
+void pip_yuv_to_rgb_ex(uint8_t y, uint8_t u, uint8_t v,
+                       enum pip_yuv_matrix matrix, enum pip_yuv_range range,
+                       uint8_t rgb[3]);
 int pip_yuv_rgb_self_test(void);
 
 void pip_log(const char *level, const char *message);

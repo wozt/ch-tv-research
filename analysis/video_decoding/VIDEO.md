@@ -1263,3 +1263,27 @@ cache hand-off, and HVD/MVD release order; and map raw presets `0x2318` and
 `0x2319` against the target's actual Utopia public-header variant. Only then
 can an allocate/init/release-only hardware procedure be proposed. No VDEC,
 CMA, mapping, or TV test was performed during this analysis.
+
+## 2026-12-06 — resource record is injected upstream of `libvdplayer`
+
+Further static tracing identifies the immediate owner boundary for the
+framework resource record consumed by the H.264 constructor. Internal
+`libvdplayer.so` routine `0x43588738` stores its non-null `r0` argument in a
+global constructor context at offset `0x324`. It has direct call sites at
+`0x4356c6d8` and `0x43576c54`. In the first path, the argument is an internal
+framework record. In the second, the caller first invokes `0x4357f8f0` and
+`0x4359e8a4` on the record, then stores it through the same setter.
+
+`0x4357f8f0` copies multiple record address/size fields into framework state
+and derives fixed-offset subregions. This is a registration/consumption path:
+there is no allocator call in it. The constructor at `0x4358e11c` later reads
+the `+0x324` pointer and converts its selected VA fields with `MsOS_VA2PA`
+while assembling the 0x8d-byte init record.
+
+The import table of this stock library includes ordinary `malloc`, `realloc`,
+and `free`, but has no `MsOS_MMA_Alloc` and no `MApi_CMA_Pool_*` symbol.
+Accordingly, `libvdplayer.so` is a consumer of a framework-provided resource
+record, not evidence of a standalone CMA allocation mechanism. The remaining
+owner to recover is the upstream framework producer of the record. It must
+be shown to create, register, synchronize, and retire each resource before
+any VDEC initialization test is safe. No active VDEC/CMA test was run.

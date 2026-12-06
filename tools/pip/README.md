@@ -13,6 +13,13 @@ The current executable has three deliberately separate paths:
 - `--input FILE --inspect` parses an Annex-B elementary stream only.
 - `--overlay-test` opens the already-established DirectFB overlay mechanism
   and draws a neutral diagnostic rectangle. It has no decoder or video frame.
+- `--gpu-test` renders an application-owned I420 frame through GLES2. Without
+  `--raw-i420`, it generates animated colour bars, a grey ramp, and a moving
+  marker. With `--raw-i420 FILE`, it reads an I420 sequence into the same
+  owned buffer. `--source-width`, `--source-height`, `--matrix 601|709`,
+  `--range full|limited`, `--fps N`, and `--loop` select its input conversion
+  and timing. It accepts no physical address, VDEC descriptor, or borrowed
+  media buffer.
 
 A normal `--input FILE` run parses the stream then fails closed before VDEC
 initialisation. The gate remains until a standalone target-specific VDEC
@@ -36,6 +43,22 @@ Build an ARM soft-float executable with:
 ./build.sh /tmp/pip
 ```
 
-No TV deployment or runtime test is part of this prototype. See
+For the constrained target graphics validation, run only with the established
+DirectFB/EGL library path and only from our writable `/home/chiq/pip`
+directory. A representative owned-buffer test is:
+
+```sh
+pip --gpu-test --width 640 --height 360 --matrix 709 --range limited \
+    --fps 30 --duration 10
+```
+
+The raw-I420 mode needs explicit matching source dimensions:
+
+```sh
+pip --gpu-test --raw-i420 clip.i420 --source-width 640 --source-height 360 \
+    --loop --matrix 601 --range limited --fps 30 --duration 10
+```
+
+These commands are GPU-only and do not authorize a VDEC/CMA test. See
 `analysis/video_decoding/VIDEO.md` and `analysis/video_display/PIP.md` for
 the evidence and remaining blockers.

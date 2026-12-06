@@ -179,3 +179,13 @@ pool IDs. A direct pool allocation without the same driver-mediated VPU state
 could reproduce the ES-reader failure or cause unsynchronised DMA. Until a
 complete allocate/map/cache/return/release contract is demonstrated, run only
 the offline `cma_contract` self-test; do not open `/dev/cmapool` on the TV.
+
+## `setsrc` without an explicit source is not a query (2026-12-06)
+
+The historical `setsrc` binary defaults an omitted source argument to
+STORAGE(34). It must never be used as a read-only input-source query: it can
+change the active source. One accidental invocation was restored immediately
+to HDMI3(25), with no other side effect observed. `tools/setsrc` now provides
+an explicit `--get` path that returns before any set operation. Use only
+`setsrc --get` for status checks, and always pass an explicit source for a
+deliberate source change.

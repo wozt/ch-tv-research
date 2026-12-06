@@ -413,3 +413,33 @@ and cache contract. Until that is recovered, the application accepts an H.264
 elementary stream only for offline inspection and refuses VDEC start. Thus
 the directory is not a native PIP or XC-SUB experiment and cannot consume an
 MMPlayerService frame.
+
+## 2026-12-06 — target validation of the independent GLES2 path
+
+The constrained graphics validation authorized for this work has completed.
+`tools/pip` was built locally and copied only to `/home/chiq/pip`; no TVOS
+file, firmware component, configuration, or media allocator was modified.
+The program used the previously validated DirectFB/EGL runtime search path,
+created an EGL 1.4 context, and used only application-owned I420 buffers.
+
+`--gpu-test` has two sources. Its synthetic source owns a bounded heap I420
+frame containing colour bars, a grey ramp, and a moving vertical marker. Its
+`--raw-i420` source reads complete I420 frames into the same owned buffer and
+can loop a sequence. It never accepts a physical address, file descriptor,
+native-buffer descriptor, or a VDEC/MMPlayerService frame.
+
+Target results as reported by the application were 45.8 fps at 640x360
+(BT.601/full, unpaced), 25.3 fps at 854x480 (BT.601/limited, unpaced), and
+12.4 fps at 1280x720 (BT.709/full, unpaced). Those unpaced values include
+CPU synthesis and confirm that swap completion alone is not a display-clock
+measurement. The rate-limited runs are the relevant presentation check:
+640x360 synthetic BT.709/limited held 30.1 fps at 67.1% CPU; a looping raw
+640x360 BT.601/limited sequence held 30.2 fps at 9.7% CPU. All tested runs
+created and released DirectFB/EGL resources cleanly.
+
+After the final run, the explicit read-only `setsrc --get` query reported
+input source 25 (HDMI3). Kernel-log checks found no panic, OOPS, or segfault.
+No screen capture or physical-display mapping was used; the pattern itself is
+the colour/orientation diagnostic. This validates the owned-CPU-I420 GLES2
+fallback path only. It does not validate VDEC, zero-copy, native-image import,
+or frame release, all of which remain statically gated.

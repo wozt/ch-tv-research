@@ -13,16 +13,18 @@ static const char vertex_shader[] =
     "varying vec2 v_texcoord;\n"
     "void main() { gl_Position = vec4(a_position, 0.0, 1.0); v_texcoord = a_texcoord; }\n";
 
-/* Full-range BT.601, matching pip_yuv_to_rgb(). */
+/* Conversion coefficients are set per frame to match pip_yuv_to_rgb_ex(). */
 static const char fragment_shader[] =
     "precision mediump float;\n"
     "varying vec2 v_texcoord;\n"
     "uniform sampler2D u_y; uniform sampler2D u_u; uniform sampler2D u_v;\n"
+    "uniform float u_y_offset; uniform float u_y_scale; uniform float u_c_scale;\n"
+    "uniform float u_r_cr; uniform float u_g_cb; uniform float u_g_cr; uniform float u_b_cb;\n"
     "void main() {\n"
-    "  float y = texture2D(u_y, v_texcoord).r;\n"
-    "  float cb = texture2D(u_u, v_texcoord).r - 0.5;\n"
-    "  float cr = texture2D(u_v, v_texcoord).r - 0.5;\n"
-    "  gl_FragColor = vec4(y + 1.402 * cr, y - 0.344 * cb - 0.714 * cr, y + 1.772 * cb, 1.0);\n"
+    "  float y = (texture2D(u_y, v_texcoord).r - u_y_offset) * u_y_scale;\n"
+    "  float cb = (texture2D(u_u, v_texcoord).r - 0.5019607843) * u_c_scale;\n"
+    "  float cr = (texture2D(u_v, v_texcoord).r - 0.5019607843) * u_c_scale;\n"
+    "  gl_FragColor = vec4(y + u_r_cr * cr, y + u_g_cb * cb + u_g_cr * cr, y + u_b_cb * cb, 1.0);\n"
     "}\n";
 
 static int egl_error(const char *operation)
@@ -115,6 +117,42 @@ static int upload_plane(GLuint texture, unsigned unit, const uint8_t *data,
     return glGetError() == GL_NO_ERROR ? PIP_OK : PIP_ERR_STATE;
 }
 
+static void set_colour_conversion(GLuint program, enum pip_yuv_matrix matrix,
+                                  enum pip_yuv_range range)
+{
+    float r_cr;
+    float g_cb;
+    float g_cr;
+    float b_cb;
+    float y_offset = 0.0f;
+    float y_scale = 1.0f;
+    float c_scale = 1.0f;
+
+    if (matrix == PIP_YUV_BT709) {
+        r_cr = 1.5748f;
+        g_cb = -0.1873f;
+        g_cr = -0.4681f;
+        b_cb = 1.8556f;
+    } else {
+        r_cr = 1.4020f;
+        g_cb = -0.3441f;
+        g_cr = -0.7141f;
+        b_cb = 1.7720f;
+    }
+    if (range == PIP_YUV_LIMITED_RANGE) {
+        y_offset = 16.0f / 255.0f;
+        y_scale = 255.0f / 219.0f;
+        c_scale = 255.0f / 224.0f;
+    }
+    glUniform1f(glGetUniformLocation(program, "u_y_offset"), y_offset);
+    glUniform1f(glGetUniformLocation(program, "u_y_scale"), y_scale);
+    glUniform1f(glGetUniformLocation(program, "u_c_scale"), c_scale);
+    glUniform1f(glGetUniformLocation(program, "u_r_cr"), r_cr);
+    glUniform1f(glGetUniformLocation(program, "u_g_cb"), g_cb);
+    glUniform1f(glGetUniformLocation(program, "u_g_cr"), g_cr);
+    glUniform1f(glGetUniformLocation(program, "u_b_cb"), b_cb);
+}
+
 int pip_renderer_egl_open(struct pip_renderer *renderer)
 {
     EGLNativeDisplayType displays[5];
@@ -200,7 +238,8 @@ int pip_renderer_draw_i420(struct pip_renderer *renderer,
     int result;
 
     if (!renderer || !frame || !renderer->egl_display || !renderer->gl_program ||
-        !frame->width || !frame->height || (frame->width & 1) || (frame->height & 1))
+        !frame->width || !frame->height || (frame->width & 1) || (frame->height & 1) ||
+        frame->matrix > PIP_YUV_BT709 || frame->range > PIP_YUV_LIMITED_RANGE)
         return PIP_ERR_ARGUMENT;
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     result = upload_plane(renderer->gl_texture_y, 0, frame->y, frame->width,
@@ -219,6 +258,7 @@ int pip_renderer_draw_i420(struct pip_renderer *renderer,
     glUniform1i(glGetUniformLocation(renderer->gl_program, "u_y"), 0);
     glUniform1i(glGetUniformLocation(renderer->gl_program, "u_u"), 1);
     glUniform1i(glGetUniformLocation(renderer->gl_program, "u_v"), 2);
+    set_colour_conversion(renderer->gl_program, frame->matrix, frame->range);
     glViewport(0, 0, renderer->width, renderer->height);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);
@@ -312,6 +352,7 @@ int pip_renderer_egl_offline_self_test(void)
     glUniform1i(glGetUniformLocation(program, "u_y"), 0);
     glUniform1i(glGetUniformLocation(program, "u_u"), 1);
     glUniform1i(glGetUniformLocation(program, "u_v"), 2);
+    set_colour_conversion(program, PIP_YUV_BT601, PIP_YUV_FULL_RANGE);
     glViewport(0, 0, 2, 2);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);

@@ -14,6 +14,16 @@ Free partitions: `customer`, `cusdata`, `APPCACHE`, `oad`, `certificate`, `custo
 | tvremote | TCP port 5555 — simulates an IR remote via `/dev/ir` | re-apply |
 | WebUI | port 3697, API `/api/ws` (key-based auth) | native |
 
+## Temporary operator test payloads
+
+- **PIP GPU validation (Dec 6, 2026):** `tools/pip` ARM binary and a
+  non-sensitive synthetic/raw-I420 test fixture were copied only beneath
+  `/home/chiq/pip`. They use DirectFB/EGL and application-owned CPU buffers;
+  they do not alter TVOS, source configuration, CMA, VDEC, XC, or signed
+  storage. The final input source was read back as HDMI3 (25). Remove this
+  directory manually when the temporary graphics test payload is no longer
+  needed.
+
 ## Userspace mods (`customer` partition, ext4 150MB, mounted at `/Customer`)
 
 - **42 apps disabled** via `app.cfg` — binaries kept (shared libs), apps removed from the auto_start launcher. Recovery: restore the entries in app.cfg.
