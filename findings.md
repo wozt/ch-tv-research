@@ -3604,3 +3604,34 @@ VDP/VDEC resource-class names. It is a stronger candidate for the missing
 resource-record producer than raw VDEC. This does not identify the producer
 yet, nor does the existing scalar `MM_GetVideoDataBufferInfo` IPC export a
 frame. No VDEC, CMA, IPC, mapping, or TV action was performed.
+
+## Dec 6 — constructor middleware handoff narrows the VDP record producer
+
+Static analysis of the target stock libraries now links the VDP record stored
+at `libvdplayer.so` decoder-context `+0x324` to the constructor middleware.
+For media type 2, `MMSDK_CreateMediaItem` reaches its private video-create
+path, constructs framework resource state from `PT_MMAP_GetBuffer` metadata,
+allocates a 0x190-byte media configuration, and enables VMBX handling. The
+MMAP lookup returns copied 0x38-byte metadata for existing reservations; it is
+not a CMA allocator and is not the VDP record itself.
+
+On the VDP side, target receiver `FUN_43568320` consumes VMBX class `0x15`.
+For message type 1, it reconstructs a 32-bit value and passes it to
+`FUN_4356ebcc`, which treats it as a physical address through `MsOS_PA2KSEG1`.
+That routine validates a larger `0x30e20` shared configuration, including
+marker `0x5a5aa5a5` at word offset `0x3ff`, before internal VDP setup.
+`FUN_4356bee0` then supplies the resulting static VDP record to
+`FUN_43588738`, which stores it at context `+0x324`. The precise mailbox
+schema, full shared-configuration layout, allocation source, cache protocol,
+and teardown remain unknown; none may be inferred or replayed.
+
+`MApp_MediaCodec_Initialize` and `Destroy` were also resolved as global
+VMBX/worker lifecycle operations with no media-resource argument. They do not
+construct a decoder or establish application buffer ownership. The native
+window path is mediated by a private `OMXVideoRenderer` in
+`libmmsdk_mmp.so`; although allocation/render callback wrappers exist, the
+leaf `libstagefrighthw.so` and descriptor/fence/release ABI are absent from the
+local corpus. Therefore there is still no sanctioned VDEC frame export or
+`EGL_MST_image_native_buffer` contract. No TV, VDEC, CMA, mapping, IPC, or
+renderer callback operation was performed. Full evidence:
+`analysis/video_decoding/MIDDLEWARE.md`.

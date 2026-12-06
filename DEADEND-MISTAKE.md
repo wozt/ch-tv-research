@@ -216,3 +216,20 @@ to HDMI3(25), with no other side effect observed. `tools/setsrc` now provides
 an explicit `--get` path that returns before any set operation. Use only
 `setsrc --get` for status checks, and always pass an explicit source for a
 deliberate source change.
+
+## Constructor middleware helpers are not standalone APIs (2026-12-06)
+
+`MApp_MediaCodec_Initialize`, `MMSDK_CreateMediaItem`, the VMBX helpers, and
+the `NativeWin*` functions are stock-infrastructure entry points, not safe
+application APIs. The VDP record at decoder-context `+0x324` is installed
+after a private mailbox handoff of a larger shared configuration; it is not a
+0x38-byte MMAP record or a caller-owned CMA allocation. Do not call, preload,
+interpose on, or replay these helpers to construct a second decoder while TVOS
+is active.
+
+The native-window renderer callbacks are also private `OMXVideoRenderer`
+operations. Their descriptor layout, allocation ownership, synchronization,
+and exactly-once release semantics are unknown. Do not request texture mode,
+native buffers, or callback registration, and do not treat them as an
+`EGL_MST_image_native_buffer` export route. See
+`analysis/video_decoding/MIDDLEWARE.md`.

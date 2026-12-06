@@ -221,22 +221,28 @@ protocol, callback condition/lifetime, and teardown path.
 
 | Record offset | Size | Observed use | Producer | Consumer | Confidence |
 |---|---:|---|---|---|---|
-| `+0x30` | 4 | Bitstream virtual address | Unknown | `libvdplayer` constructor | High use, unknown producer |
-| `+0x34` | 4 | Bitstream size | Unknown | `libvdplayer` constructor | High use, unknown producer |
-| `+0x38` | 4 | Firmware/code virtual address | Unknown | `libvdplayer` constructor | High use, unknown producer |
-| `+0x3c` | 4 | Firmware/code size | Unknown | `libvdplayer` constructor | High use, unknown producer |
-| `+0x40` | 4 | Frame-buffer virtual address | Unknown | `libvdplayer` constructor | High use, unknown producer |
-| `+0x44` | 4 | Frame-buffer size | Unknown | `libvdplayer` constructor | High use, unknown producer |
+| `+0x30` | 4 | Bitstream virtual address | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
+| `+0x34` | 4 | Bitstream size | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
+| `+0x38` | 4 | Firmware/code virtual address | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
+| `+0x3c` | 4 | Firmware/code size | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
+| `+0x40` | 4 | Frame-buffer virtual address | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
+| `+0x44` | 4 | Frame-buffer size | Internal VDP record after private mailbox configuration handoff | `libvdplayer` constructor | High use; field source unknown |
 
-Two target preparation paths, `0x4358687c` and `0x4357f8f0`, accept a richer
-caller-owned record and copy its fields into `libvdplayer` framework state
-before the setter at `0x43588738` receives the same pointer. They read fields
-through at least `+0x150`; observed inputs include `+0x0c`, `+0x10`, `+0x14`,
-`+0x18`, `+0x1c`, `+0x20`, `+0x24`, `+0x28`, and, on a conditional path,
-`+0x14c/+0x150`. The record is therefore demonstrably larger than the 0x38-byte
-MMap lookup result. Its exact type, creator, allocation authority, and field
-semantics remain unknown. In particular, it must not be fabricated from a
-static MMap result.
+The precise upstream handoff is now partially demonstrated. `libmmsdk.so`
+creates the media session and sends private VMBX packets; `libvdplayer.so`
+receiver `0x43568320` reads VMBX class `0x15` and, for message type `1`, passes
+a reconstructed 32-bit value to `0x4356ebcc`. That routine consumes it through
+`MsOS_PA2KSEG1`, validates a `0x30e20` shared configuration with marker
+`0x5a5aa5a5` at word offset `0x3ff`, and derives the internal VDP state.
+`0x4356bee0` then supplies the internal static record to setter `0x43588738`,
+which installs it at decoder-context `+0x324`.
+
+This establishes a private shared-configuration transaction, not a
+caller-owned record. The mailbox schema, full `0x30e20` layout, allocation
+source, cache operations, reference/lifetime rules, and teardown path are
+still unknown. The record remains demonstrably larger than the 0x38-byte MMAP
+lookup result and must not be fabricated from MMAP metadata or arbitrary
+memory. Full evidence is recorded in `analysis/video_decoding/MIDDLEWARE.md`.
 
 No allocation API, heap or pool identifier, cache operation, target descriptor
 layout, or EGL native-buffer compatibility is yet proven. In particular,

@@ -1,5 +1,20 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — constructor VDP resource handoff recovered; independent
+> VDEC remains prohibited.** Static target analysis now links
+> `MMSDK_CreateMediaItem`'s video path to a private VMBX transaction and the
+> internal `libvdplayer.so` record installed at decoder-context `+0x324`.
+> The VDP receiver consumes the mailbox value as a physical address, maps it
+> with `MsOS_PA2KSEG1`, and validates a `0x30e20` shared configuration with
+> marker `0x5a5aa5a5` before deriving internal state. This proves that neither
+> a 0x38-byte `PT_MMAP_GetBuffer` metadata copy nor a user allocation can be
+> substituted for the record. `MApp_MediaCodec_Initialize` is only global
+> VMBX/worker lifecycle infrastructure, not a decoder constructor. The
+> discovered `OMXVideoRenderer` native-window callbacks are still private: the
+> leaf `libstagefrighthw.so` and descriptor/fence/release ABI are unavailable.
+> No TV, VDEC, CMA, mapping, IPC, or renderer callback operation was performed.
+> See `analysis/video_decoding/MIDDLEWARE.md`.
+
 > **Dec 6, 2026 — VDEC stream arbitration exists, but does not establish a
 > safe second decoder.** Target `utpa2k.ko` statically exposes V2/HVD/MVD/VPU
 > free-stream and rollback paths; generic-N VPU bookkeeping has 16 slots, while
@@ -57,9 +72,10 @@
 > alias, but does not allocate or establish cache ownership. Conversely, both
 > target paths that prepare the pointer given to `libvdplayer`'s `+0x324`
 > setter consume a substantially larger record (read through `+0x150`) and
-> derive internal subregions before VDEC construction. Its upstream creator is
-> still unknown. This rules out synthesising the pointer from the MMap table;
-> no VDEC, CMA, mapping, or TV operation was attempted.
+> derive internal subregions before VDEC construction. This entry was
+> superseded by the later VMBX handoff trace at the top of this file; it still
+> rules out synthesising the pointer from the MMap table. No VDEC, CMA,
+> mapping, or TV operation was attempted.
 
 > **Dec 6, 2026 — optimized raw-I420 GPU validation completed; VDEC remains
 > static-only.** The updated `tools/pip` renderer allocates GLES texture

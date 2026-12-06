@@ -13,6 +13,11 @@ The immediate practical result is a research priority, not a prototype:
 follow the constructor middleware allocation and frame-export path. Do not
 call `GetFreeStream` as a capability probe.
 
+The first middleware result is now documented in `MIDDLEWARE.md`: the VDP
+record is installed after a private MMSDK/VMBX shared-configuration handoff,
+not constructed from a caller-owned MMAP record. This strengthens, rather than
+relaxes, the no-prototype conclusion in this report.
+
 ## Evidence and reproducibility
 
 | Evidence | Exact local input | What it establishes | Limit |
@@ -172,9 +177,12 @@ TVOS
 `MApp_MediaCodec_Destroy` from `libvdplayer.so`, and contains resource-class
 names for VDP shared memory, VDEC CPU memory, framebuffers, and stream buffers.
 This is strong evidence that the middleware is the high-priority candidate for
-the missing resource-record producer or its owner. It is not proof that the
-particular record stored by the `libvdplayer` H.264 constructor at `+0x324` is
-created by any particular `libmmsdk` function; that producer remains unknown.
+the missing resource-record producer or its owner. Follow-up tracing now
+establishes that the record stored by the `libvdplayer` H.264 constructor at
+`+0x324` is installed after the MMSDK video-create path drives a private VMBX
+handoff of a larger shared configuration. It does not establish a callable
+`libmmsdk` construction API, the configuration layout, allocation ownership,
+or a safe destroy path; see `MIDDLEWARE.md`.
 
 The presently recovered `MM_GetVideoDataBufferInfo` IPC is not a frame-export
 route. It passes a media-item ID and selector and returns one scalar plus
@@ -189,7 +197,7 @@ documented unsafe dead end.
 | Route | Current evidence | Primary missing proof | Decision |
 |---|---|---|---|
 | A. Direct VDEC multi-instance | Stream reservation and rollback bookkeeping exist | Target-safe allocation, context isolation, task coexistence, cache and frame-release contracts | Do not implement or test |
-| B. Constructor middleware | Owns the media-player lifecycle and references VDP/VDEC resource classes | Exact resource-record producer and a sanctioned decoded-frame export/release interface | Most promising static-analysis route |
+| B. Constructor middleware | Private VMBX handoff into the internal VDP record is now traced | Complete message/configuration ownership plus a sanctioned decoded-frame export/release interface | Continue static analysis only |
 | C. Existing service/PiP IPC | Service and preview controls exist | A descriptor-bearing, owned-frame IPC ABI; safe PIP display path | Not demonstrated; do not invoke |
 
 Route B is preferred for further research because it is the only one already

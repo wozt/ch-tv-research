@@ -1,0 +1,162 @@
+# Constructor Middleware: VDP Resource Handoff and Renderer Boundary
+
+## Scope and safety result
+
+This report records a static-only reconstruction of the stock multimedia
+middleware on December 6, 2026. The target inputs are local stock-library
+copies under \`analysis/video_decoding/mmplayer/\`; they are not published. No
+TV connection, media IPC, VDEC/CMA call, physical mapping, or service-owned
+buffer access occurred while producing this report.
+
+The result closes an important ambiguity: the pointer stored by
+\`libvdplayer.so\` at decoder-context offset \`+0x324\` is not a caller-created
+CMA allocation and is not one 0x38-byte MMAP record. It is an internal VDP
+record built after a mailbox handoff of a larger, pre-existing shared
+configuration. The full message schema, ownership, cache policy, and teardown
+remain unrecovered. There is therefore no safe standalone VDEC prototype and
+no permitted active VDEC test.
+
+## Evidence map
+
+| Component | Static evidence | Established fact | Boundary that remains unknown |
+|---|---|---|---|
+| \`libmmsdk_porting.so\` | \`PT_MMAP_GetBuffer\` | Returns a copied 0x38-byte MMAP metadata record for an existing reservation | It does not allocate CMA memory, grant an ownership lease, or establish cache state |
+| \`libmmsdk.so\` | \`MMSDK_CreateMediaItem\`, \`videoCreateMedia\`, VMBX wrappers | Creates the media-session configuration and drives mailbox infrastructure | Private session/message layouts and their destruction order |
+| \`libvdplayer.so\` | VMBX receiver, \`FUN_4356ebcc\`, \`FUN_43588738\` | Receives a physical configuration address, maps it with \`MsOS_PA2KSEG1\`, and installs an internal record at context \`+0x324\` | All fields, allocation owner, cache synchronization, and lifetime |
+| \`libmmsdk_mmp.so\` | \`NativeWin*\` wrappers | Bridges MMSDK to a private \`OMXVideoRenderer\` | Callback descriptor ABI, fences, buffer ownership, and release procedure |
+| \`tvroot/mslib/libmmp.so\` | \`android_mct::MstPlayer\` symbols | Supplies compressed-input and Android-native-window plumbing | It does not expose a documented client-owned decoded-frame API |
+
+## 1. MMAP records are inputs, not VDEC allocations
+
+\`PT_MMAP_GetBuffer(itemId, destination)\` in the target porting library lazily
+initializes its MMAP registry, looks up the requested item, and copies a fixed
+0x38-byte record to \`destination\`. The established fields are an existing base
+address, its KSEG1 CPU alias, recorded size, a validity/type byte, and opaque
+metadata. The registry source is \`MMAPInfo\`; the routine does not call a CMA
+allocator or create a new mapping on behalf of the caller.
+
+\`libmmsdk.so\` uses these records while assembling framework resource sets. At
+least one target resource label is directly tied to this path:
+\`E_MMSDK_BUF_VDPLAYER_SHAREMEMORY_EXT\` is looked up with item ID \`0x25\`.
+That proves that VDP-related static reservations enter the middleware through
+MMAP lookup. It does not identify every resource ID, establish that a given
+record is privately usable by an application, or make its addresses valid
+inputs to an independent VDEC call.
+
+## 2. Media-session construction reaches a mailbox, not a public VDEC ABI
+
+For media type \`2\`, \`MMSDK_CreateMediaItem\` reaches the internal
+\`videoCreateMedia\` routine (\`FUN_450cedc4\`). Its observed order is:
+
+1. obtain MMAP information and construct the framework resource set;
+2. allocate a 0x190-byte per-media configuration owned by the MMSDK media
+   item;
+3. register and enable private VMBX handling; and
+4. submit private VMBX packets through an internal retrying wrapper.
+
+The wrapper initializes a mailbox envelope locally, copies a caller-supplied
+payload into it, and retries \`MDrv_VMBX_SendMsg\` for up to two seconds. One
+video-create call sends a four-byte payload with private header values
+including \`0x2b\` and \`0x10\`. This is evidence of a protocol transaction, not
+enough evidence to assign field names or replay the packet.
+
+The \`MMSDK_CreateMediaItem\` path also depends on the wider MMSDK object graph,
+including initialization and media-item lifetime handling. Calling the helper
+or fabricating its input from an application would skip ownership and teardown
+that the target uses internally.
+
+## 3. Exact handoff into the VDP record
+
+The receiving side in \`libvdplayer.so\` is now partially resolved:
+
+1. \`FUN_43568320\` reads VMBX class \`0x15\`. For its message type \`1\`, it
+   reconstructs a 32-bit value from the received bytes and passes it to
+   \`FUN_4356ebcc\`.
+2. \`FUN_4356ebcc\` immediately passes that value to \`MsOS_PA2KSEG1\`; the value
+   is therefore consumed as a physical address. It validates a shared
+   configuration of size \`0x30e20\` and a marker at word offset \`0x3ff\`
+   (\`0x5a5aa5a5\`) before deriving internal state from it.
+3. The VDP initialization paths \`FUN_4356bee0\` and \`FUN_43576708\` use the
+   resulting internal static record. A direct reference trace locates that
+   record at module virtual address \`0x436478b8\` in this stock-library build.
+4. \`FUN_4356bee0\` calls \`FUN_43588738\` with that record. The latter stores
+   its argument in the decoder context at \`+0x324\` and performs state checks;
+   it does not allocate the record.
+
+The VDEC constructor subsequently consumes the installed record, including
+the observed bitstream, code, and frame VA/size pairs, and translates them via
+\`MsOS_VA2PA\`. This establishes the real direction of dependency:
+
+\`\`\`text
+MMAP reservations -> MMSDK media item -> private VMBX transaction
+  -> physical shared configuration (0x30e20, marker validated)
+  -> internal VDP record -> decoder context +0x324 -> VDEC setup
+\`\`\`
+
+The following are deliberately **not** inferred: the complete \`0x30e20\`
+layout; the VMBX header, routing, or authorization fields; whether its storage
+is CMA, a boot reservation, or another framework object; CPU/VPU cache
+operations; and the reference-counted destroy path. Any of those gaps is
+sufficient to prohibit reproducing the transaction.
+
+## 4. \`MApp_MediaCodec\` is process infrastructure, not stream construction
+
+The target exports \`MApp_MediaCodec_Initialize\` and
+\`MApp_MediaCodec_Destroy\` from \`libvdplayer.so\`. Static reconstruction shows
+that the initializer has no media-resource argument: it creates global VMBX
+infrastructure and a worker thread, then waits for its start state. The
+destroy routine signals and joins that worker and deinitializes the VMBX
+layer. \`libmmsdk.so\` calls this pair as part of its broader media lifecycle and
+performs cleanup when initialization fails.
+
+Consequently, a successful bare call to \`MApp_MediaCodec_Initialize\` would not
+create a decoder, allocate a bitstream/frame buffer, register CMA callbacks,
+or provide a frame output. It would only enter shared stock infrastructure.
+It must not be used as an active probe or as an application API.
+
+## 5. Renderer path: promising mechanism, unrecovered contract
+
+\`libmmsdk.so\` loads \`libmmsdk_mmp.so\` for its native-window integration.
+The latter constructs an \`OMXVideoRenderer\` from \`libstagefrighthw.so\` and
+exports small \`NativeWin*\` wrappers. In particular,
+\`NativeWinSetAllocateFrameBufferCallback\` and
+\`NativeWinSetRenderFrameBufferCallback\` forward callbacks through private
+virtual slots on that renderer; texture-mode queries and native-buffer
+requests use another private virtual operation.
+
+This is the strongest identified candidate for a sanctioned presentation path,
+but it does **not** establish an application frame-export API. The target copy
+of \`libstagefrighthw.so\`, which defines the leaf renderer and callback
+descriptor, is not present in the local corpus. The opaque callback handling
+inside \`libmmsdk.so\` copies payload fields into internal command envelopes;
+it does not grant the caller a documented allocation or release right.
+
+\`MstPlayer\` in \`libmmp.so\` offers compressed-input methods such as
+\`pushESPayload\`, \`dequeueVideoInputBuffer\`, and \`cancelVideoInputBuffer\`,
+and attaches an Android native window through \`setNativeWindow\`. These are
+input and surface-presentation mechanisms, not proof that decoded images can
+be borrowed by an external GLES client. No target-safe relationship to
+\`EGL_MST_image_native_buffer\` has been established.
+
+## 6. Consequences and next static work
+
+The current evidence rejects two unsafe approaches:
+
+* synthesizing the \`+0x324\` record from MMAP metadata or arbitrary memory;
+* calling \`MApp_MediaCodec\`, \`MMSDK_CreateMediaItem\`, \`NativeWin*\`, or VMBX
+  helpers directly from an application while TVOS owns the service stack.
+
+Before a future VDEC or GPU-export proposal, static evidence must establish:
+
+1. the full VMBX message and \`0x30e20\` configuration ownership/lifetime;
+2. the exact allocation source and CPU/VPU cache synchronization for every
+   VDEC input/output region;
+3. isolation from the global VPU/HVD/MVD shared contexts already used by TVOS;
+4. the \`OMXVideoRenderer\` callback descriptor, native-buffer ownership,
+   synchronization fence, and exactly-once release contract; and
+5. a target-supported way to create and destroy the entire media session
+   without using TVOS-owned buffers or services.
+
+Until all five are demonstrated, the only valid GPU input remains frames
+allocated and owned by this application. The existing raw-I420 renderer stays
+separate from stock VDEC output.
