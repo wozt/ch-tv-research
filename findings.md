@@ -7,6 +7,25 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Stagefright / OMX renderer boundary (2026-12-06)
+
+Static-only analysis corrects the multimedia dependency map. The local
+`libstagefrighthw.so` is an `MSOMXPlugin` vendor plugin; the target
+`android_mct::OMXVideoRenderer` implementation is in `libmmutils.so`.
+`NativeWinSetAllocateFrameBufferCallback` and
+`NativeWinSetRenderFrameBufferCallback` feed its private detiler workflow.
+The recovered 0x40-byte frame descriptor contains a bus address, dimensions,
+pitch, crop, format, continuity flag, and opaque native-buffer bookkeeping;
+it has no proven application CPU mapping, EGL image, fence, or release token.
+The renderer depends on stock XC/GOP/MVOP display libraries and can initialize
+the stock display path before callbacks are invoked.
+
+`MstPlayer` is a private Stagefright-style input/native-window layer, not a
+standalone decoded-frame API. The public generic MStar MBX header also cannot
+be assigned to the target's private 32-byte VMBX handoff. No active OMX,
+VMBX, VDEC, CMA, callback, mapping, or TV test was performed. Details and
+public references: `analysis/video_decoding/STAGEFRIGHT_OMX.md`.
+
 ## Confirmed network surface
 
 | Port | Service | Status |

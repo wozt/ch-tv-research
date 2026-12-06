@@ -77,6 +77,27 @@ public class TraceMiddleware extends GhidraScript {
         if (!found) println("FUNCTION MISSING " + name);
     }
 
+    private void matchNames(String fragment) {
+        String needle = fragment.toLowerCase(Locale.ROOT);
+        boolean found = false;
+        for (Function function : currentProgram.getFunctionManager().getFunctions(true)) {
+            if (!function.getName().toLowerCase(Locale.ROOT).contains(needle)) continue;
+            found = true;
+            println("MATCH FUNCTION " + function.getName() + " @ " +
+                function.getEntryPoint());
+            hits.add(function);
+        }
+        for (Symbol symbol : currentProgram.getSymbolTable().getAllSymbols(true)) {
+            if (!symbol.getName().toLowerCase(Locale.ROOT).contains(needle)) continue;
+            found = true;
+            println("MATCH SYMBOL " + symbol.getName() + " @ " + symbol.getAddress());
+            for (Reference ref : getReferencesTo(symbol.getAddress())) {
+                addReference("MATCH " + fragment, ref);
+            }
+        }
+        if (!found) println("MATCH MISSING " + fragment);
+    }
+
     private void traceString(String fragment) {
         String needle = fragment.toLowerCase(Locale.ROOT);
         boolean found = false;
@@ -130,12 +151,13 @@ public class TraceMiddleware extends GhidraScript {
     @Override
     public void run() throws Exception {
         if (getScriptArgs().length == 0) {
-            println("Usage: fn:<name>, refs:<name>, str:<fragment>, addr:<hex>, or at:<hex>");
+            println("Usage: fn:<name>, refs:<name>, match:<fragment>, str:<fragment>, addr:<hex>, or at:<hex>");
             return;
         }
         for (String arg : getScriptArgs()) {
             if (arg.startsWith("fn:")) traceFunction(arg.substring(3));
             else if (arg.startsWith("refs:")) listFunctionReferences(arg.substring(5));
+            else if (arg.startsWith("match:")) matchNames(arg.substring(6));
             else if (arg.startsWith("str:")) traceString(arg.substring(4));
             else if (arg.startsWith("addr:")) traceAddress(arg.substring(5));
             else if (arg.startsWith("at:")) decompileAt(arg.substring(3));

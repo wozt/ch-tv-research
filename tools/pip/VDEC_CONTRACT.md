@@ -1,5 +1,11 @@
 # Independent VDEC Contract: Evidence and Missing Proof
 
+> **Related renderer boundary (Dec. 6, 2026):** `OMXVideoRenderer` is not a
+> direct VDEC-frame export. Its stock detiler callback descriptor carries a
+> bus address and opaque native bookkeeping, without a demonstrated CPU/EGL
+> mapping, fence, or release token. Do not use it to bypass the independent
+> VDEC ownership gate. See `analysis/video_decoding/STAGEFRIGHT_OMX.md`.
+
 ## Target observations
 
 The target's `libvdplayer.so` H.264 constructor consumes a non-null record

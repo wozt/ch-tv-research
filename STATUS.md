@@ -1,5 +1,20 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — stock OMX renderer boundary recovered; no active route is
+> safe.** `libstagefrighthw.so` was recovered and hash-matched to the stock
+> MSLIB image, but it is an OMX plugin, not `OMXVideoRenderer`; the renderer is implemented by
+> `libmmutils.so` and directly depends on the stock XC/GOP/MVOP display stack.
+> Static analysis recovered its 0x40-byte `ST_FRAMEBUFFER_INFO` descriptor,
+> callback slots, three-buffer detiler workflow, and private release path.
+> It does not establish an application-owned buffer, CPU mapping, EGL image,
+> fence, or release token. `MstPlayer` likewise delegates input, flush, and
+> native-window work to private state. The generic public MBX header cannot be
+> equated with the target's 32-byte VMBX envelope, so the `0x30e20` producer
+> remains unknown. All four candidate routes (MstPlayer, MMSDK renderer,
+> direct VDEC, and vendor OMX) remain rejected for active testing. No TV,
+> VDEC, CMA, VMBX, OMX, callback, or display-stack operation was performed.
+> See `analysis/video_decoding/STAGEFRIGHT_OMX.md`.
+
 > **Dec 6, 2026 — constructor VDP resource handoff recovered; independent
 > VDEC remains prohibited.** Static target analysis now links
 > `MMSDK_CreateMediaItem`'s video path to a private VMBX transaction and the
@@ -11,7 +26,7 @@
 > substituted for the record. `MApp_MediaCodec_Initialize` is only global
 > VMBX/worker lifecycle infrastructure, not a decoder constructor. The
 > discovered `OMXVideoRenderer` native-window callbacks are still private: the
-> leaf `libstagefrighthw.so` and descriptor/fence/release ABI are unavailable.
+> renderer implementation and descriptor/fence/release ABI were unavailable.
 > No TV, VDEC, CMA, mapping, IPC, or renderer callback operation was performed.
 > See `analysis/video_decoding/MIDDLEWARE.md`.
 

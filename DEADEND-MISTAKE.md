@@ -149,6 +149,21 @@ from an MMPlayerService-owned decoder must never be released, retained, or
 repurposed by an independent process. Build and validate an independent VDEC
 context first; use its matching V2 acquire/release pair.
 
+## OMXVideoRenderer callback registration is not a safe frame-export probe (2026-12-06)
+
+Static analysis now shows that `NativeWinSetAllocateFrameBufferCallback` and
+`NativeWinSetRenderFrameBufferCallback` install callbacks into the stock
+`libmmutils.so` `OMXVideoRenderer`. Before those callbacks run, its queue path
+can initialize or flip the stock XC/GOP/MVOP display path. Its 0x40-byte frame
+descriptor contains a bus address and opaque `MstarBufferItem` bookkeeping,
+not a CPU pointer, EGL image, dma-buf FD, fence, or external release token.
+
+Do not register callbacks to "inspect one frame," retain the descriptor, map
+its address, or call the private free-texture operation. The renderer owns a
+three-slot detiler/native-buffer cycle and returns native resources only via
+its private `Detiler::PutBuffer` path. This would risk the same display-stack
+ownership conflict as the failed stock PIP experiments.
+
 ## Raw VDEC carve-out mapping is not an allocator (2026-12-05)
 
 Do not use `MsOS_MPool_Mapping_Dynamic`, `/dev/miomap`, or fixed VDEC

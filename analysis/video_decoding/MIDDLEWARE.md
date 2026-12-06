@@ -24,6 +24,7 @@ no permitted active VDEC test.
 | \`libmmsdk.so\` | \`MMSDK_CreateMediaItem\`, \`videoCreateMedia\`, VMBX wrappers | Creates the media-session configuration and drives mailbox infrastructure | Private session/message layouts and their destruction order |
 | \`libvdplayer.so\` | VMBX receiver, \`FUN_4356ebcc\`, \`FUN_43588738\` | Receives a physical configuration address, maps it with \`MsOS_PA2KSEG1\`, and installs an internal record at context \`+0x324\` | All fields, allocation owner, cache synchronization, and lifetime |
 | \`libmmsdk_mmp.so\` | \`NativeWin*\` wrappers | Bridges MMSDK to a private \`OMXVideoRenderer\` | Callback descriptor ABI, fences, buffer ownership, and release procedure |
+| \`libmmutils.so\` | \`OMXVideoRenderer\`, \`Detiler\`, \`GraphicBufferMstar\` | Implements the renderer and reaches stock XC/GOP/MVOP display dependencies | No caller-owned frame export, fence, or release contract |
 | \`tvroot/mslib/libmmp.so\` | \`android_mct::MstPlayer\` symbols | Supplies compressed-input and Android-native-window plumbing | It does not expose a documented client-owned decoded-frame API |
 
 ## 1. MMAP records are inputs, not VDEC allocations
@@ -114,29 +115,28 @@ create a decoder, allocate a bitstream/frame buffer, register CMA callbacks,
 or provide a frame output. It would only enter shared stock infrastructure.
 It must not be used as an active probe or as an application API.
 
-## 5. Renderer path: promising mechanism, unrecovered contract
+## 5. Renderer path: descriptor recovered, contract still unsafe
 
-\`libmmsdk.so\` loads \`libmmsdk_mmp.so\` for its native-window integration.
-The latter constructs an \`OMXVideoRenderer\` from \`libstagefrighthw.so\` and
-exports small \`NativeWin*\` wrappers. In particular,
-\`NativeWinSetAllocateFrameBufferCallback\` and
-\`NativeWinSetRenderFrameBufferCallback\` forward callbacks through private
-virtual slots on that renderer; texture-mode queries and native-buffer
-requests use another private virtual operation.
+\`libmmsdk.so\` loads \`libmmsdk_mmp.so\` for native-window integration. The
+previous attribution was incorrect: \`libstagefrighthw.so\` is a small OMX
+plugin (\`MSOMXPlugin\`/\`createOMXPlugin\`), while \`libmmutils.so\` implements
+\`OMXVideoRenderer\`. The latter depends on stock XC/GOP/MVOP display libraries.
 
-This is the strongest identified candidate for a sanctioned presentation path,
-but it does **not** establish an application frame-export API. The target copy
-of \`libstagefrighthw.so\`, which defines the leaf renderer and callback
-descriptor, is not present in the local corpus. The opaque callback handling
-inside \`libmmsdk.so\` copies payload fields into internal command envelopes;
-it does not grant the caller a documented allocation or release right.
+The exact callback slots and the 0x40-byte \`ST_FRAMEBUFFER_INFO\` descriptor
+are now statically recovered. Its verified fields include bus address, size,
+width, height, pitch, crop, format, and a physical-continuity flag. The final
+0x18 bytes are opaque native-buffer-manager data. No I420-plane layout,
+EGLImage, native handle, fence, release token, or ownership transfer has been
+found. The renderer can initialize/flip the stock display path before it calls
+the callbacks, so the callbacks remain prohibited as active probes.
 
 \`MstPlayer\` in \`libmmp.so\` offers compressed-input methods such as
 \`pushESPayload\`, \`dequeueVideoInputBuffer\`, and \`cancelVideoInputBuffer\`,
 and attaches an Android native window through \`setNativeWindow\`. These are
 input and surface-presentation mechanisms, not proof that decoded images can
 be borrowed by an external GLES client. No target-safe relationship to
-\`EGL_MST_image_native_buffer\` has been established.
+\`EGL_MST_image_native_buffer\` has been established. The full evidence is in
+\`STAGEFRIGHT_OMX.md\`.
 
 ## 6. Consequences and next static work
 
