@@ -3483,3 +3483,43 @@ subregions and state. Thus the VDEC constructor record cannot be the 0x38-byte
 MMap result. Its creator, allocator owner, callback installation, CPU/VPU
 cache protocol, and release authority remain unproven. No TV access, CMA/VDEC
 call, or allocation was performed.
+
+## Dec 6 — NDEC registration and ES Reader task-start timeout are distinct stages
+
+The new source corpus was kept local and excluded from publication. The Amazon
+T1 tree at `30772ada19cadc785c896987c13c026a830b95f6` carries a GPL-2.0-or-later
+header in `mxlib/api/vdec_v3/apiVDEC_EX.c`; the jockyw2001 Utopia mirror at
+`53ee8cc121a030b8d368113ac3e966b4705770ef` carries an MStar proprietary /
+confidential header and was used only as a non-redistributed static reference.
+
+Both references describe NDEC as bookkeeping over already-owned physical
+ranges, not an allocator that supplies memory. Their common model has
+per-stream frame-buffer and bitstream block identities and a 128-entry block
+pool, but their layouts differ: T1 declares 32 allocators, while Utopia declares
+34 plus 0x400-byte alignment and extra total-range/search state. The Amazon T1
+dynamic-CMA callback is live; the Utopia mirror compiles its apparent callback
+to an immediate return. The stock M7322 `utpa2k.ko` differs from the latter: its
+`_VDEC_EX_AllocateCMAActionCallBack` is active (2,300 bytes at `0x0030183c`)
+and calls HVD/MVD allocation/release state functions plus NDEC buffer lookup.
+This establishes family-level structure only, not a compatible target ABI.
+
+The target also follows the newer registration model. In
+`MApi_VDEC_EX_V2_Init`, calls at `0x00318298` and `0x003182b4` invoke
+`_VDEC_EX_NdecAllocator_RegisterBufferInfoByInitParm` with classes `0` and
+`0x100` before the allocator searches for usable ranges. The corresponding
+reference logic records the supplied non-zero frame-buffer and bitstream
+physical address/size pairs, rejects conflicting previous registrations, and
+does not allocate, map, or cache-synchronise memory. Thus the former prototype
+did not establish a safe independent allocation merely by reaching V2 init.
+
+The literal `Task %d ES Reader Check timeout` is now traced exactly to
+`HAL_VPU_EX_CheckEsReaderSupport` (`0x0036514c`), called by
+`HAL_VPU_EX_TaskCreate` (`0x0036b104`) after a VPU task command is issued. It
+polls HVD data selector `0x1316` for ready state `2` for up to one second,
+calling `MsOS_ReadMemory` between polls. The HVD route reaches it through
+`HAL_HVD_EX_InitRegCPU` (`0x003629ec`). Therefore the timeout is a VPU
+task-start readiness failure, not a direct CMA callback, frame-acquisition, or
+frame-release message. It narrows the missing prerequisites to the complete
+pre-task state, but it does not prove a single cause or justify another active
+VDEC attempt. No TV access, allocation, mapping, callback registration, or
+VDEC call occurred.

@@ -54,6 +54,88 @@ a VDEC display-queue object and `ReleaseFrame` returning its private token to
 MVD/HVD before freeing the queue entry. Therefore a future GPU integration must
 retain the original decoder token and release it exactly once after GPU access.
 
+## NDEC references and target correlation (static analysis, Dec. 6)
+
+Two reference trees were examined at the exact revisions below. They remain
+local, ignored analysis inputs; neither tree nor any source excerpt is part of
+this project publication.
+
+| Corpus | Revision | Relevant file | Status used here |
+|---|---|---|---|
+| [Amazon MStar T1](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6) | `30772ada19cadc785c896987c13c026a830b95f6` | `bootable/bootloader/uboot-mstar/t1/u-boot-2011.06/UTPA2-700.0.x/mxlib/api/vdec_v3/apiVDEC_EX.c` | GPL-2.0-or-later header; family reference only |
+| [jockyw2001 Utopia mirror](https://github.com/jockyw2001/utopia/tree/53ee8cc121a030b8d368113ac3e966b4705770ef) | `53ee8cc121a030b8d368113ac3e966b4705770ef` | `UTPA2-700.0.x/modules/vdec_v3/api/vdec_v3/apiVDEC_EX.c` | Proprietary/confidential MStar header; inspected locally only, never copied or published |
+
+The two trees preserve the basic NDEC model: an allocator is a bookkeeping
+layer over already-owned physical ranges, with a 128-block pool and per-stream
+block identities for FB1, FB2, and bitstream storage. They are not structurally
+identical: T1 declares a 32-entry allocator pool, while the Utopia revision
+declares 34 entries, 0x400-byte alignment, additional total-range state, and
+search-from-tail criteria. Their initialisation merely resets those data
+structures and describes the MIU0 and MIU1 address domains; it does not
+allocate memory or establish a CPU mapping. Consequently, it is not an
+alternative to a demonstrated allocation provider and neither structure may be
+used as the target layout without further proof.
+
+The T1 callback body is live and distinguishes an old dynamic-CMA pool route
+from an NDEC route. In the NDEC route, HVD returns a buffer class (FB1 or FB2),
+an offset, and a length. The callback locates the stream's existing NDEC block,
+extends accounting only within that registered range, and reports the result to
+HVD/MVD. The HVD buffer class is *not* a CMA heap or pool identifier.
+
+The Utopia mirror contains a materially different build choice: its same
+callback is unconditionally compiled as `return` under `#if 1`. Its disabled
+body is useful only as a structural reference. The target module proves that it
+does not share that disabled behaviour: `utpa2k.ko` has a 2,300-byte active
+`_VDEC_EX_AllocateCMAActionCallBack` at `0x0030183c`, with calls to HVD and MVD
+allocation/release queries, NDEC registered-buffer lookup, and result/status
+setters. This supports a family-level control-flow correspondence, not a
+M7322 ABI or HAL compatibility claim.
+
+The newer Utopia NDEC design also adds explicit registration of init parameters
+before it searches or subdivides a range. This is directly corroborated by the
+target: inside `MApi_VDEC_EX_V2_Init` at `0x00318298` and `0x003182b4`, it calls
+`_VDEC_EX_NdecAllocator_RegisterBufferInfoByInitParm` with buffer classes `0`
+and `0x100`, then continues into the NDEC allocation search. The reference
+implementation maps those two classes to the supplied frame-buffer and
+bitstream address/size pairs, rejects conflicting pre-existing registrations,
+and only records non-zero ranges. Thus a successful V2 call requires valid,
+owned physical ranges *before* this point; this routine is not a CMA allocator,
+does not create CPU aliases, and cannot make a fabricated address safe.
+
+Dynamic-CMA callback registration remains conditional. The T1 reference
+registers `E_VDEC_EX_EVENT_DEC_CMA_ACTION` only when CMA is enabled, dynamic
+CMA is enabled for the stream, and the codec is H.264 or HEVC. The target has
+the corresponding call at `0x0031ad5c`: it passes mask `0x20000`, callback
+`_VDEC_EX_AllocateCMAActionCallBack`, and a stream-handle-derived parameter to
+`_MApi_VDEC_EX_V2_SetEvent_MultiCallback`. Its exact M7322 predicates,
+lifetime, and pool setup have not yet been recovered. No event, callback,
+pool, or VDEC API has been invoked by this project.
+
+## ES Reader timeout: exact target chain
+
+The target string `Task %d ES Reader Check timeout` has an exact relocation to
+`HAL_VPU_EX_CheckEsReaderSupport` at `0x0036514c` in `utpa2k.ko`. The function
+is called from `HAL_VPU_EX_TaskCreate` at `0x0036b104`, after a VPU command has
+been issued. For supported stream/codec cases it polls HVD data selector
+`0x1316` for state `2` for up to one second, using `MsOS_ReadMemory` between
+polls. Its timeout path emits that string. It is therefore a VPU task-start
+readiness failure, not a message emitted by CMA allocation, NDEC block
+registration, `GetNextDispFrame`, or `ReleaseFrame`.
+
+The HVD path reaches that task creator from `HAL_HVD_EX_InitRegCPU` at
+`0x003629ec`; separate MVD and MJPEG task paths also call the same creator.
+The precise HVD route is therefore:
+
+`MApi_VDEC_EX_V2_Init` -> HVD initialisation -> `HAL_HVD_EX_InitRegCPU` ->
+`HAL_VPU_EX_TaskCreate` -> `HAL_VPU_EX_CheckEsReaderSupport`.
+
+This establishes a narrower diagnosis for the former timeout: the old
+prototype reached VPU task start without proving all preceding decoder state
+and owned buffer registration. It does *not* prove that CMA alone caused the
+failure, nor license a retry. The missing target-safe prerequisites remain the
+allocation owner, complete init fields/presets, shared-control setup, cache
+protocol, callback condition/lifetime, and teardown path.
+
 ## Record field table
 
 | Record offset | Size | Observed use | Producer | Consumer | Confidence |

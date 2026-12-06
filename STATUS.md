@@ -1,5 +1,20 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — NDEC registration and ES Reader timeout chain recovered;
+> still static-only.** Exact source comparison now separates the GPL Amazon T1
+> reference from the proprietary Utopia mirror (kept local and unpublished).
+> The target `utpa2k.ko` has an active 2,300-byte CMA/NDEC callback, unlike the
+> Utopia mirror's disabled callback body. More importantly,
+> `MApi_VDEC_EX_V2_Init` calls its NDEC init-parameter registration twice,
+> first for frame-buffer class `0` and then bitstream class `0x100`, before it
+> searches allocation blocks. This records pre-existing physical ranges; it
+> does not allocate or map them. The exact timeout string was traced to
+> `HAL_VPU_EX_CheckEsReaderSupport`, called during VPU task creation after a
+> VPU command and polling HVD readiness for up to one second. It is not a CMA
+> callback error. This gives a concrete missing-stage diagnosis but does not
+> establish the independent allocation, shared control, cache, or teardown
+> contract, so no VDEC/CMA test is permitted. See `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 6, 2026 — VDEC resource-record trace corrected and narrowed; still
 > static-only.** The ten-slot `PT_MMAP_GetBuffer` aggregate in `libmmsdk.so`
 > is a photo/XC framework table, as shown by its target diagnostics
