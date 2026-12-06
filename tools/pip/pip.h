@@ -47,6 +47,7 @@ struct pip_config {
     unsigned source_width;
     unsigned source_height;
     unsigned target_fps;
+    int gpu_finish;
     enum pip_yuv_matrix yuv_matrix;
     enum pip_yuv_range yuv_range;
 };
@@ -122,6 +123,7 @@ struct pip_renderer {
     size_t pack_y_bytes;
     size_t pack_u_bytes;
     size_t pack_v_bytes;
+    int finish_each_frame;
     struct {
         double upload_seconds;
         double render_seconds;

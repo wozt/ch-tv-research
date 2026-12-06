@@ -59,6 +59,14 @@ pip --gpu-test --raw-i420 clip.i420 --source-width 640 --source-height 360 \
     --loop --matrix 601 --range limited --fps 30 --duration 10
 ```
 
+`--raw-i420 -` reads exact I420 frames from standard input with the same fixed
+application-owned frame buffer. It accepts short pipe reads internally but
+rejects an EOF in the middle of a frame; `--loop` is intentionally rejected
+for a stream. This permits an external producer such as FFmpeg without
+placing a long raw video on the TV. `--gpu-finish` is a diagnostic mode that
+calls `glFinish` per frame to test whether unbounded driver work is causing
+RSS growth; it is not a normal playback mode.
+
 These commands are GPU-only and do not authorize a VDEC/CMA test. See
 `ARCHITECTURE.md`, `GPU_BACKEND.md`, `TESTING.md`, `BENCHMARKS.md`, and
 `VDEC_CONTRACT.md` for the local implementation and evidence boundaries.

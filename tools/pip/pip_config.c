@@ -52,6 +52,7 @@ void pip_print_usage(const char *argv0)
     puts("  --matrix 601|709       I420 colour matrix (default 601)");
     puts("  --range full|limited   I420 range (default full)");
     puts("  --fps N                GPU-test frame rate; 0 = unpaced benchmark (default 30)");
+    puts("  --gpu-finish           Force GLES completion per frame (queue diagnostic only)");
     puts("  --loop                 Loop a raw I420 sequence in --gpu-test mode");
     puts("  --self-test            Run parser and queue checks without device I/O");
     puts("  --help                 Show this help");
@@ -76,6 +77,7 @@ int pip_config_parse(struct pip_config *config, int argc, char **argv)
         {"matrix", required_argument, NULL, 'm'},
         {"range", required_argument, NULL, 'R'},
         {"fps", required_argument, NULL, 'f'},
+        {"gpu-finish", no_argument, NULL, 'F'},
         {"self-test", no_argument, NULL, 's'},
         {"help", no_argument, NULL, '?'},
         {NULL, 0, NULL, 0},
@@ -84,7 +86,7 @@ int pip_config_parse(struct pip_config *config, int argc, char **argv)
 
     pip_config_defaults(config);
     opterr = 0;
-    while ((value = getopt_long(argc, argv, "i:nx:y:w:h:d:logr:W:H:m:R:f:s?", options, NULL)) != -1) {
+    while ((value = getopt_long(argc, argv, "i:nx:y:w:h:d:logr:W:H:m:R:f:Fs?", options, NULL)) != -1) {
         int parsed;
         switch (value) {
         case 'i': config->input_path = optarg; break;
@@ -131,6 +133,7 @@ int pip_config_parse(struct pip_config *config, int argc, char **argv)
             if (parse_nonnegative(optarg, &parsed)) return PIP_ERR_ARGUMENT;
             config->target_fps = (unsigned)parsed;
             break;
+        case 'F': config->gpu_finish = 1; break;
         case 's': config->self_test = 1; break;
         default: return PIP_ERR_ARGUMENT;
         }
@@ -148,6 +151,8 @@ int pip_config_parse(struct pip_config *config, int argc, char **argv)
         config->source_height = (unsigned)config->height;
     if ((config->gpu_test || config->raw_i420_path) &&
         ((config->source_width & 1) || (config->source_height & 1)))
+        return PIP_ERR_ARGUMENT;
+    if (config->loop && config->raw_i420_path && !strcmp(config->raw_i420_path, "-"))
         return PIP_ERR_ARGUMENT;
     if (!config->self_test && !config->overlay_test && !config->gpu_test && !config->input_path)
         return PIP_ERR_ARGUMENT;

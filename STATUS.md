@@ -1,5 +1,18 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — VDEC resource-record trace corrected and narrowed; still
+> static-only.** The ten-slot `PT_MMAP_GetBuffer` aggregate in `libmmsdk.so`
+> is a photo/XC framework table, as shown by its target diagnostics
+> (`E_MMSDK_BUF_PHOTO_*`, `E_MMSDK_BUF_XC_MAIN_FB`); it is not evidence for the
+> VDEC record consumed by `libvdplayer`. The porting layer returns 0x38-byte
+> metadata for existing static MMap reservations, including a PA and KSEG1
+> alias, but does not allocate or establish cache ownership. Conversely, both
+> target paths that prepare the pointer given to `libvdplayer`'s `+0x324`
+> setter consume a substantially larger record (read through `+0x150`) and
+> derive internal subregions before VDEC construction. Its upstream creator is
+> still unknown. This rules out synthesising the pointer from the MMap table;
+> no VDEC, CMA, mapping, or TV operation was attempted.
+
 > **Dec 6, 2026 — optimized raw-I420 GPU validation completed; VDEC remains
 > static-only.** The updated `tools/pip` renderer allocates GLES texture
 > storage only on size change, uses `glTexSubImage2D`, caches uniforms and

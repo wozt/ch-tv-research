@@ -3455,3 +3455,31 @@ stored in `libvdplayer` context+0x324. The public Amazon T1 callback model
 confirms that dynamic CMA additionally requires a proven pool handle, MIU
 translation, callback state, ownership, and release accounting. ES Reader
 and independent VDEC remain statically gated.
+
+## Dec 6 — correction: `PT_MMAP_GetBuffer` table is photo/XC metadata, not VDEC ownership
+
+The target `libmmsdk.so` aggregate initialised by `0x450c806c` was traced
+through the per-slot diagnostics rather than inferred from nearby VDEC
+strings. Its ten 0x38-byte records correspond to `E_MMSDK_BUF_PHOTO_*` and
+`E_MMSDK_BUF_XC_MAIN_FB` framework resources. The nearby messages saying
+`VDEC FRAMEBUFFER in CMA, release it` belong to different code paths in the
+same read-only area. This aggregate is therefore not the record passed to the
+`libvdplayer` setter at context `+0x324`, and it cannot identify a VDEC CMA
+pool or be repurposed as an independent decoder allocation.
+
+Target `PT_MMAP_GetBuffer` populates a 0x38-byte copy of an already-existing
+`MMAPInfo` item. The static initializer writes a base address at `+0x00`, a
+`MsOS_PA2KSEG1` CPU alias at `+0x04`, a size at `+0x08`, a one-byte
+validity/type value at `+0x0c`, and opaque values at `+0x10/+0x14`; it then
+copies the complete 0x38 bytes to the caller. This is a static-reservation
+lookup and not a safe allocation, map-registration, cache-maintenance, or
+release interface.
+
+In contrast, the two target `libvdplayer.so` preparation routines reached
+immediately before the `0x43588738` setter (`0x4358687c` and `0x4357f8f0`)
+consume a larger caller-owned record. They read at least offsets `+0x0c`
+through `+0x28` and conditional fields `+0x14c/+0x150`, then derive internal
+subregions and state. Thus the VDEC constructor record cannot be the 0x38-byte
+MMap result. Its creator, allocator owner, callback installation, CPU/VPU
+cache protocol, and release authority remain unproven. No TV access, CMA/VDEC
+call, or allocation was performed.

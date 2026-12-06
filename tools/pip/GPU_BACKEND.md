@@ -26,3 +26,10 @@ different cadence; none of these measurements proves displayed-frame rate.
 the late-frame count and resynchronise the next deadline, preventing cumulative
 sleep drift. A raw I420 input ends normally only between complete frames;
 partial frames are a format error and I/O errors remain distinct.
+
+For transport validation, `--raw-i420 -` consumes standard input into the
+same one-frame buffer. The reader has no unbounded queue: an incomplete frame
+at EOF is rejected and looping a stream is prohibited. An external producer
+can therefore send raw I420 without retaining a full sequence on the TV.
+`--gpu-finish` adds `glFinish` after each draw solely to diagnose queued GPU
+work; it intentionally trades throughput for a completion boundary.

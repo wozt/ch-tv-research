@@ -181,6 +181,7 @@ int pip_gpu_test_run(const struct pip_config *config)
     struct pip_renderer renderer;
     struct test_frame test;
     FILE *raw = NULL;
+    int raw_is_stdin = 0;
     double start;
     double report_start;
     clock_t cpu_start;
@@ -202,7 +203,8 @@ int pip_gpu_test_run(const struct pip_config *config)
     if (result != PIP_OK)
         return result;
     if (config->raw_i420_path) {
-        raw = fopen(config->raw_i420_path, "rb");
+        raw_is_stdin = !strcmp(config->raw_i420_path, "-");
+        raw = raw_is_stdin ? stdin : fopen(config->raw_i420_path, "rb");
         if (!raw) {
             test_frame_destroy(&test);
             return PIP_ERR_IO;
@@ -213,12 +215,14 @@ int pip_gpu_test_run(const struct pip_config *config)
         result = pip_renderer_egl_open(&renderer);
     if (result != PIP_OK)
         goto done;
+    renderer.finish_each_frame = config->gpu_finish;
 
-    pip_logf("INFO", "GPU_TEST source=%s I420=%ux%u matrix=%s range=%s target_fps=%u",
-             raw ? "raw" : "synthetic", config->source_width, config->source_height,
+    pip_logf("INFO", "GPU_TEST source=%s I420=%ux%u matrix=%s range=%s target_fps=%u finish=%s",
+             raw_is_stdin ? "stdin" : (raw ? "raw" : "synthetic"),
+             config->source_width, config->source_height,
              config->yuv_matrix == PIP_YUV_BT709 ? "BT.709" : "BT.601",
              config->yuv_range == PIP_YUV_LIMITED_RANGE ? "limited" : "full",
-             config->target_fps);
+             config->target_fps, config->gpu_finish ? "on" : "off");
     start = monotonic_seconds();
     report_start = start;
     cpu_start = clock();
@@ -294,7 +298,7 @@ int pip_gpu_test_run(const struct pip_config *config)
     }
 
 done:
-    if (raw) fclose(raw);
+    if (raw && !raw_is_stdin) fclose(raw);
     pip_renderer_close(&renderer);
     test_frame_destroy(&test);
     return result;

@@ -358,46 +358,44 @@ int main(int argc, char **argv) {
     printf("UNI_ES_Base=0x%llx UNI_ES_Size=0x%llx DEC1_Addr=0x%llx DEC1_ESBufSz=0x%llx\n",
            uniBase, uniSize, dec1Addr, dec1EsSz);
 
-    // AudioDecStatus_t: bStart,bConnect,bAVSyncOn,bIsAD (4x u8/bool),
-    // eGroup(E_CONNECT_MAIN=0), eDSPId(AUDIO_DSP_ID_DEC=0),
-    // eSourceType(E_AUDIO_INFO_MM_IN=4), eAudFormat(MP3=5)
-    unsigned char st[64]; memset(st, 0, sizeof(st));
-    // pack: 4 bools then 4 ints (guess layout, try variants below)
-    st[0]=0; st[1]=1; st[2]=0; st[3]=0;
-    *(unsigned*)(st+4)  = 0; // eGroup E_CONNECT_MAIN
-    *(unsigned*)(st+8)  = 0; // eDSPId DEC
-    *(unsigned*)(st+12) = 4; // eSourceType MM_IN
-    *(unsigned*)(st+16) = 5; // eAudFormat MP3
-    printf("== SetDecodeSystem(DEC1) ==\n");
-    printf("SetDecodeSystem -> %d\n", MApi_AUDIO_SetDecodeSystem(AU_DEC_ID1, st));
-
-    printf("== SetCommAudioInfo(MMFileSize) ==\n");
-    printf("MMFileSize -> %d\n", MApi_AUDIO_SetCommAudioInfo(INFO_MMFileSize, FILE_SIZE_64KB, 0));
-    // DEC2 ES buffer location: BufferSize=0x0F BufferAddr=0x10 MMTag=0x11
-    printf("DEC2_ESBufSize=0x%llx DEC2_ESBufAddr=0x%llx DEC1_ESBufSz=0x%llx DEC1_Addr=0x%llx\n",
-           MApi_AUDIO_GetCommAudioInfo(0x0F), MApi_AUDIO_GetCommAudioInfo(0x10),
-           MApi_AUDIO_GetCommAudioInfo(INFO_DEC1_ESBufferSize),
-           MApi_AUDIO_GetCommAudioInfo(INFO_DEC1_BufferAddr));
-    for (int d = 0; d < 3; d++)
-        printf("GetDDRInfo dec=%d BASE=0x%x SIZE=0x%x\n", d,
-               MApi_AUDIO_GetDDRInfo(d, 0), MApi_AUDIO_GetDDRInfo(d, 1));
-
-    // ============ brute-force OpenDecodeSystem field combos ============
-    printf("== OpenDecodeSystem sweep ==\n");
-    for (int bs = 0; bs < 2; bs++)
-    for (int bc = 0; bc < 2; bc++)
-    for (int src = 0; src <= 8; src++)
-    for (int dsp = 0; dsp <= 2; dsp++) {
-        unsigned char t[64]; memset(t, 0, sizeof(t));
-        t[0]=bs; t[1]=bc; t[2]=0; t[3]=0;
-        *(unsigned*)(t+4)  = 0;      // eGroup E_CONNECT_MAIN
-        *(unsigned*)(t+8)  = dsp;    // eDSPId
-        *(unsigned*)(t+12) = src;    // eSourceType
-        *(unsigned*)(t+16) = 5;      // eAudFormat MP3
-        int r = MApi_AUDIO_OpenDecodeSystem(t);
-        if (r != -1) printf("  HIT bs=%d bc=%d src=%d dsp=%d -> %d\n", bs, bc, src, dsp, r);
+    /*
+     * The U-Boot DEC1 file-play path below does not use a separately opened
+     * decode system. Its previous exploratory SetDecodeSystem and
+     * OpenDecodeSystem sweep packed an unverified AudioDecStatus_t and could
+     * open global decoder resources while DirectFB was running. Keep that
+     * investigation behind an explicit non-playback diagnostic mode; normal
+     * uboot/frame playback must use only the demonstrated DEC1 sequence.
+     */
+    if (argc > 2 && !strcmp(argv[2], "diagnostic")) {
+        unsigned char st[64];
+        memset(st, 0, sizeof(st));
+        st[0]=0; st[1]=1; st[2]=0; st[3]=0;
+        *(unsigned*)(st+4)  = 0;
+        *(unsigned*)(st+8)  = 0;
+        *(unsigned*)(st+12) = 4;
+        *(unsigned*)(st+16) = 5;
+        printf("== DIAGNOSTIC SetDecodeSystem(DEC1) ==\n");
+        printf("SetDecodeSystem -> %d\n", MApi_AUDIO_SetDecodeSystem(AU_DEC_ID1, st));
+        printf("== DIAGNOSTIC OpenDecodeSystem sweep ==\n");
+        for (int bs = 0; bs < 2; bs++)
+        for (int bc = 0; bc < 2; bc++)
+        for (int src = 0; src <= 8; src++)
+        for (int dsp = 0; dsp <= 2; dsp++) {
+            unsigned char t[64];
+            memset(t, 0, sizeof(t));
+            t[0]=bs; t[1]=bc;
+            *(unsigned*)(t+4)  = 0;
+            *(unsigned*)(t+8)  = dsp;
+            *(unsigned*)(t+12) = src;
+            *(unsigned*)(t+16) = 5;
+            int r = MApi_AUDIO_OpenDecodeSystem(t);
+            if (r != -1)
+                printf("  HIT bs=%d bc=%d src=%d dsp=%d -> %d\n", bs, bc, src, dsp, r);
+        }
+        printf("diagnostic sweep done\n");
+    } else {
+        printf("production DEC1 path: unresolved OpenDecodeSystem probes skipped\n");
     }
-    printf("sweep done\n");
 
     // ============ MM2 AES streaming (explicit ring pointers) ============
     if (argc > 2 && !strcmp(argv[2], "mm2")) {

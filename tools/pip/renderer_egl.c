@@ -287,8 +287,9 @@ failed:
 int pip_renderer_draw_i420(struct pip_renderer *renderer, const struct pip_i420_frame *frame)
 {
     static const GLfloat vertices[] = {
-        -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
-        -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+        /* I420 rows are top-to-bottom; GLES texture coordinates are bottom-up. */
+        -1.0f, -1.0f, 0.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f,
     };
     int resized;
     int result;
@@ -325,6 +326,8 @@ int pip_renderer_draw_i420(struct pip_renderer *renderer, const struct pip_i420_
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (renderer->finish_each_frame)
+        glFinish();
     if (glGetError() != GL_NO_ERROR) return PIP_ERR_STATE;
     renderer->last_stats.render_seconds = monotonic_seconds() - start;
     start = monotonic_seconds();
@@ -363,6 +366,8 @@ int pip_renderer_egl_offline_self_test(void)
     static const uint8_t y[] = {64, 64, 7, 64, 64, 7};
     static const uint8_t u[] = {128, 7};
     static const uint8_t v[] = {128, 7};
+    static const uint8_t orientation_y[] = {64, 64, 200, 200};
+    static const uint8_t orientation_uv[] = {128};
     EGLint config_attributes[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
         EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
     EGLint pbuffer_attributes[] = { EGL_WIDTH, 4, EGL_HEIGHT, 4, EGL_NONE };
@@ -375,6 +380,8 @@ int pip_renderer_egl_offline_self_test(void)
     struct pip_renderer renderer;
     struct pip_i420_frame frame;
     uint8_t rgba[4] = {0, 0, 0, 0};
+    uint8_t top[4] = {0, 0, 0, 0};
+    uint8_t bottom[4] = {0, 0, 0, 0};
     int result = PIP_ERR_STATE;
 
     memset(&renderer, 0, sizeof(renderer));
@@ -399,6 +406,17 @@ int pip_renderer_egl_offline_self_test(void)
     glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     if (glGetError() == GL_NO_ERROR && rgba[0] >= 54 && rgba[0] <= 61 &&
         rgba[1] >= 54 && rgba[1] <= 61 && rgba[2] >= 54 && rgba[2] <= 61) result = PIP_OK;
+    frame.y = orientation_y; frame.u = orientation_uv; frame.v = orientation_uv;
+    frame.y_pitch = 2; frame.chroma_pitch = 1; frame.matrix = PIP_YUV_BT601;
+    frame.range = PIP_YUV_FULL_RANGE;
+    if (result != PIP_OK || pip_renderer_draw_i420(&renderer, &frame) != PIP_OK) goto done;
+    glReadPixels(1, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
+    glReadPixels(1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, bottom);
+    if (glGetError() == GL_NO_ERROR && top[0] >= 58 && top[0] <= 70 &&
+        top[1] >= 58 && top[1] <= 70 && top[2] >= 58 && top[2] <= 70 &&
+        bottom[0] >= 190 && bottom[0] <= 210 && bottom[1] >= 190 && bottom[1] <= 210 &&
+        bottom[2] >= 190 && bottom[2] <= 210) result = PIP_OK;
+    else result = PIP_ERR_STATE;
 done:
     pip_renderer_egl_close(&renderer);
     return result;
