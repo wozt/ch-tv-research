@@ -60,5 +60,7 @@ pip --gpu-test --raw-i420 clip.i420 --source-width 640 --source-height 360 \
 ```
 
 These commands are GPU-only and do not authorize a VDEC/CMA test. See
-`analysis/video_decoding/VIDEO.md` and `analysis/video_display/PIP.md` for
-the evidence and remaining blockers.
+`ARCHITECTURE.md`, `GPU_BACKEND.md`, `TESTING.md`, `BENCHMARKS.md`, and
+`VDEC_CONTRACT.md` for the local implementation and evidence boundaries.
+The cross-project investigation is recorded in `analysis/video_decoding/VIDEO.md`
+and `analysis/video_display/PIP.md`.

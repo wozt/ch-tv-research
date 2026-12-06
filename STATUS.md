@@ -1,5 +1,33 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — optimized raw-I420 GPU validation completed; VDEC remains
+> static-only.** The updated `tools/pip` renderer allocates GLES texture
+> storage only on size change, uses `glTexSubImage2D`, caches uniforms and
+> colour state, uses monotonic pacing, and distinguishes clean raw-file EOF
+> from truncation. Host parser/source and EGL tests passed with ASan/UBSan.
+> On the target, application-owned raw I420 maintained 30.1/60.1 submission
+> fps with zero late frames at 640x360, 854x480, and 1280x720. At 720p60,
+> CPU was 39.3%, with per-frame application timings of 2.302 ms read, 3.017 ms
+> upload, 0.596 ms draw, and 0.136 ms swap. These are submissions, not panel
+> refresh measurements. A 360p unpaced run reached 142.3 submissions/s but
+> grew RSS from 14.8 to 23.9 MiB in five seconds, so no higher-resolution
+> unpaced or 1080p run was attempted. Each process exited cleanly; a final
+> read-only query returned HDMI3 (source 25), no `pip` process remained, and
+> the kernel tail contained no OOPS, panic, or segfault. No VDEC, CMA, XC,
+> physical mapping, MMPlayerService buffer, or source switch was used.
+
+> **Dec 6, 2026 — VDEC resource setup was traced one stage upstream.**
+> `libmmsdk.so` fills a large aggregate via `PT_MMAP_GetBuffer`; target
+> `libmmsdk_porting.so` returns fixed 0x38-byte MMap metadata records, and a
+> paired routine frees matching slots. This is demonstrated framework
+> resource-table setup, not CMA allocation and not yet proof that the aggregate
+> is the `libvdplayer` context+0x324 record. Amazon T1 UTPA2 source confirms
+> the family model: dynamic-CMA H.264/HEVC registers its callback only under
+> a dynamic-CMA condition, then needs an initialized pool, MIU translation,
+> allocation ownership, callback lifetime, and exact release accounting. The
+> target values and cache protocol remain unknown, so ES Reader/VDEC tests
+> stay prohibited. See `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 6, 2026 — GPU overlay validation succeeded on the target; VDEC remains
 > static-only.** `tools/pip` was built locally and deployed only beneath
 > `/home/chiq/pip`. With HDMI3 selected, its DirectFB/EGL path rendered

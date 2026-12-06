@@ -1287,3 +1287,27 @@ record, not evidence of a standalone CMA allocation mechanism. The remaining
 owner to recover is the upstream framework producer of the record. It must
 be shown to create, register, synchronize, and retire each resource before
 any VDEC initialization test is safe. No active VDEC/CMA test was run.
+
+## 2026-12-06 — upstream MMap aggregation and dynamic-CMA reference
+
+Target `libmmsdk.so` imports `PT_MMAP_GetBuffer` and `PT_MMAP_FreeBuffer`.
+Target `libmmsdk_porting.so` implements the former at `0x460f7a50`, returning
+a fixed 0x38-byte MMap metadata record prepared by `PT_MMAP_Initialize`; it is
+not a CMA allocator. `libmmsdk.so` routine `0x450c806c` fills a larger
+aggregate with those records for IDs 26, 7, 6, 4, 0, 2, 5, 3, 1, and 31.
+Routine `0x450c8b74` releases matching slots. Its direct caller at
+`0x450ce540` first allocates 0x24 bytes and separately supplies the aggregate.
+This demonstrates framework resource-table setup and teardown, but not that
+the aggregate is the `libvdplayer` context+0x324 record, nor that it provides
+an independently usable VDEC allocation. Numeric MMap ID names are not
+inferred from string order.
+
+Amazon T1 UTPA2 commit `30772ada19cadc785c896987c13c026a830b95f6` is only a
+cross-family source reference. Its `api/vdec_v3/apiVDEC_EX.c` registers
+`E_VDEC_EX_EVENT_DEC_CMA_ACTION` for H.264/HEVC only when dynamic CMA is
+enabled. The callback obtains allocation/release requests from HVD, uses an
+already initialized pool handle, calls `GetMem`/`PutMem`, translates a MIU
+offset, and reports the result back to HVD; its NDEC branch uses allocator
+block records instead. The target's corresponding configuration, structures,
+pool identity, ownership, and cache protocol are not demonstrated. This adds
+requirements to the ES Reader gate; it does not permit a CMA or VDEC test.

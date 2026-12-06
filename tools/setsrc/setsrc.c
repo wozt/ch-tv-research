@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <limits.h>
 
 extern void *dlopen(const char *filename, int flags);
 extern char *dlerror(void);
@@ -20,14 +22,27 @@ extern void *dlsym(void *handle, const char *symbol);
 typedef int (*setsrc_t)(int);
 typedef int (*setsrc4_t)(int, int, int, int);
 typedef int (*getsrc_t)(void);
-typedef void *(*ps_self_t)(void);
-typedef void (*ps_pool_t)(void *);
 
-static void *sym(void *h, const char *n, const char *what)
+static int parse_int(const char *text, int minimum, int maximum, int *value)
 {
-    void *p = dlsym(h, n);
-    fprintf(stderr, "[setsrc] %s: %s\n", what, p ? "ok" : "MISSING");
-    return p;
+    char *end;
+    long parsed;
+
+    if (!text || !*text || !value)
+        return -1;
+    errno = 0;
+    parsed = strtol(text, &end, 10);
+    if (errno == ERANGE || end == text || *end || parsed < minimum || parsed > maximum ||
+        parsed < INT_MIN || parsed > INT_MAX)
+        return -1;
+    *value = (int)parsed;
+    return 0;
+}
+
+static int valid_source(int source)
+{
+    /* Only source IDs whose use is documented in this project are permitted. */
+    return source == 25 || source == 34;
 }
 
 int main(int argc, char **argv)
@@ -39,46 +54,29 @@ int main(int argc, char **argv)
         return 2;
     }
     int query_only = argc == 2 && !strcmp(argv[1], "--get");
+    int src;
+    int b1 = 1;
+    int b2 = 0;
+    int b3 = 0;
+
     if (!query_only && !strcmp(argv[1], "--get")) {
         fprintf(stderr, "usage: %s --get | <source> [b1 b2 b3]\n", argv[0]);
         return 2;
     }
-    int src = argc > 1 && !query_only ? atoi(argv[1]) : 34;
-    int b1 = argc > 2 ? atoi(argv[2]) : 1;
-    int b2 = argc > 3 ? atoi(argv[3]) : 0;
-    int b3 = argc > 4 ? atoi(argv[4]) : 0;
+    if (!query_only && (parse_int(argv[1], 0, INT_MAX, &src) || !valid_source(src) ||
+        (argc > 2 && parse_int(argv[2], 0, 1, &b1)) ||
+        (argc > 3 && parse_int(argv[3], 0, 1, &b2)) ||
+        (argc > 4 && parse_int(argv[4], 0, 1, &b3)))) {
+        fprintf(stderr, "[setsrc] invalid source or boolean flag; no source change was attempted\n");
+        return 2;
+    }
+    if (query_only)
+        src = 0;
     fprintf(stderr, "[setsrc] start %s src=%d flags=%d,%d,%d\n",
             query_only ? "query" : "set", src, b1, b2, b3);
 
     void *hmd = dlopen("libmdroid.so", 2 | 0x100);
     fprintf(stderr, "[setsrc] libmdroid: %s\n", hmd ? "ok" : dlerror());
-
-    /* binder runtime: ProcessState::self() then startThreadPool() */
-    ps_self_t ps_self = (ps_self_t)sym(hmd, "_ZN7android12ProcessState4selfEv", "ProcessState::self");
-    ps_pool_t ps_pool = (ps_pool_t)sym(hmd, "_ZN7android12ProcessState15startThreadPoolEv", "startThreadPool");
-    /* binder threadpool OFF by default: ProcessState::self() crashes in a
-     * bare process and the binder calls complete fine without it.
-     * Pass "pool" as last arg to attempt it anyway. */
-    int want_pool = 0;
-    for (int i = 1; i < argc; i++)
-        if (!strcmp(argv[i], "pool")) want_pool = 1;
-    if (want_pool && ps_self && ps_pool) {
-        void *sp = ps_self();          /* const sp<ProcessState>& -> &sp */
-        fprintf(stderr, "[setsrc] ps_self raw=%p\n", sp);
-        /* self() may return &sp (sp = ptr-to-ptr) or the ProcessState* directly */
-        void *ps = NULL;
-        if (sp) {
-            void *inner = *(void **)sp;
-            fprintf(stderr, "[setsrc] *sp=%p\n", inner);
-            /* heuristics: ProcessState objects are heap ptrs; if *sp looks
-             * like a pointer use it, else sp itself is the object */
-            ps = inner ? inner : sp;
-        }
-        fprintf(stderr, "[setsrc] ProcessState=%p\n", ps);
-        if (ps)
-            ps_pool(ps);
-        fprintf(stderr, "[setsrc] threadpool started\n");
-    }
 
     if (!dlopen("libtvoscommon.so", 2 | 0x100))
         fprintf(stderr, "[setsrc] warn libtvoscommon: %s\n", dlerror());
@@ -90,47 +88,21 @@ int main(int argc, char **argv)
     getsrc_t getsrc = (getsrc_t)dlsym(h, "_ZN9TvManager21getCurrentInputSourceEv");
     setsrc4_t setsrc4 = (setsrc4_t)dlsym(h, "_ZN9TvManager14setInputSourceEibbb");
     setsrc_t setsrc1 = (setsrc_t)dlsym(h, "_ZN9TvManager14setInputSourceEi");
-    typedef int (*lock_t)(int, unsigned int);
-    lock_t lockfn = (lock_t)dlsym(h, "_ZN9TvManager18setInputSourceLockEbj");
-    typedef int (*getlock_t)(unsigned int);
-    getlock_t getlock = (getlock_t)dlsym(h, "_ZN9TvManager18getInputSourceLockEj");
-    fprintf(stderr, "[setsrc] setInputSource(4arg): %s  setInputSource(1arg): %s lock: %s getlock: %s\n",
-            setsrc4 ? "ok" : "MISSING", setsrc1 ? "ok" : "MISSING",
-            lockfn ? "ok" : "MISSING", getlock ? "ok" : "MISSING");
-
-    /* "setsrc unlock" - reset the input source lock (may wedge media items) */
-    if (argc > 1 && !strcmp(argv[1], "unlock")) {
-        typedef int (*reset_t)(void);
-        reset_t rst = (reset_t)dlsym(h, "_ZN9TvManager20resetInputSourceLockEv");
-        fprintf(stderr, "[setsrc] resetInputSourceLock: %s\n", rst ? "ok" : "MISSING");
-        if (rst)
-            fprintf(stderr, "[setsrc] reset -> %d\n", rst());
-        if (getlock)
-            fprintf(stderr, "[setsrc] getInputSourceLock(34) -> %d\n", getlock(34));
-        return 0;
-    }
-
-    /* "setsrc lock <src> <0|1>" - input source lock so chicken cannot
-     * revert the source back to its UI source */
-    if (argc > 1 && !strcmp(argv[1], "lock")) {
-            int lsrc = argc > 2 ? atoi(argv[2]) : 34;
-            int lval = argc > 3 ? atoi(argv[3]) : 1;
-            if (lockfn) {
-                int lr = lockfn(lval, (unsigned int)lsrc);
-                fprintf(stderr, "[setsrc] setInputSourceLock(%d,%d) -> %d\n", lval, lsrc, lr);
-            }
-            if (getlock)
-                fprintf(stderr, "[setsrc] getInputSourceLock(%d) -> %d\n", lsrc, getlock((unsigned int)lsrc));
-            return 0;
-    }
+    fprintf(stderr, "[setsrc] setInputSource(4arg): %s  setInputSource(1arg): %s\n",
+            setsrc4 ? "ok" : "MISSING", setsrc1 ? "ok" : "MISSING");
 
     if (getsrc) {
         int cur = getsrc();
         fprintf(stderr, "[setsrc] current input source: %d\n", cur);
     }
 
-    if (query_only)
+    if (query_only) {
+        if (!getsrc) {
+            fprintf(stderr, "[setsrc] current-source getter is unavailable\n");
+            return 1;
+        }
         return 0;
+    }
 
     int ret;
     if (setsrc4) {

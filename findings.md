@@ -3428,3 +3428,30 @@ the independent CMA provider; the record's producer remains in the upstream
 media framework. This eliminates another unsafe hypothesis: fabricating the
 record or replaying its consumer routines cannot establish VPU allocation
 ownership, CMA callback registration, cache coherency, or release authority.
+
+## Dec 6 — optimized raw-I420 GPU validation and VDEC upstream resource trace
+
+The updated `tools/pip` renderer was built for the target only after its
+offline parser/source and EGL tests passed with ASan/UBSan. It keeps texture
+storage across frames, uses `glTexSubImage2D`, caches colour uniforms, uses
+monotonic scheduling, rejects truncated raw I420 frames, and has no VDEC, CMA,
+physical mapping, XC, or MMPlayerService operation.
+
+Short application-owned BT.709 limited raw-I420 runs held 30.1/60.1 submitted
+fps with zero late frames at 640x360, 854x480, and 1280x720. The 1280x720/60
+run reported 39.3% CPU and 2.302/3.017/0.596/0.136 ms read/upload/draw/swap.
+These are application submission timings, not panel-refresh proof. A bounded
+640x360 unpaced run reached 142.3 submissions/s but increased RSS from 14.8
+to 23.9 MiB in five seconds; unpaced high-resolution and 1080p tests were
+therefore not run. Each process exited; HDMI3 read back as source 25, no PIP
+process remained, and the kernel tail had no panic, OOPS, or segfault.
+
+Static work also identifies an upstream framework resource stage.
+`libmmsdk.so` uses `PT_MMAP_GetBuffer`; the target porting library returns
+fixed 0x38-byte MMap metadata records. `libmmsdk` routine `0x450c806c` builds
+an aggregate from those records and `0x450c8b74` releases matching slots.
+This is not CMA allocation and has not been proven identical to the record
+stored in `libvdplayer` context+0x324. The public Amazon T1 callback model
+confirms that dynamic CMA additionally requires a proven pool handle, MIU
+translation, callback state, ownership, and release accounting. ES Reader
+and independent VDEC remain statically gated.

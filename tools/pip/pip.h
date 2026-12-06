@@ -101,6 +101,33 @@ struct pip_renderer {
     unsigned gl_texture_y;
     unsigned gl_texture_u;
     unsigned gl_texture_v;
+    int uniform_y;
+    int uniform_u;
+    int uniform_v;
+    int uniform_y_offset;
+    int uniform_y_scale;
+    int uniform_c_scale;
+    int uniform_r_cr;
+    int uniform_g_cb;
+    int uniform_g_cr;
+    int uniform_b_cb;
+    unsigned texture_width;
+    unsigned texture_height;
+    enum pip_yuv_matrix cached_matrix;
+    enum pip_yuv_range cached_range;
+    int colour_valid;
+    uint8_t *pack_y;
+    uint8_t *pack_u;
+    uint8_t *pack_v;
+    size_t pack_y_bytes;
+    size_t pack_u_bytes;
+    size_t pack_v_bytes;
+    struct {
+        double upload_seconds;
+        double render_seconds;
+        double swap_seconds;
+        size_t staging_bytes;
+    } last_stats;
     int width;
     int height;
 };
@@ -155,6 +182,7 @@ void pip_renderer_close(struct pip_renderer *renderer);
 
 /* GPU-only test source; it creates no VDEC, CMA, or physical-memory state. */
 int pip_gpu_test_run(const struct pip_config *config);
+int pip_gpu_test_self_test(void);
 
 void pip_yuv_to_rgb(uint8_t y, uint8_t u, uint8_t v, uint8_t rgb[3]);
 void pip_yuv_to_rgb_ex(uint8_t y, uint8_t u, uint8_t v,

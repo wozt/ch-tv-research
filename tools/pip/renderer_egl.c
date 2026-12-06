@@ -1,4 +1,5 @@
 /* GLES2 renderer for application-owned I420 frames. */
+#define _POSIX_C_SOURCE 200809L
 #include "pip.h"
 
 #include <EGL/egl.h>
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static const char vertex_shader[] =
     "attribute vec2 a_position;\n"
@@ -13,7 +15,7 @@ static const char vertex_shader[] =
     "varying vec2 v_texcoord;\n"
     "void main() { gl_Position = vec4(a_position, 0.0, 1.0); v_texcoord = a_texcoord; }\n";
 
-/* Conversion coefficients are set per frame to match pip_yuv_to_rgb_ex(). */
+/* Conversion coefficients are set only when matrix/range changes. */
 static const char fragment_shader[] =
     "precision mediump float;\n"
     "varying vec2 v_texcoord;\n"
@@ -26,6 +28,15 @@ static const char fragment_shader[] =
     "  float cr = (texture2D(u_v, v_texcoord).r - 0.5019607843) * u_c_scale;\n"
     "  gl_FragColor = vec4(y + u_r_cr * cr, y + u_g_cb * cb + u_g_cr * cr, y + u_b_cb * cb, 1.0);\n"
     "}\n";
+
+static double monotonic_seconds(void)
+{
+    struct timespec time;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &time))
+        return 0.0;
+    return (double)time.tv_sec + (double)time.tv_nsec / 1000000000.0;
+}
 
 static int egl_error(const char *operation)
 {
@@ -94,30 +105,63 @@ static void set_texture(GLuint texture, unsigned unit)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-static int upload_plane(GLuint texture, unsigned unit, const uint8_t *data,
-                        unsigned width, unsigned height, unsigned pitch)
+static int ensure_packed(uint8_t **packed, size_t *capacity, size_t bytes)
 {
-    uint8_t *packed = NULL;
+    uint8_t *new_buffer;
+
+    if (bytes <= *capacity)
+        return PIP_OK;
+    new_buffer = realloc(*packed, bytes);
+    if (!new_buffer)
+        return PIP_ERR_IO;
+    *packed = new_buffer;
+    *capacity = bytes;
+    return PIP_OK;
+}
+
+static int upload_plane(GLuint texture, unsigned unit, const uint8_t *data,
+                        unsigned width, unsigned height, unsigned pitch,
+                        uint8_t **packed, size_t *packed_capacity,
+                        int allocate_texture)
+{
+    size_t bytes;
     unsigned row;
 
-    if (!data || !width || !height || pitch < width)
+    if (!data || !width || !height || pitch < width || width > SIZE_MAX / height)
         return PIP_ERR_ARGUMENT;
+    bytes = (size_t)width * height;
     if (pitch != width) {
-        packed = malloc((size_t)width * height);
-        if (!packed)
+        if (ensure_packed(packed, packed_capacity, bytes) != PIP_OK)
             return PIP_ERR_IO;
         for (row = 0; row < height; row++)
-            memcpy(packed + (size_t)row * width, data + (size_t)row * pitch, width);
-        data = packed;
+            memcpy(*packed + (size_t)row * width, data + (size_t)row * pitch, width);
+        data = *packed;
     }
     set_texture(texture, unit);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)width, (GLsizei)height,
-                 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, data);
-    free(packed);
+    if (allocate_texture)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)width, (GLsizei)height,
+                     0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height,
+                    GL_LUMINANCE, GL_UNSIGNED_BYTE, data);
     return glGetError() == GL_NO_ERROR ? PIP_OK : PIP_ERR_STATE;
 }
 
-static void set_colour_conversion(GLuint program, enum pip_yuv_matrix matrix,
+static void cache_uniforms(struct pip_renderer *renderer)
+{
+    renderer->uniform_y = glGetUniformLocation(renderer->gl_program, "u_y");
+    renderer->uniform_u = glGetUniformLocation(renderer->gl_program, "u_u");
+    renderer->uniform_v = glGetUniformLocation(renderer->gl_program, "u_v");
+    renderer->uniform_y_offset = glGetUniformLocation(renderer->gl_program, "u_y_offset");
+    renderer->uniform_y_scale = glGetUniformLocation(renderer->gl_program, "u_y_scale");
+    renderer->uniform_c_scale = glGetUniformLocation(renderer->gl_program, "u_c_scale");
+    renderer->uniform_r_cr = glGetUniformLocation(renderer->gl_program, "u_r_cr");
+    renderer->uniform_g_cb = glGetUniformLocation(renderer->gl_program, "u_g_cb");
+    renderer->uniform_g_cr = glGetUniformLocation(renderer->gl_program, "u_g_cr");
+    renderer->uniform_b_cb = glGetUniformLocation(renderer->gl_program, "u_b_cb");
+}
+
+static void set_colour_conversion(struct pip_renderer *renderer,
+                                  enum pip_yuv_matrix matrix,
                                   enum pip_yuv_range range)
 {
     float r_cr;
@@ -128,29 +172,50 @@ static void set_colour_conversion(GLuint program, enum pip_yuv_matrix matrix,
     float y_scale = 1.0f;
     float c_scale = 1.0f;
 
+    if (renderer->colour_valid && renderer->cached_matrix == matrix &&
+        renderer->cached_range == range)
+        return;
     if (matrix == PIP_YUV_BT709) {
-        r_cr = 1.5748f;
-        g_cb = -0.1873f;
-        g_cr = -0.4681f;
-        b_cb = 1.8556f;
+        r_cr = 1.5748f; g_cb = -0.1873f; g_cr = -0.4681f; b_cb = 1.8556f;
     } else {
-        r_cr = 1.4020f;
-        g_cb = -0.3441f;
-        g_cr = -0.7141f;
-        b_cb = 1.7720f;
+        r_cr = 1.4020f; g_cb = -0.3441f; g_cr = -0.7141f; b_cb = 1.7720f;
     }
     if (range == PIP_YUV_LIMITED_RANGE) {
         y_offset = 16.0f / 255.0f;
         y_scale = 255.0f / 219.0f;
         c_scale = 255.0f / 224.0f;
     }
-    glUniform1f(glGetUniformLocation(program, "u_y_offset"), y_offset);
-    glUniform1f(glGetUniformLocation(program, "u_y_scale"), y_scale);
-    glUniform1f(glGetUniformLocation(program, "u_c_scale"), c_scale);
-    glUniform1f(glGetUniformLocation(program, "u_r_cr"), r_cr);
-    glUniform1f(glGetUniformLocation(program, "u_g_cb"), g_cb);
-    glUniform1f(glGetUniformLocation(program, "u_g_cr"), g_cr);
-    glUniform1f(glGetUniformLocation(program, "u_b_cb"), b_cb);
+    glUniform1f(renderer->uniform_y_offset, y_offset);
+    glUniform1f(renderer->uniform_y_scale, y_scale);
+    glUniform1f(renderer->uniform_c_scale, c_scale);
+    glUniform1f(renderer->uniform_r_cr, r_cr);
+    glUniform1f(renderer->uniform_g_cb, g_cb);
+    glUniform1f(renderer->uniform_g_cr, g_cr);
+    glUniform1f(renderer->uniform_b_cb, b_cb);
+    renderer->cached_matrix = matrix;
+    renderer->cached_range = range;
+    renderer->colour_valid = 1;
+}
+
+static void set_aspect_viewport(const struct pip_renderer *renderer,
+                                const struct pip_i420_frame *frame)
+{
+    unsigned viewport_width = (unsigned)renderer->width;
+    unsigned viewport_height = (unsigned)renderer->height;
+    unsigned x = 0;
+    unsigned y = 0;
+
+    if ((uint64_t)viewport_width * frame->height > (uint64_t)viewport_height * frame->width) {
+        viewport_width = (unsigned)((uint64_t)viewport_height * frame->width / frame->height);
+        x = ((unsigned)renderer->width - viewport_width) / 2;
+    } else {
+        viewport_height = (unsigned)((uint64_t)viewport_width * frame->height / frame->width);
+        y = ((unsigned)renderer->height - viewport_height) / 2;
+    }
+    glViewport(0, 0, renderer->width, renderer->height);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glViewport((GLint)x, (GLint)y, (GLsizei)viewport_width, (GLsizei)viewport_height);
 }
 
 int pip_renderer_egl_open(struct pip_renderer *renderer)
@@ -164,10 +229,9 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
     EGLint count;
     EGLint major;
     EGLint minor;
-    EGLint attributes[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-                            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-                            EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE };
+    EGLint attributes[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+        EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8, EGL_NONE };
     EGLint context_attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     int index;
 
@@ -178,7 +242,6 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
     displays[2] = (EGLNativeDisplayType)renderer->window;
     displays[3] = (EGLNativeDisplayType)renderer->surface;
     displays[4] = (EGLNativeDisplayType)NULL;
-    /* This order is the locally validated DirectFB/Mali candidate sequence. */
     for (index = 0; index < 5 && display == EGL_NO_DISPLAY; index++) {
         display = eglGetDisplay(displays[index]);
         if (display != EGL_NO_DISPLAY && !eglInitialize(display, &major, &minor)) {
@@ -186,192 +249,157 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
             display = EGL_NO_DISPLAY;
         }
     }
-    if (display == EGL_NO_DISPLAY)
-        return egl_error("eglGetDisplay/eglInitialize");
-    if (!eglChooseConfig(display, attributes, &config, 1, &count) || count != 1)
-        goto failed;
+    if (display == EGL_NO_DISPLAY) return egl_error("eglGetDisplay/eglInitialize");
+    if (!eglChooseConfig(display, attributes, &config, 1, &count) || count != 1) goto failed;
     windows[0] = (EGLNativeWindowType)renderer->surface;
     windows[1] = (EGLNativeWindowType)renderer->window;
     windows[2] = (EGLNativeWindowType)renderer->directfb;
     windows[3] = (EGLNativeWindowType)NULL;
     for (index = 0; index < 4 && surface == EGL_NO_SURFACE; index++)
         surface = eglCreateWindowSurface(display, config, windows[index], NULL);
-    if (surface == EGL_NO_SURFACE)
-        goto failed;
+    if (surface == EGL_NO_SURFACE) goto failed;
     context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
-    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context))
-        goto failed;
+    if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) goto failed;
     renderer->gl_program = build_program();
-    if (!renderer->gl_program)
-        goto failed;
+    if (!renderer->gl_program) goto failed;
     glGenTextures(1, &renderer->gl_texture_y);
     glGenTextures(1, &renderer->gl_texture_u);
     glGenTextures(1, &renderer->gl_texture_v);
-    if (!renderer->gl_texture_y || !renderer->gl_texture_u || !renderer->gl_texture_v)
-        goto failed;
+    if (!renderer->gl_texture_y || !renderer->gl_texture_u || !renderer->gl_texture_v) goto failed;
     renderer->egl_display = display;
     renderer->egl_surface = surface;
     renderer->egl_context = context;
+    glUseProgram(renderer->gl_program);
+    cache_uniforms(renderer);
+    glUniform1i(renderer->uniform_y, 0);
+    glUniform1i(renderer->uniform_u, 1);
+    glUniform1i(renderer->uniform_v, 2);
     pip_logf("INFO", "GLES2 I420 renderer initialised (EGL %d.%d)", major, minor);
     return PIP_OK;
-
 failed:
     egl_error("GLES2 renderer setup");
-    if (context != EGL_NO_CONTEXT)
-        eglDestroyContext(display, context);
-    if (surface != EGL_NO_SURFACE)
-        eglDestroySurface(display, surface);
-    if (display != EGL_NO_DISPLAY)
-        eglTerminate(display);
+    if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+    if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+    if (display != EGL_NO_DISPLAY) eglTerminate(display);
     return PIP_ERR_STATE;
 }
 
-int pip_renderer_draw_i420(struct pip_renderer *renderer,
-                           const struct pip_i420_frame *frame)
+int pip_renderer_draw_i420(struct pip_renderer *renderer, const struct pip_i420_frame *frame)
 {
     static const GLfloat vertices[] = {
-        -1.0f, -1.0f, 0.0f, 0.0f,
-         1.0f, -1.0f, 1.0f, 0.0f,
-        -1.0f,  1.0f, 0.0f, 1.0f,
-         1.0f,  1.0f, 1.0f, 1.0f,
+        -1.0f, -1.0f, 0.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f,
+        -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
     };
+    int resized;
     int result;
+    double start;
 
     if (!renderer || !frame || !renderer->egl_display || !renderer->gl_program ||
-        !frame->width || !frame->height || (frame->width & 1) || (frame->height & 1) ||
-        frame->matrix > PIP_YUV_BT709 || frame->range > PIP_YUV_LIMITED_RANGE)
-        return PIP_ERR_ARGUMENT;
+        !frame->y || !frame->u || !frame->v || !frame->width || !frame->height ||
+        (frame->width & 1) || (frame->height & 1) || frame->y_pitch < frame->width ||
+        frame->chroma_pitch < frame->width / 2 || frame->matrix > PIP_YUV_BT709 ||
+        frame->range > PIP_YUV_LIMITED_RANGE) return PIP_ERR_ARGUMENT;
+    memset(&renderer->last_stats, 0, sizeof(renderer->last_stats));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    result = upload_plane(renderer->gl_texture_y, 0, frame->y, frame->width,
-                          frame->height, frame->y_pitch);
-    if (result != PIP_OK)
-        return result;
-    result = upload_plane(renderer->gl_texture_u, 1, frame->u, frame->width / 2,
-                          frame->height / 2, frame->chroma_pitch);
-    if (result != PIP_OK)
-        return result;
-    result = upload_plane(renderer->gl_texture_v, 2, frame->v, frame->width / 2,
-                          frame->height / 2, frame->chroma_pitch);
-    if (result != PIP_OK)
-        return result;
+    resized = renderer->texture_width != frame->width || renderer->texture_height != frame->height;
+    start = monotonic_seconds();
+    result = upload_plane(renderer->gl_texture_y, 0, frame->y, frame->width, frame->height,
+                          frame->y_pitch, &renderer->pack_y, &renderer->pack_y_bytes, resized);
+    if (result != PIP_OK) return result;
+    result = upload_plane(renderer->gl_texture_u, 1, frame->u, frame->width / 2, frame->height / 2,
+                          frame->chroma_pitch, &renderer->pack_u, &renderer->pack_u_bytes, resized);
+    if (result != PIP_OK) return result;
+    result = upload_plane(renderer->gl_texture_v, 2, frame->v, frame->width / 2, frame->height / 2,
+                          frame->chroma_pitch, &renderer->pack_v, &renderer->pack_v_bytes, resized);
+    if (result != PIP_OK) return result;
+    renderer->last_stats.upload_seconds = monotonic_seconds() - start;
+    renderer->last_stats.staging_bytes = renderer->pack_y_bytes + renderer->pack_u_bytes + renderer->pack_v_bytes;
+    renderer->texture_width = frame->width;
+    renderer->texture_height = frame->height;
+    start = monotonic_seconds();
     glUseProgram(renderer->gl_program);
-    glUniform1i(glGetUniformLocation(renderer->gl_program, "u_y"), 0);
-    glUniform1i(glGetUniformLocation(renderer->gl_program, "u_u"), 1);
-    glUniform1i(glGetUniformLocation(renderer->gl_program, "u_v"), 2);
-    set_colour_conversion(renderer->gl_program, frame->matrix, frame->range);
-    glViewport(0, 0, renderer->width, renderer->height);
+    set_colour_conversion(renderer, frame->matrix, frame->range);
+    set_aspect_viewport(renderer, frame);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    if (glGetError() != GL_NO_ERROR)
-        return PIP_ERR_STATE;
-    return eglSwapBuffers(renderer->egl_display, renderer->egl_surface) ? PIP_OK :
-        egl_error("eglSwapBuffers");
+    if (glGetError() != GL_NO_ERROR) return PIP_ERR_STATE;
+    renderer->last_stats.render_seconds = monotonic_seconds() - start;
+    start = monotonic_seconds();
+    if (!eglSwapBuffers(renderer->egl_display, renderer->egl_surface)) return egl_error("eglSwapBuffers");
+    renderer->last_stats.swap_seconds = monotonic_seconds() - start;
+    return PIP_OK;
 }
 
 void pip_renderer_egl_close(struct pip_renderer *renderer)
 {
     EGLDisplay display;
 
-    if (!renderer || !renderer->egl_display)
-        return;
-    display = renderer->egl_display;
-    eglMakeCurrent(display, renderer->egl_surface, renderer->egl_surface,
-                   renderer->egl_context);
-    /* The objects must be deleted while their context is current. */
-    if (renderer->gl_texture_y) glDeleteTextures(1, &renderer->gl_texture_y);
-    if (renderer->gl_texture_u) glDeleteTextures(1, &renderer->gl_texture_u);
-    if (renderer->gl_texture_v) glDeleteTextures(1, &renderer->gl_texture_v);
-    if (renderer->gl_program) glDeleteProgram(renderer->gl_program);
-    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    eglDestroyContext(display, renderer->egl_context);
-    eglDestroySurface(display, renderer->egl_surface);
-    eglTerminate(display);
-    renderer->egl_display = NULL;
-    renderer->egl_surface = NULL;
-    renderer->egl_context = NULL;
-    renderer->gl_program = 0;
-    renderer->gl_texture_y = 0;
-    renderer->gl_texture_u = 0;
-    renderer->gl_texture_v = 0;
+    if (!renderer) return;
+    if (renderer->egl_display) {
+        display = renderer->egl_display;
+        eglMakeCurrent(display, renderer->egl_surface, renderer->egl_surface, renderer->egl_context);
+        if (renderer->gl_texture_y) glDeleteTextures(1, &renderer->gl_texture_y);
+        if (renderer->gl_texture_u) glDeleteTextures(1, &renderer->gl_texture_u);
+        if (renderer->gl_texture_v) glDeleteTextures(1, &renderer->gl_texture_v);
+        if (renderer->gl_program) glDeleteProgram(renderer->gl_program);
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroyContext(display, renderer->egl_context);
+        eglDestroySurface(display, renderer->egl_surface);
+        eglTerminate(display);
+    }
+    free(renderer->pack_y); free(renderer->pack_u); free(renderer->pack_v);
+    renderer->egl_display = NULL; renderer->egl_surface = NULL; renderer->egl_context = NULL;
+    renderer->gl_program = 0; renderer->gl_texture_y = 0; renderer->gl_texture_u = 0; renderer->gl_texture_v = 0;
+    renderer->pack_y = NULL; renderer->pack_u = NULL; renderer->pack_v = NULL;
+    renderer->pack_y_bytes = 0; renderer->pack_u_bytes = 0; renderer->pack_v_bytes = 0;
 }
 
-/* Host-only pbuffer test using the same shaders and plane upload path. */
+/* Host-only pbuffer test: repeated updates, padded planes, and both conversions. */
 int pip_renderer_egl_offline_self_test(void)
 {
-    static const GLfloat vertices[] = {
-        -1.0f, -1.0f, 0.0f, 0.0f,
-         1.0f, -1.0f, 1.0f, 0.0f,
-        -1.0f,  1.0f, 0.0f, 1.0f,
-         1.0f,  1.0f, 1.0f, 1.0f,
-    };
-    /* Deliberately padded pitches exercise the controlled packing path. */
     static const uint8_t y[] = {64, 64, 7, 64, 64, 7};
     static const uint8_t u[] = {128, 7};
     static const uint8_t v[] = {128, 7};
-    EGLint config_attributes[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
-                                   EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-                                   EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-                                   EGL_BLUE_SIZE, 8, EGL_NONE };
-    EGLint pbuffer_attributes[] = { EGL_WIDTH, 2, EGL_HEIGHT, 2, EGL_NONE };
+    EGLint config_attributes[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+        EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
+    EGLint pbuffer_attributes[] = { EGL_WIDTH, 4, EGL_HEIGHT, 4, EGL_NONE };
     EGLint context_attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLSurface surface = EGL_NO_SURFACE;
     EGLContext context = EGL_NO_CONTEXT;
     EGLConfig config;
     EGLint count;
-    GLuint program = 0;
-    GLuint textures[3] = {0, 0, 0};
+    struct pip_renderer renderer;
+    struct pip_i420_frame frame;
     uint8_t rgba[4] = {0, 0, 0, 0};
     int result = PIP_ERR_STATE;
 
+    memset(&renderer, 0, sizeof(renderer));
     display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) {
-        result = PIP_ERR_UNAVAILABLE;
-        goto done;
-    }
-    if (!eglChooseConfig(display, config_attributes, &config, 1, &count) || count != 1)
-        goto done;
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) return PIP_ERR_UNAVAILABLE;
+    if (!eglChooseConfig(display, config_attributes, &config, 1, &count) || count != 1) goto done;
     surface = eglCreatePbufferSurface(display, config, pbuffer_attributes);
     context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
-    if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT ||
-        !eglMakeCurrent(display, surface, surface, context))
-        goto done;
-    program = build_program();
-    if (!program)
-        goto done;
-    glGenTextures(3, textures);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (upload_plane(textures[0], 0, y, 2, 2, 3) != PIP_OK ||
-        upload_plane(textures[1], 1, u, 1, 1, 2) != PIP_OK ||
-        upload_plane(textures[2], 2, v, 1, 1, 2) != PIP_OK)
-        goto done;
-    glUseProgram(program);
-    glUniform1i(glGetUniformLocation(program, "u_y"), 0);
-    glUniform1i(glGetUniformLocation(program, "u_u"), 1);
-    glUniform1i(glGetUniformLocation(program, "u_v"), 2);
-    set_colour_conversion(program, PIP_YUV_BT601, PIP_YUV_FULL_RANGE);
-    glViewport(0, 0, 2, 2);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), vertices + 2);
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-    if (glGetError() == GL_NO_ERROR && rgba[0] >= 62 && rgba[0] <= 66 &&
-        rgba[1] >= 62 && rgba[1] <= 66 && rgba[2] >= 62 && rgba[2] <= 66)
-        result = PIP_OK;
-
+    if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) goto done;
+    renderer.egl_display = display; renderer.egl_surface = surface; renderer.egl_context = context;
+    renderer.width = 4; renderer.height = 4; renderer.gl_program = build_program();
+    if (!renderer.gl_program) goto done;
+    glGenTextures(1, &renderer.gl_texture_y); glGenTextures(1, &renderer.gl_texture_u); glGenTextures(1, &renderer.gl_texture_v);
+    glUseProgram(renderer.gl_program); cache_uniforms(&renderer);
+    glUniform1i(renderer.uniform_y, 0); glUniform1i(renderer.uniform_u, 1); glUniform1i(renderer.uniform_v, 2);
+    memset(&frame, 0, sizeof(frame));
+    frame.y = y; frame.u = u; frame.v = v; frame.width = 2; frame.height = 2;
+    frame.y_pitch = 3; frame.chroma_pitch = 2; frame.matrix = PIP_YUV_BT601; frame.range = PIP_YUV_FULL_RANGE;
+    if (pip_renderer_draw_i420(&renderer, &frame) != PIP_OK) goto done;
+    frame.matrix = PIP_YUV_BT709; frame.range = PIP_YUV_LIMITED_RANGE;
+    if (pip_renderer_draw_i420(&renderer, &frame) != PIP_OK) goto done;
+    glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    if (glGetError() == GL_NO_ERROR && rgba[0] >= 54 && rgba[0] <= 61 &&
+        rgba[1] >= 54 && rgba[1] <= 61 && rgba[2] >= 54 && rgba[2] <= 61) result = PIP_OK;
 done:
-    /* GL objects are valid only while this context is current. */
-    if (textures[0] || textures[1] || textures[2]) glDeleteTextures(3, textures);
-    if (program) glDeleteProgram(program);
-    if (display != EGL_NO_DISPLAY)
-        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
-    if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
-    if (display != EGL_NO_DISPLAY) eglTerminate(display);
+    pip_renderer_egl_close(&renderer);
     return result;
 }

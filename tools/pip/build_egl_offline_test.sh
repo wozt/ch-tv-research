@@ -5,10 +5,10 @@ set -euo pipefail
 OUT=${1:-/tmp/pip-egl-offline-test}
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 
-"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I"$ROOT/tools/pip" \
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror ${CFLAGS:-} -I"$ROOT/tools/pip" \
   "$ROOT/tools/pip/egl_offline_test.c" \
   "$ROOT/tools/pip/renderer_egl.c" \
   "$ROOT/tools/pip/diagnostics.c" \
   "$ROOT/tools/pip/yuv_rgb.c" \
-  -lEGL -lGLESv2 -o "$OUT"
+  ${LDFLAGS:-} -lEGL -lGLESv2 -o "$OUT"
 echo "built $OUT"

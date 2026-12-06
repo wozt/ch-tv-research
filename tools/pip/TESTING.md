@@ -1,0 +1,26 @@
+# Test Matrix
+
+All host tests are offline and own their inputs.
+
+```sh
+bash build_offline_test.sh /tmp/pip-offline-test
+/tmp/pip-offline-test
+bash build_egl_offline_test.sh /tmp/pip-egl-offline-test
+/tmp/pip-egl-offline-test
+CC=clang CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' \
+  LDFLAGS='-fsanitize=address,undefined' \
+  bash build_offline_test.sh /tmp/pip-offline-asan
+ASAN_OPTIONS=detect_leaks=1 /tmp/pip-offline-asan
+```
+
+The offline test covers the incremental Annex-B parser, queue ownership,
+BT.601/BT.709 and full/limited-range reference maths, the GPU source reader,
+normal EOF, loop rewind, truncated-frame rejection, and every colour-bar
+animation offset. The EGL pbuffer test exercises padded planes, repeated
+uploads, resizing, and shader colour conversion without DirectFB or a TV.
+
+On-target GPU validation is limited to the built ARM binary, `/home/chiq/pip`,
+and application-owned raw I420 files. Before and after every run, query HDMI3
+read-only with the project's guarded `setsrc --get`; do not switch source as a
+test step. Stop the test immediately if DirectFB/EGL becomes unstable or the
+TV reports an OOPS, panic, or visual corruption. VDEC/CMA testing is excluded.

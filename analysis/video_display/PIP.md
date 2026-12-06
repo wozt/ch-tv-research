@@ -443,3 +443,31 @@ No screen capture or physical-display mapping was used; the pattern itself is
 the colour/orientation diagnostic. This validates the owned-CPU-I420 GLES2
 fallback path only. It does not validate VDEC, zero-copy, native-image import,
 or frame release, all of which remain statically gated.
+
+## 2026-12-06 — optimized raw-I420 benchmark and safety limit
+
+The owned-buffer renderer now allocates texture storage only on a source-size
+change and updates it with `glTexSubImage2D`; it caches shader uniforms and
+colour state, reuses pitch-packing storage, preserves aspect ratio, and uses
+`CLOCK_MONOTONIC` pacing. Host source/parser and EGL pbuffer tests passed with
+ASan/UBSan. These changes remain wholly outside VDEC and CMA.
+
+New short raw-I420 target runs used BT.709 limited-range test content and the
+same 640x360 overlay rectangle. The application reported the following final
+submission metrics; they are not panel-refresh measurements:
+
+| Source size | Requested fps | Submitted fps | CPU | Late | Read / upload / draw / swap (ms) |
+|---|---:|---:|---:|---:|---|
+| 640x360 | 30 | 30.1 | 8.5% | 0 | 0.890 / 0.808 / 0.613 / 0.132 |
+| 640x360 | 60 | 60.1 | 16.0% | 0 | 0.586 / 0.772 / 0.601 / 0.176 |
+| 854x480 | 30 | 30.1 | 13.8% | 0 | 1.640 / 2.026 / 0.626 / 0.150 |
+| 854x480 | 60 | 60.1 | 25.4% | 0 | 1.056 / 1.959 / 0.597 / 0.131 |
+| 1280x720 | 30 | 30.1 | 20.9% | 0 | 3.200 / 3.066 / 0.627 / 0.145 |
+| 1280x720 | 60 | 60.1 | 39.3% | 0 | 2.302 / 3.017 / 0.596 / 0.136 |
+
+One bounded 640x360 unpaced run reached 142.3 submissions/s at 104.1% CPU,
+but its RSS rose from 14.8 MiB to 23.9 MiB over five seconds. The process did
+exit cleanly, but this makes unpaced operation unsuitable as a sustained
+benchmark. No further unpaced, 1080p, or VDEC test was run. After all runs,
+the guarded read-only source query returned HDMI3 (25), no PIP process
+remained, and the kernel tail had no OOPS, panic, or segfault.
