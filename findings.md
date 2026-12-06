@@ -3277,3 +3277,27 @@ incorrectly synchronized allocation. An offline-only ABI checker now asserts
 the recovered layouts and request marshalling; it has no device I/O. No
 hardware test, allocation, VDEC init, MMPlayerService access, or physical
 mapping was performed.
+
+## Dec 6 — public MStar source corpus and CMA headers located
+
+The Amazon OSS kernel organisation was enumerated. Its T31 repository is the
+primary public M7322/Linux 4.9 reference: it contains the exact M7322
+Supernova/Utopia2K configuration, `hal/m7322`, M7322 DTS variants, and the
+complete `drv/cma_pool/mdrv_cma_pool.c`. It also contains JVC
+`MTCMSD6886` DTS overlays, a strong MSD6886-family lead rather than a CHiQ
+board match. T22, T1, and MT9022 source trees were collected locally only for
+cross-generation comparison and are excluded from Git/publication.
+
+T31 omits the private CMA headers, but T22 Linux 4.9 supplies
+`mdrv_cma_pool_io.h` and `mdrv_cma_pool_st.h`. Their New-Utopia 32-bit
+`cma_heap_info` (40 bytes), `cma_alloc_args` (32 bytes), and
+`cma_free_args` (24 bytes) layouts derive the same ioctl values and word
+positions observed in target `liblinux.so`. This upgrades the CMA wrapper
+layout to a strong ABI match. It does not show the target's dynamically
+configured heap IDs, VDEC callback installation, or cache/VPU handoff, so it
+does not unblock an ES Reader retry.
+
+The central index and confidence-ranked subsystem reports are in
+`analysis/research/source_inventory/`. This was a static collection and
+comparison only: no TV connection, test, firmware change, or source build
+occurred.

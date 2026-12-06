@@ -18,6 +18,7 @@ vendor/TV-derived files are kept for reference only.
 | `env/` | eMMC/MPOOL environment block layout and envfix |
 | `stock/` | Stock binaries, kernel symbols, customer/cusdata config |
 | `research/` | Cross-cutting audits (browser, DRM, discovery, persistence…) |
+| `research/source_inventory/` | Public-source provenance, support matrix, and subsystem reports |
 | `firmware/` | Official CHiQ firmware package (recovery source) |
 | `sdk/` | MStar SDK sources + vendor docs (mostly git-ignored) |
 | `logs/` | Captured UART/service logs |

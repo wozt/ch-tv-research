@@ -1170,3 +1170,19 @@ caller is required before a live allocation-only experiment. Until then,
 `tools/vdecprobe/cma_contract.c` is deliberately an offline marshalling
 self-test: it opens no device and cannot allocate, map, initialise VDEC, or
 release a frame.
+
+## 2026-12-06 — CMA private headers confirm the target wrapper wire ABI
+
+The public Amazon T22 Linux 4.9 MStar tree supplies the previously missing
+`mdrv_cma_pool_io.h` and `mdrv_cma_pool_st.h`. Its 32-bit New-Utopia
+structures exactly reproduce the target `liblinux.so` requests: 40-byte
+`cma_heap_info`, 32-byte `cma_alloc_args`, and 24-byte `cma_free_args`, with
+the INIT/ALLOC/FREE/RELEASE ioctl values already recovered from the binary.
+T31 supplies the matching CMA driver implementation and M7322 configuration.
+
+This is strong ABI evidence, not an authorisation to call the driver. The
+T22 source is a different product/SoC tree and the target stock kernel is
+Linux 3.1.10. Heap IDs are configured at boot, and the source does not prove
+the target's VDEC HVD/MVD callback installation or CPU/VPU cache handoff.
+The ES Reader timeout remains blocked on that missing VDEC-specific state.
+See `analysis/research/source_inventory/MEMORY.md` for provenance and limits.

@@ -1,5 +1,17 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — public MStar source inventory established.** The local,
+> Git-ignored Amazon T31/T22/T1/MT9022 trees now provide a documented source
+> corpus and an evidence-ranked support matrix under
+> `analysis/research/source_inventory/`. T31 is a direct M7322/Linux 4.9
+> Supernova/Utopia2K reference and includes M7322 plus JVC MSD6886 DTS
+> variants; it is not the CHiQ 3.1.10 build. T22 contributes the previously
+> missing `mdrv_cma_pool_io.h` and `mdrv_cma_pool_st.h`: their 32-bit
+> New-Utopia layouts exactly match the `liblinux.so` CMA ioctl envelopes.
+> This proves the wrapper ABI, not a legal target heap ID, VDEC registration,
+> or a cache/fence handoff. No TV access, runtime experiment, firmware change,
+> or build was performed.
+
 > **Dec 5, 2026 — custom VDEC V2/GPU PIP: safe allocator boundary
 > recovered.** The goal remains HDMI3 on the primary plane plus a
 > GPU-composed hardware-decoded overlay, without official PIP or XC SUB.
