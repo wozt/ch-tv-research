@@ -1187,3 +1187,27 @@ and the source does not prove
 the target's VDEC HVD/MVD callback installation or CPU/VPU cache handoff.
 The ES Reader timeout remains blocked on that missing VDEC-specific state.
 See `analysis/research/source_inventory/MEMORY.md` for provenance and limits.
+
+## 2026-12-06 — independent PIP code is fail-closed at the VDEC boundary
+
+`tools/pip/` is now the reusable application boundary for the proposed
+independent pipeline. Its Annex-B parser validates the presence of SPS, PPS,
+and VCL NAL units without sending data to hardware. Its CPU frame queue has an
+explicit application-owned release callback and intentionally contains no
+physical address, MIU offset, VDEC descriptor, or service handle. The
+host-only self-test validates both components; the soft-float ARM build
+compiles with the TV DirectFB ABI. Neither build was deployed or executed on
+the TV.
+
+The normal application path parses an elementary stream and then refuses to
+initialise VDEC. The gate is not an allocator substitute: it prevents opening
+`/dev/cmapool`, VDEC, MIOMAP, XC, or MMPlayerService before a target-specific
+standalone contract proves heap identity, HVD/MVD callback setup, CPU/VPU
+shared-control registration, cache synchronization, frame acquisition, and
+exactly-once release. Therefore it cannot repeat the former ES Reader test or
+borrow any stock decoder resource.
+
+This establishes a safe insertion point for a future V2 backend, but does
+not solve `ES Reader Check timeout`. The next static target remains the
+constructor's allocation/callback registration path, not a guessed CMA pool
+request or a raw VDEC memory mapping.

@@ -3317,3 +3317,21 @@ Dolby, and Utopia2K builtin are configuration-only; `ump` is empty. CMA,
 MMA, MPool, IOMAP, GFLIP, MAD ALSA, SBoot AESDMA, OP-TEE loader, and vendor
 Mali Bifrost contain real source, with their target relevance separately
 ranked. No kernel compilation or TV interaction was performed.
+
+## Dec 6 — independent PIP application starts at a safe ownership boundary
+
+Created `tools/pip/` as a modular, fail-closed PIP application scaffold. It
+has a strict CLI, an Annex-B H.264 parser, an application-owned CPU frame
+queue with release callbacks, diagnostics, a DirectFB diagnostic overlay, and
+a VDEC backend gate. The host self-test passed for parsing and queue lifetime;
+the TV soft-float ARM build passed as well. No binary was deployed, no TV
+operation was run, and the code has no direct CMA/VDEC/MIOMAP/XC/
+MMPlayerService call.
+
+`pip --input FILE --inspect` is limited to parsing. A normal input run checks
+for SPS/PPS/VCL then fails closed before decoder initialisation. The optional
+DirectFB `--overlay-test` only draws a neutral rectangle and has no video
+frame or decoder state. This preserves HDMI/XC ownership and prevents a
+repeat of the raw-carve-out and incomplete-CMA ES Reader failure. It is an
+application architecture step, not evidence that standalone VDEC or VDEC to
+Mali interoperability has been solved.

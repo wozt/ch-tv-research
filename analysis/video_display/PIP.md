@@ -385,3 +385,22 @@ both require a standalone VDEC allocation whose ownership, CPU mapping, cache
 state, and VPU release are demonstrated. The offline `cma_contract` checker
 documents only the recovered binary ABI and has no hardware path. HDMI3, XC,
 MMPlayerService buffers, and physical address mappings remain untouched.
+
+## 2026-12-06 — application-level overlay boundary added without native PIP
+
+`tools/pip/` now separates the safe overlay/application work from the blocked
+decoder work. Its optional `--overlay-test` creates a configurable DirectFB
+ARGB window on the established primary display layer, fills a neutral
+diagnostic rectangle, observes SIGINT/SIGTERM, and releases its DirectFB
+objects. It does not switch input, initialise XC, request an XC SUB window,
+or create a TVOS media item. It was compiled but not deployed or run on the
+TV during this work.
+
+The renderer is deliberately not yet a YUV/GLES implementation. A direct
+Mali native-image import needs an independently-owned VDEC frame plus the
+separate MStar descriptor, valid format/plane metadata, cache/fence handoff,
+and a GPU-completion point before V2 `ReleaseFrame`. The CPU-copy fallback
+needs the same ownership and CPU mapping proof. Until that is recovered, the
+application accepts an H.264 elementary stream only for offline inspection
+and refuses the VDEC start. Thus the new directory is not a native PIP or XC
+SUB experiment and cannot consume an MMPlayerService frame.

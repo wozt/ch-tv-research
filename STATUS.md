@@ -1,5 +1,19 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — independent PIP application scaffold compiled, with VDEC
+> deliberately gated.** `tools/pip/` now contains a soft-float ARM DirectFB
+> application split into configuration, Annex-B H.264 inspection,
+> application-owned CPU-frame queue, DirectFB diagnostic renderer, VDEC gate,
+> and diagnostics. `--self-test` passes entirely offline; the ARM build also
+> passes. `--overlay-test` is a short-lived neutral DirectFB rectangle only,
+> with configurable position/size and clean SIGINT/SIGTERM teardown; it was
+> not deployed or run on the TV. A normal input is inspected for SPS/PPS/VCL,
+> then the VDEC backend fails closed. It has no CMA, VDEC, MIOMAP, XC, source
+> switch, physical-memory, or MMPlayerService call. This is intentional:
+> target heap configuration, HVD/MVD callback installation, shared-control
+> memory registration, cache handoff, and standalone frame ownership remain
+> unproven, so the ES Reader timeout must not be retried.
+
 > **Dec 6, 2026 — public MStar source inventory established.** The local,
 > Git-ignored Amazon T31/T22/T1/MT9022 trees now provide a documented source
 > corpus and an evidence-ranked support matrix under
