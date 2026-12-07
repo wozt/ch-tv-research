@@ -131,6 +131,22 @@ exit path can reach HVD/MVD exit and `HAL_VPU_EX_TaskDelete`. The latter
 handles global VPU reset/deinitialisation-related work in the family archive
 as well as the target module.
 
+A later target relocation trace makes the teardown boundary more concrete.
+`_MApi_VDEC_EX_V2_Exit` first updates resource usage and frees the stream
+buffer record while holding the VDEC-side mutex, then dispatches to either
+`MDrv_HVD_EX_Exit` or `MDrv_MVD_Exit` according to the stream class. The HVD
+route waits for its CMA status before exit and may deinitialise VSync.
+`MDrv_HVD_EX_Exit` reaches `HAL_HVD_EX_DeInit`, whose direct relocation calls
+`HAL_VPU_EX_TaskDelete`; the MVD delete-task route also calls the same VPU
+task deletion function. This is target code evidence, not merely a public
+family inference.
+
+The exact predicate inside the task-deletion routine that distinguishes a
+last-stream shutdown from a per-stream cleanup is still not recovered. It is
+therefore unsafe to assume that a second process calling `Exit` only affects
+its own stream, even if stream-ID arbitration appears to succeed. The trace
+also does not establish a safe reference count shared with TVOS.
+
 The existing ES Reader failure fits this boundary. The target string is in
 `HAL_VPU_EX_CheckEsReaderSupport` (`0x0036514c`), called by task creation
 after firmware/configuration work, command submission, and shared-control

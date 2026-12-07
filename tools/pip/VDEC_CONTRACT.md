@@ -207,6 +207,86 @@ permission to use a tag. Target HVD/MVD/VPU code still exposes
 target VPU dma-buf attach/map call or VPU IOMMU-client binding is established.
 An IOVA must not be passed through any of those PA/BA paths.
 
+### Exact tag consumers and the target OMX IOMMU gate (static proof, Dec. 7)
+
+The exact-tag corpus search is now reproducible without loading any target
+object:
+
+```sh
+python3 scripts/inventory_mma_tags.py \
+  analysis/stock analysis/oad_deploy analysis/firmware \
+  analysis/sdk/amazon-mstar-t1 analysis/sdk/amazon-mstar-t22 \
+  analysis/sdk/amazon-mstar-t31
+python3 scripts/inventory_cma_calls.py --group mma \
+  analysis/stock/kernel/ko/utpa2k.ko
+```
+
+The first tool reports literals only; the second reports ELF relocation kinds.
+Neither claims that a literal or a relocation executed. Direct disassembly and
+cross-references of the reported target locations establish the following.
+
+| Item | Observed consumer | What it does | What it does not prove |
+|---|---|---|---|
+| `vdec_es` | target `libOMX.MStar.so` IOMMU ES helper | Would MPool-map an already stored ES address | MMA allocation, dma-buf ownership, or VPU IOMMU access |
+| `vdec_fb` | target OMX YUYV conversion and YVU420 detile paths | MPool-maps already returned luma/chroma planes, CPU-copies/detiles, then unmaps | Framebuffer allocation or a GPU/VPU import contract |
+| both tags | public T22 `mma_test.c` | test allocations, cache mapping, and an optional 512 MiB `vdec` IOVA-space example | a production VDEC client or target runtime behaviour |
+| both tags | target / public M7322 DT | MMA buffer-tag configuration | an allocation, client binding, or address domain |
+
+The target implementation of `Wrapper_MsVdec_QueryIsSupportIOMMU` is a
+constant-false return. It is checked before the `vdec_es` helper can call
+`MsOS_MPool_Mapping`; the helper has no direct static caller in this DSO.
+`MsVdecClose` only reaches the matching release helper, which is stopped by
+the same false gate. This is evidence for a compiled but disabled OMX IOMMU
+compatibility branch, not evidence that the branch is a safe feature to
+enable. No target library imports MMA, ION, dma-buf, or TEE APIs from this
+OMX DSO.
+
+For `vdec_fb`, target OMX's mapping adapter forwards more arguments than the
+underlying target `liblinux.so:MsOS_MPool_Mapping` consumes. The underlying
+implementation takes the MIU, address, size, and mode, uses `/dev/miomap`,
+and records the CPU mapping. It receives neither a tag nor a dma-buf FD. The
+tag argument therefore does not select an MMA heap; it cannot convert a
+frame-plane PA into an IOVA mapping.
+
+The target `utpa2k.ko` does import `mma_alloc`, `mma_alloc_sec`, `mma_map`,
+`mma_unmap`, `mma_flush`, `mma_reserve_iova_space`, and related APIs. The
+module's direct relocations resolve to its generic `MsOS_MMA_*` wrappers:
+allocation records a dma-buf and global name, mapping/importing tracks a
+CPU VA, flushing calls `mma_flush`, and cleanup releases the dma-buf/mapping.
+The only direct branch to `MsOS_MMA_map` from outside that wrapper group is in
+the generic MPool VA-to-PA support. No direct branch relocation from an HVD,
+MVD, or VPU function reaches any `MsOS_MMA_*` entry. Indirect calls cannot be
+excluded by this method, but no tag string, VDEC-specific callback, or direct
+integration point has been recovered.
+
+The M7322 public source explains why this distinction matters. In
+[`mma_core.c`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/blob/5254e59183c97588fce38cb64624997c0ec9bb47/kernel/mstar/t22/4.9/drivers/mstar2/drv/mma/mma_core.c),
+an IOMMU tag allocates ION/dma-buf storage and calls
+`mma_tee_map(MMA_ADDR_TYPE_IOVA, ...)`; its
+[`mma_tee_inf.c`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/blob/5254e59183c97588fce38cb64624997c0ec9bb47/kernel/mstar/t22/4.9/drivers/mstar2/drv/mma/mma_tee_inf.c)
+passes a physical scatter-gather page list, the optional space tag, and the
+security bit to the TEE. The same source documents named IOVA-space reservation
+and gives VDEC/512 MiB as an example, but its test invocation is commented
+out. There is no target proof of a matching VPU client/domain or TEE policy.
+
+### Address-domain evidence in target VDEC code (static proof, Dec. 7)
+
+The target PA/BA helpers are concrete, not semantic aliases:
+
+| Function family | Recovered operation | Consequence |
+|---|---|---|
+| `HAL_MsOS_MPool_PA2BA` | adds `0x20000000` | PA-to-bus conversion only; no domain check |
+| `HAL_MsOS_MPool_BA2PA` | subtracts `0x20000000` | bus-to-PA conversion only; no domain check |
+| `MsOS_VA2PA` | queries the tracked MPool CPU mappings | requires a registered CPU mapping; it is not an IOVA translation |
+| `HAL_MVD_SetFrameBuffAddr` | requires 8-byte alignment and serializes the supplied raw 32-bit address into the MVD command | it does not attach a dma-buf, consult TEE, or classify IOVA |
+| `HAL_VPU_EX_SetBitstreamBufAddress` | stores the supplied raw address in per-stream VPU state | it does not translate or validate an MMA allocation |
+
+These observations neither prove nor disprove that another setup layer gives
+the VPU an IOMMU context. They do prove that no caller may infer that PA/BA or
+VA/PA helpers accept an MMA IOVA. This is a hard stop for the independent
+backend until a target-supported VDEC resource path provides the exact address
+domain, cache handoff, VPU domain, and teardown contract.
+
 ### DirectFB MMA lifecycle and static inventory (static proof, Dec. 7)
 
 `libdirectfb_devmem.so` contains the target strings `directfb_frame0` and

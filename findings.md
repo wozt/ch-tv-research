@@ -7,6 +7,67 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — Exact VDEC-tag consumers and target IOMMU gate recovered
+
+The literal tag inventory now covers the local constructor ELF, executables,
+kernel modules, extracted firmware inputs, available rootfs archive, and the
+Amazon T1/T22/T31 sources. In target-derived executable code,
+`libOMX.MStar.so` is the only file containing either `vdec_es` or `vdec_fb`.
+The target DT is the configuration source for both tags. The public T22 MMA
+test module also contains both literals, but its calls are deliberately test
+cases; its `test_reserve_iova(512 MiB)` invocation is commented out. No public
+production VDEC source in the available SDK corpus contains either exact tag.
+
+The target OMX results separate output mapping from allocation. The one
+`vdec_es` reference belongs to a helper that first calls
+`Wrapper_MsVdec_QueryIsSupportIOMMU`. That wrapper is exactly a constant
+`false` return on the target build. The false branch logs that MMap does not
+support an MMA buffer; the true branch, which is not reached through any
+direct static caller, would map an existing address through MPool. It has no
+MMA, ION, dma-buf, or TEE import. Thus this literal is neither evidence of a
+stock ES allocation nor a usable allocation recipe.
+
+`vdec_fb` is referenced by the target CPU conversion and detile paths. They
+MPool-map existing luma/chroma plane addresses, copy or detile them to output
+storage, then unmap. The OMX mapping adapter forwards extra arguments, but
+the target `liblinux.so:MsOS_MPool_Mapping` consumes only the MIU, address,
+size, and mode needed to map a PA/MIU range through `/dev/miomap`; it does not
+accept a buffer tag, dma-buf FD, or IOVA. Consequently the string is a
+diagnostic/compatibility label and does not establish a VDEC allocation,
+ownership transfer, or VPU IOMMU client.
+
+The public M7322 T22 source at commit
+[`5254e59183c97588fce38cb64624997c0ec9bb47`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/tree/5254e59183c97588fce38cb64624997c0ec9bb47)
+does establish the family MMA model. For an IOMMU tag,
+`__mma_alloc_internal` creates an ION dma-buf, obtains its scatter-gather
+table, and invokes `mma_tee_map(MMA_ADDR_TYPE_IOVA, space_tag, ...)`; the TEE
+interface sends the physical page list, tag, and security attribute to the
+TA. This source is dual licensed GPL-2.0-only or BSD-3-Clause. It is a close
+reference, not proof that the target's TEE policy, IOVA range, or device
+domain is identical.
+
+Target `utpa2k.ko` imports the MMA kernel APIs and contains Utopia wrappers
+for allocation, mapping, flushing, IOVA-space reservation, and release. A
+relocation-level call graph proves their direct calls remain inside those
+generic wrappers and `MsOS_MPool_*`; no direct branch from HVD, MVD, or VPU
+code reaches an MMA wrapper. This does not exclude an indirect call, but it
+rules out the expected direct VDEC integration in the recovered module. The
+target MVD framebuffer command serializes an 8-byte-aligned raw 32-bit
+address, and the VPU bitstream setter stores its raw address. The PA/BA helpers
+are simple fixed +/-0x20000000 transforms with no IOVA detection. Passing an
+IOVA through them would be an unsupported address reinterpretation.
+
+The historical `ES Reader Check timeout` is therefore **not** explained by an
+established PA/IOVA mismatch. Such a mismatch remains a plausible historical
+hypothesis because the retired probes lacked a constructor-owned memory
+contract, but the timeout is still reached later during VPU task readiness.
+The independent VDEC backend remains fail-closed. No TV action occurred.
+
+The new read-only helpers are `scripts/inventory_mma_tags.py` for literal tag
+locations and the extended `scripts/inventory_cma_calls.py` MMA group for ELF
+relocations. Both deliberately distinguish literals/linkage from call-graph
+proof. Their offline tests pass.
+
 ## Dec 7 — Target MMA tags recovered; IOVA/VPU bridge remains unproven
 
 The locally retained stock `dtb` partition was inspected read-only and

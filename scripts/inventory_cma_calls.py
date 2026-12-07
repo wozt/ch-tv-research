@@ -28,8 +28,15 @@ API_GROUPS = {
     "mma": (
         "MsOS_MMA_Init", "MsOS_MMA_Alloc", "MsOS_MMA_Sec_Alloc", "MsOS_MMA_map",
         "MsOS_MMA_getinfo", "MsOS_MMA_unmap", "MsOS_MMA_free", "MsOS_MMA_Exit",
+        "MsOS_MMA_Reserve_Iova", "MsOS_MMA_Free_Iova_Space", "MsOS_MMA_flush",
+        "MsOS_MMA_getfd", "MsOS_MMA_putfd", "MsOS_MMA_Pipeid_Alloc",
+        "MsOS_MMA_Pipeid_Release", "MsOS_MMA_Sec_AuthorizeFromPipeConfig",
+        "MsOS_MMA_Sec_Unauthorize",
         "mma_alloc", "mma_alloc_sec", "mma_alloc_v2", "mma_free", "mma_map",
         "mma_unmap", "mma_flush", "mma_query_buf_tag", "mma_get_heapinfo",
+        "mma_reserve_iova_space", "mma_free_iova_space", "mma_get_meminfo",
+        "mma_get_pipeid", "mma_buffer_authorize", "mma_buffer_unauthorize",
+        "mma_export_globalname", "mma_import_globalname", "mma_globalname_query",
     ),
     "dma-buf": (
         "dma_buf_get", "dma_buf_put", "dma_buf_attach", "dma_buf_detach",

@@ -144,6 +144,31 @@ recovered.
 
 ## 5. What the component actually does with VDEC
 
+### Target MMA tag handling is a disabled compatibility branch
+
+Static cross-references of the target OMX core recover two distinct uses of
+the target MMA names. The `vdec_es` string belongs to an IOMMU ES helper, but
+its first effective condition is the core's
+`Wrapper_MsVdec_QueryIsSupportIOMMU`, which is a constant-false function in
+this target build. The disabled branch would MPool-map an existing ES address;
+it neither allocates MMA memory nor imports a dma-buf. The helper has no
+direct static caller. Its paired close-time release helper is also stopped by
+the same false gate.
+
+The `vdec_fb` string instead occurs in the CPU conversion/detiling paths.
+Those paths MPool-map existing decoder luma/chroma plane addresses, copy or
+detile them into OMX output storage, and unmap the CPU alias. The target MPool
+implementation maps a PA/MIU range through `/dev/miomap`; it has no tag,
+dma-buf, IOVA, or TEE parameter. A tag occurrence therefore does not establish
+that the OMX component owns an MMA allocation or that its VDEC addresses use
+IOMMU translation.
+
+This target-specific result supersedes the earlier possibility that OMX could
+be a sanctioned IOMMU/VDEC bridge. It remains unsafe to call OMX: it enters
+global VDEC state, and the disabled helper cannot be used to fabricate an
+independent allocation path. The full address-domain evidence is maintained in
+`tools/pip/VDEC_CONTRACT.md`.
+
 The central static result is that this OMX core calls target VDEC directly;
 it does not encapsulate a self-contained allocation contract.
 
