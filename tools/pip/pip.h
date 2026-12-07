@@ -216,6 +216,23 @@ int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
                                     unsigned tile_pitch,
                                     uint8_t *destination,
                                     size_t destination_bytes);
+/*
+ * As above, but storage and visible geometry are separate.  This supports a
+ * crop such as a 854x480 image in an 864-pixel tiled surface.  All geometry
+ * is CPU-only and must describe application-owned, coherently mapped ranges.
+ */
+int pip_detile_yuv420_16x32_crop_to_i420(const uint8_t *source_luma,
+                                         size_t source_luma_bytes,
+                                         const uint8_t *source_chroma,
+                                         size_t source_chroma_bytes,
+                                         unsigned storage_width,
+                                         unsigned storage_height,
+                                         unsigned tile_pitch,
+                                         unsigned crop_x, unsigned crop_y,
+                                         unsigned visible_width,
+                                         unsigned visible_height,
+                                         uint8_t *destination,
+                                         size_t destination_bytes);
 int pip_vdec_output_self_test(void);
 
 void pip_log(const char *level, const char *message);

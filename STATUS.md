@@ -1,5 +1,27 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — complete local CMA-call inventory found no constructor CMA
+> owner; MMA is a real but unqualified physical-memory route.** A new
+> read-only ELF/archive inventory scanned the extracted stock/OAD trees and
+> every ELF in the local rootfs archive, distinguishing direct branch calls
+> from address-table references. No application or multimedia DSO calls the
+> four CMA pool APIs: the only definitions are the Utopia wrappers, while
+> `utpa2k.ko` has four `R_ARM_ABS32` export references and its active VDEC
+> callback does not call them. Public M7322 T22 CMA source proves that INIT
+> attaches to a boot-created ION/CMA heap, and ALLOC reserves a caller-chosen
+> 8-KiB-aligned offset rather than providing a generic allocation. Separately,
+> target kernel symbols prove the complete MMA/dma-buf/ION/IOMMU allocator;
+> the constructor DirectFB devmem plugin genuinely calls the MMA
+> init/alloc/map/unmap/free lifecycle. MMA still has no demonstrated VPU
+> contract: its target buffer tags, PA-versus-IOVA meaning, VDEC acceptance,
+> cache handoff, and global VPU isolation are unknown. It is therefore a
+> promising static lead, not permission to allocate or test. The CPU-only
+> 16x32 detiler now separately models storage/crop geometry, including an
+> 854x480 crop in an 864-wide tiled surface and independent tile vectors.
+> 32x16/32x32 remain unsupported until their target permutations are proved.
+> No TV, CMA, MMA, VDEC, OMX, mapping, callback, or firmware operation was
+> performed. See `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 7, 2026 — target dynamic-CMA callback is NDEC-only; it cannot grant
 > an independent VDEC allocation.** Static disassembly of the live
 > 2,300-byte `_VDEC_EX_AllocateCMAActionCallBack` in target `utpa2k.ko`

@@ -56,6 +56,121 @@ for the relevant type classes. This agrees with the prior target proof that
 NDEC records pre-existing physical ranges. It does not show who allocated
 them, establish a CPU mapping, or establish cache maintenance.
 
+## Physical-memory provider audit (static only, Dec. 7)
+
+The allocation question was deliberately re-opened upstream of NDEC. The
+reproducible command below inspects every extracted ELF in the stock and OAD
+trees as well as every ELF member of the local rootfs archive. It reports a
+branch relocation as a direct call and an `ABS32`/`GLOB_DAT` relocation as an
+address-table reference; it does not execute or load a target binary.
+
+```sh
+python3 scripts/inventory_cma_calls.py analysis/stock analysis/oad_deploy \
+    tvtree/tv_rootfs_20261203.tar.gz
+```
+
+The result contains no user executable or multimedia library that imports a
+direct branch to `MApi_CMA_Pool_Init`, `GetMem`, `PutMem`, or `Release`.
+`liblinux.so` and `libMsOS.so` *define* the four Utopia wrappers. The only
+other references are the four `R_ARM_ABS32` export-table entries in
+`utpa2k.ko`; their target callback has already been disassembled and does not
+call them. The stock/OAD copies are byte-identical within each wrapper pair.
+This establishes an important negative result: the local constructor corpus
+does not contain a demonstrated CMA-pool owner for a second VDEC session.
+It does not prove that no such client ever existed on another product.
+
+### CMA pool: exact reference contract and target boundary
+
+The closest public M7322 reference is Amazon T22 commit
+[`5254e59183c97588fce38cb64624997c0ec9bb47`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/tree/5254e59183c97588fce38cb64624997c0ec9bb47),
+Linux 4.9. Its dual GPL-2.0-only/BSD-3-Clause headers define the ABI in
+`kernel/mstar/t22/4.9/drivers/mstar2/include/mdrv_cma_pool_{io,st}.h`; the
+implementation is
+`kernel/mstar/t22/4.9/drivers/mstar2/drv/cma_pool/mdrv_cma_pool.c`. T31
+commit [`d0011b595354dbb8da1671b61d880a683a4d8873`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/tree/d0011b595354dbb8da1671b61d880a683a4d8873)
+contains a related 4.9 implementation, but it is not byte-identical and is
+not treated as a target ABI assertion. T1 commit
+[`30772ada19cadc785c896987c13c026a830b95f6`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6)
+supplies the older userspace `drvCMAPool.c` reference.
+
+The T22 driver creates `/dev/cmapool`, but `INIT` does **not** create a heap.
+It opens `/dev/ion`, resolves the supplied heap number through
+`ion_get_heap_dev(client, 1 << heap_id)`, and derives the MIU index, physical
+base, and size from that pre-existing heap's `cma_area`. Thus a heap ID is an
+ION heap bit index determined by platform boot configuration, not an
+application-created pool name. The public M7322 header labels 19 as a VDEC
+heap on that reference platform, but no target evidence authorises using 19
+or any other number here.
+
+For a valid heap and the same open-file owner, `ALLOC` requires an explicitly
+chosen offset and length, both aligned to 8 KiB. It reserves precisely that
+range with `dma_alloc_at_from_contiguous`; it is not an allocate-anywhere
+interface. The driver's allocation list records the process group leader PID;
+`FREE`, `RELEASE`, and file close release only that owner's ranges. The
+Utopia wrapper uses a 4-KiB requested alignment, but this is not sufficient:
+the driver independently rejects 4-KiB-only offsets or lengths under the
+8-KiB policy. The wrapper's optional `MAP_VMA` reserves a process VA range for
+the whole heap and maps allocated pages later; it also registers a PA-to-VA
+range with MPool. None of those operations grants permission to select a heap
+or makes a VDEC resource private.
+
+`CMA_FLAG_CACHED` chooses cached versus write-combined mappings in the
+reference driver. Its 4.9 allocation fast path explicitly does not flush the
+new allocation; no generic application-side flush sequence is thereby
+established. Consequently an allocation proposal must prove the target heap,
+the map attribute, producer/consumer cache direction, and close/release order
+before it can be tested. No `/dev/cmapool` open, ioctl, mapping, or probe was
+performed for this research.
+
+### MMA is a real target allocator, but not a proven VDEC allocator
+
+Unlike CMA-pool calls, the target kernel symbol table contains a complete
+MStar Memory Allocator (MMA): allocation, mapping, flush, dma-buf export,
+ION bridge, IOVA reservation, DT parsing, and TEE/MPU authorization. Target
+`utpa2k.ko` also contains the Utopia `MsOS_MMA_*` wrappers. The stock DirectFB
+system plugin `libdirectfb_devmem.so` has actual `R_ARM_JUMP_SLOT` calls to
+`MsOS_MMA_Init`, `Alloc`, `map`, `unmap`, `getinfo`, `free`, and `Exit`.
+This is a demonstrated constructor allocation/free cycle for graphics
+surfaces, not merely an imported symbol.
+
+The T22 MMA source is at
+`kernel/mstar/t22/4.9/drivers/mstar2/drv/mma/` (same dual license header in
+its UAPI). `MMA_IOC_ALLOC` takes a 16-byte **buffer tag**, length, security
+flag, and returns both an address and dma-buf FD. The allocator resolves the
+tag with `mma_of_get_buftag_info`, checks its maximum, derives an ION heap and
+flags, allocates ION, attaches/maps the dma-buf, then returns either a CMA PA
+or an IOVA depending on the tag's heap type. `MMA_IOC_QUERY_BUFTAG` and
+`GET_HEAPINFO` expose only configured tags. `MMA_IOC_FLUSH` calls
+`Chip_Flush_Cache_Range` for the supplied CPU VA range; it is a CPU cache
+operation, not a VDEC completion fence.
+
+The target has IOMMU and dma-buf kernel support, but no evidence identifies
+the VPU as an IOMMU client or proves that an MMA address returned for a
+graphics tag is meaningful to HVD/MVD. The active target VDEC CMA callback
+uses NDEC records and has no `MsOS_MMA_*` call. The target's MMA buffer-tag
+table, a valid VDEC-specific tag, its heap/MIU type, and VDEC acceptance of
+the returned address are all still unknown. Tags and heap IDs must therefore
+not be guessed or queried on hardware.
+
+### Provider and route decision table
+
+| Route | What is proven locally | Missing target proof / result |
+|---|---|---|
+| A — CMA pool | Utopia wrapper ABI; public T22 driver ownership, 8-KiB range contract, and release model | Target heap ID, heap availability, safe mapping/cache rules, a constructor caller, and VDEC coexistence. Rejected for testing. |
+| B — MMA | Target kernel allocator and dma-buf support; DirectFB performs a real graphics allocation lifecycle | Target tag table and VDEC-specific tag; PA versus IOVA semantics for VPU; VDEC import/registration and isolation. Promising evidence, but not testable. |
+| C — resource manager | VMBX/constructor handoff exists | No documented service API granting an independent VDEC lease or private allocation. Not a route. |
+| D — generic Linux | Kernel dma-buf and ION primitives exist | No userspace heap contract or VPU DMA/IOMMU attachment contract. Not a route. |
+| E — existing decoder service | OMX/VDP own a stock global VDEC path | No safe independent session/export/release ABI; shared HVD/MVD/VPU objects remain a hard block. Not a route. |
+
+MPool, MIOMAP, and the six recovered MMap entries remain mapping or
+reservation mechanisms, not allocators. They cannot convert an application
+range into an owned VDEC resource. The minimum memory size for a standalone
+decoder likewise remains unknown: the public API can query frame-buffer use,
+but no target-safe call or target sizing formula has yet tied that result to a
+private VPU instance. The required next static evidence is the target MMA
+buffer-tag configuration and a target VDEC path that accepts a fresh
+allocator-owned range without attaching to TVOS global state.
+
 ## Recovered 0x8d initialisation wire record (static proof, Dec. 7)
 
 Immediately before `MApi_VDEC_EX_Init`, target `MsVdecInit` clears a local

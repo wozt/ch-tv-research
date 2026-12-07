@@ -83,14 +83,18 @@ int pip_yuyv422_to_i420(const uint8_t *source, size_t source_bytes,
  * tile-row stride is tile_pitch * 32 bytes. This is CPU-only: callers must
  * already own and coherently map both source ranges.
  */
-int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
-                                    size_t source_luma_bytes,
-                                    const uint8_t *source_chroma,
-                                    size_t source_chroma_bytes,
-                                    unsigned width, unsigned height,
-                                    unsigned tile_pitch,
-                                    uint8_t *destination,
-                                    size_t destination_bytes)
+int pip_detile_yuv420_16x32_crop_to_i420(const uint8_t *source_luma,
+                                         size_t source_luma_bytes,
+                                         const uint8_t *source_chroma,
+                                         size_t source_chroma_bytes,
+                                         unsigned storage_width,
+                                         unsigned storage_height,
+                                         unsigned tile_pitch,
+                                         unsigned crop_x, unsigned crop_y,
+                                         unsigned visible_width,
+                                         unsigned visible_height,
+                                         uint8_t *destination,
+                                         size_t destination_bytes)
 {
     size_t tile_row_bytes;
     size_t luma_tile_rows;
@@ -101,24 +105,28 @@ int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
     size_t luma_size;
     uint8_t *destination_u;
     uint8_t *destination_v;
-    unsigned tile_y;
-    unsigned tile_x;
+    unsigned y;
 
-    if (!source_luma || !source_chroma || !destination || !width || !height ||
-        (width & 1U) || (height & 1U) || (width & 15U) || (tile_pitch & 15U) ||
-        tile_pitch < width || width > SIZE_MAX / height)
+    if (!source_luma || !source_chroma || !destination || !storage_width || !storage_height ||
+        !visible_width || !visible_height || (storage_width & 15U) ||
+        (storage_height & 1U) || (tile_pitch & 15U) || tile_pitch < storage_width ||
+        (crop_x & 1U) || (crop_y & 1U) || (visible_width & 1U) ||
+        (visible_height & 1U) || crop_x > storage_width || crop_y > storage_height ||
+        visible_width > storage_width - crop_x || visible_height > storage_height - crop_y ||
+        storage_width > SIZE_MAX / storage_height)
         return PIP_ERR_ARGUMENT;
     if (tile_pitch && ((size_t)tile_pitch * 32U) / 32U != tile_pitch)
         return PIP_ERR_ARGUMENT;
     tile_row_bytes = (size_t)tile_pitch * 32U;
-    luma_tile_rows = (size_t)height / 32U + (height % 32U != 0U);
-    chroma_tile_rows = (size_t)(height / 2U) / 32U + (height / 2U % 32U != 0U);
+    luma_tile_rows = (size_t)storage_height / 32U + (storage_height % 32U != 0U);
+    chroma_tile_rows = (size_t)(storage_height / 2U) / 32U +
+                       (storage_height / 2U % 32U != 0U);
     if (luma_tile_rows > SIZE_MAX / tile_row_bytes ||
         chroma_tile_rows > SIZE_MAX / tile_row_bytes)
         return PIP_ERR_ARGUMENT;
     source_luma_size = luma_tile_rows * tile_row_bytes;
     source_chroma_size = chroma_tile_rows * tile_row_bytes;
-    luma_size = (size_t)width * height;
+    luma_size = (size_t)visible_width * visible_height;
     if (luma_size > SIZE_MAX - luma_size / 2U)
         return PIP_ERR_ARGUMENT;
     destination_size = luma_size + luma_size / 2U;
@@ -130,42 +138,51 @@ int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
 
     destination_u = destination + luma_size;
     destination_v = destination_u + luma_size / 4U;
-    for (tile_y = 0; tile_y < height; tile_y += 32U) {
-        unsigned rows = height - tile_y < 32U ? height - tile_y : 32U;
-        const uint8_t *source_row = source_luma + (size_t)(tile_y / 32U) * tile_row_bytes;
+    for (y = 0; y < visible_height; ++y) {
+        const unsigned source_y = crop_y + y;
+        const uint8_t *source_row = source_luma +
+            (size_t)(source_y / 32U) * tile_row_bytes;
+        unsigned x;
 
-        for (tile_x = 0; tile_x < width; tile_x += 16U) {
-            const uint8_t *tile = source_row + (size_t)(tile_x / 16U) * 512U;
-            unsigned row;
-
-            for (row = 0; row < rows; ++row)
-                memcpy(destination + (size_t)(tile_y + row) * width + tile_x,
-                       tile + (size_t)row * 16U, 16U);
+        for (x = 0; x < visible_width; ++x) {
+            const unsigned source_x = crop_x + x;
+            const uint8_t *tile = source_row + (size_t)(source_x / 16U) * 512U;
+            destination[(size_t)y * visible_width + x] =
+                tile[(size_t)(source_y % 32U) * 16U + source_x % 16U];
         }
     }
-    for (tile_y = 0; tile_y < height / 2U; tile_y += 32U) {
-        unsigned rows = height / 2U - tile_y < 32U ? height / 2U - tile_y : 32U;
-        const uint8_t *source_row = source_chroma + (size_t)(tile_y / 32U) * tile_row_bytes;
+    for (y = 0; y < visible_height / 2U; ++y) {
+        const unsigned source_y = crop_y / 2U + y;
+        const uint8_t *source_row = source_chroma +
+            (size_t)(source_y / 32U) * tile_row_bytes;
+        unsigned x;
 
-        for (tile_x = 0; tile_x < width; tile_x += 16U) {
-            const uint8_t *tile = source_row + (size_t)(tile_x / 16U) * 512U;
-            unsigned row;
-
-            for (row = 0; row < rows; ++row) {
-                unsigned column;
-                size_t destination_offset =
-                    (size_t)(tile_y + row) * (width / 2U) + tile_x / 2U;
-
-                for (column = 0; column < 8U; ++column) {
-                    destination_u[destination_offset + column] =
-                        tile[(size_t)row * 16U + column * 2U];
-                    destination_v[destination_offset + column] =
-                        tile[(size_t)row * 16U + column * 2U + 1U];
-                }
-            }
+        for (x = 0; x < visible_width / 2U; ++x) {
+            const unsigned source_x = crop_x / 2U + x;
+            const uint8_t *tile = source_row + (size_t)(source_x / 8U) * 512U;
+            const size_t offset = (size_t)(source_y % 32U) * 16U +
+                                  (source_x % 8U) * 2U;
+            destination_u[(size_t)y * (visible_width / 2U) + x] = tile[offset];
+            destination_v[(size_t)y * (visible_width / 2U) + x] = tile[offset + 1U];
         }
     }
     return PIP_OK;
+}
+
+int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
+                                    size_t source_luma_bytes,
+                                    const uint8_t *source_chroma,
+                                    size_t source_chroma_bytes,
+                                    unsigned width, unsigned height,
+                                    unsigned tile_pitch,
+                                    uint8_t *destination,
+                                    size_t destination_bytes)
+{
+    return pip_detile_yuv420_16x32_crop_to_i420(source_luma, source_luma_bytes,
+                                                 source_chroma, source_chroma_bytes,
+                                                 width, height, tile_pitch, 0U, 0U,
+                                                 width, height, destination,
+                                                 destination_bytes);
 }
 
 static int detile_pattern_test(unsigned width, unsigned height)
@@ -230,6 +247,76 @@ exit:
     return result;
 }
 
+static int detile_crop_pattern_test(void)
+{
+    const unsigned storage_width = 864U;
+    const unsigned storage_height = 480U;
+    const unsigned crop_x = 2U;
+    const unsigned visible_width = 854U;
+    const size_t tile_row_bytes = (size_t)storage_width * 32U;
+    const size_t luma_bytes = ((size_t)storage_height + 31U) / 32U * tile_row_bytes;
+    const size_t chroma_bytes = ((size_t)storage_height / 2U + 31U) / 32U * tile_row_bytes;
+    const size_t luma_size = (size_t)visible_width * storage_height;
+    const size_t destination_bytes = luma_size + luma_size / 2U;
+    uint8_t *source_luma = calloc(1U, luma_bytes);
+    uint8_t *source_chroma = calloc(1U, chroma_bytes);
+    uint8_t *destination = calloc(1U, destination_bytes);
+    int result = PIP_ERR_STATE;
+    unsigned y;
+
+    if (!source_luma || !source_chroma || !destination)
+        goto exit;
+    for (y = 0; y < storage_height; ++y) {
+        unsigned x;
+        uint8_t *tile_row = source_luma + (size_t)(y / 32U) * tile_row_bytes;
+        for (x = 0; x < storage_width; ++x)
+            tile_row[(size_t)(x / 16U) * 512U + (size_t)(y % 32U) * 16U + x % 16U] =
+                (uint8_t)(x + y * 3U);
+    }
+    for (y = 0; y < storage_height / 2U; ++y) {
+        unsigned x;
+        uint8_t *tile_row = source_chroma + (size_t)(y / 32U) * tile_row_bytes;
+        for (x = 0; x < storage_width / 2U; ++x) {
+            const size_t offset = (size_t)(x / 8U) * 512U + (size_t)(y % 32U) * 16U +
+                                  (x % 8U) * 2U;
+            tile_row[offset] = (uint8_t)(0x40U + x + y * 5U);
+            tile_row[offset + 1U] = (uint8_t)(0x80U + x * 3U + y * 7U);
+        }
+    }
+    if (pip_detile_yuv420_16x32_crop_to_i420(source_luma, luma_bytes,
+                                              source_chroma, chroma_bytes,
+                                              storage_width, storage_height,
+                                              storage_width, crop_x, 0U,
+                                              visible_width, storage_height,
+                                              destination, destination_bytes) != PIP_OK)
+        goto exit;
+    for (y = 0; y < storage_height; ++y) {
+        unsigned x;
+        for (x = 0; x < visible_width; ++x) {
+            if (destination[(size_t)y * visible_width + x] !=
+                    (uint8_t)(crop_x + x + y * 3U))
+                goto exit;
+        }
+    }
+    for (y = 0; y < storage_height / 2U; ++y) {
+        unsigned x;
+        for (x = 0; x < visible_width / 2U; ++x) {
+            const size_t offset = luma_size + (size_t)y * (visible_width / 2U) + x;
+            const unsigned source_x = crop_x / 2U + x;
+            if (destination[offset] != (uint8_t)(0x40U + source_x + y * 5U) ||
+                destination[offset + luma_size / 4U] !=
+                    (uint8_t)(0x80U + source_x * 3U + y * 7U))
+                goto exit;
+        }
+    }
+    result = PIP_OK;
+exit:
+    free(destination);
+    free(source_chroma);
+    free(source_luma);
+    return result;
+}
+
 int pip_vdec_output_self_test(void)
 {
     static const uint8_t yuyv[16] = {
@@ -246,6 +333,15 @@ int pip_vdec_output_self_test(void)
     };
     uint8_t output[12];
     uint8_t guarded[13];
+    uint8_t tile_luma[512];
+    uint8_t tile_chroma[512];
+    uint8_t tile_i420[48];
+    static const uint8_t expected_tile_i420[48] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+        0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    };
 
     memset(output, 0, sizeof(output));
     if (pip_yuyv422_to_i420(yuyv, sizeof(yuyv), 4, 2, 8, output, sizeof(output)) != PIP_OK ||
@@ -272,10 +368,33 @@ int pip_vdec_output_self_test(void)
         pip_yuyv422_to_i420(yuyv, sizeof(yuyv), 4, 2, 8, (uint8_t *)yuyv + 1U,
                             sizeof(expected)) != PIP_ERR_ARGUMENT)
         return PIP_ERR_STATE;
-    if (detile_pattern_test(16, 2) != PIP_OK || detile_pattern_test(640, 360) != PIP_OK ||
+    memset(tile_luma, 0, sizeof(tile_luma));
+    memset(tile_chroma, 0, sizeof(tile_chroma));
+    memset(tile_i420, 0, sizeof(tile_i420));
+    memcpy(tile_luma, expected_tile_i420, 16U);
+    memcpy(tile_luma + 16U, expected_tile_i420 + 16U, 16U);
+    for (size_t column = 0; column < 8U; ++column) {
+        tile_chroma[column * 2U] = expected_tile_i420[32U + column];
+        tile_chroma[column * 2U + 1U] = expected_tile_i420[40U + column];
+    }
+    if (pip_detile_yuv420_16x32_to_i420(tile_luma, sizeof(tile_luma),
+                                         tile_chroma, sizeof(tile_chroma),
+                                         16U, 2U, 16U, tile_i420,
+                                         sizeof(tile_i420)) != PIP_OK ||
+        memcmp(tile_i420, expected_tile_i420, sizeof(tile_i420)) ||
+        detile_crop_pattern_test() != PIP_OK || detile_pattern_test(16, 2) != PIP_OK ||
+        detile_pattern_test(640, 360) != PIP_OK ||
         detile_pattern_test(1280, 720) != PIP_OK || detile_pattern_test(1920, 1080) != PIP_OK ||
         pip_detile_yuv420_16x32_to_i420(yuyv, sizeof(yuyv), yuyv, sizeof(yuyv), 18, 2, 18,
-                                         output, sizeof(output)) != PIP_ERR_ARGUMENT)
+                                         output, sizeof(output)) != PIP_ERR_ARGUMENT ||
+        pip_detile_yuv420_16x32_crop_to_i420(tile_luma, sizeof(tile_luma),
+                                              tile_chroma, sizeof(tile_chroma),
+                                              16U, 2U, 16U, 2U, 0U, 16U, 2U,
+                                              tile_i420, sizeof(tile_i420)) != PIP_ERR_ARGUMENT ||
+        pip_detile_yuv420_16x32_crop_to_i420(tile_luma, 1U, tile_chroma,
+                                              sizeof(tile_chroma), 16U, 2U, 16U,
+                                              0U, 0U, 16U, 2U, tile_i420,
+                                              sizeof(tile_i420)) != PIP_ERR_ARGUMENT)
         return PIP_ERR_STATE;
     return PIP_OK;
 }

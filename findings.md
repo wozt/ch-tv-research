@@ -3764,3 +3764,46 @@ local corpus. Therefore there is still no sanctioned VDEC frame export or
 `EGL_MST_image_native_buffer` contract. No TV, VDEC, CMA, mapping, IPC, or
 renderer callback operation was performed. Full evidence:
 `analysis/video_decoding/MIDDLEWARE.md`.
+
+## Dec 7 — physical-memory provider audit: CMA has no local owner; MMA is real but unqualified
+
+`scripts/inventory_cma_calls.py` was added as a read-only reproducible
+inventory. It scans ELF symbol tables and relocations in a directory or tar
+rootfs, classifying branch relocations separately from address-table
+references. Running it over `analysis/stock`, `analysis/oad_deploy`, and the
+local full rootfs found no direct user-mode call to
+`MApi_CMA_Pool_{Init,GetMem,PutMem,Release}`. The only definitions are the
+Utopia wrappers in `liblinux.so`/`libMsOS.so`; the only non-wrapper target
+references are four `R_ARM_ABS32` export slots in `utpa2k.ko`. The target
+dynamic-CMA callback was already shown not to call those slots. This rules out
+the available local constructor corpus as a reusable CMA-pool owner.
+
+The closest public M7322 T22 4.9 implementation confirms why that distinction
+matters. `CMA_POOL_IOC_INIT` resolves an already boot-created ION heap using
+`ion_get_heap_dev(client, 1 << heap_id)`. `ALLOC` requires a caller-selected,
+8-KiB-aligned heap offset and length and reserves it via
+`dma_alloc_at_from_contiguous`; it does not select a heap or find an arbitrary
+free range. Allocation ownership is tracked by process group-leader PID and
+is reclaimed through FREE, RELEASE, or fd close. The 4-KiB wrapper alignment
+does not override the driver's 8-KiB validation. No target heap ID, target
+heap configuration, or target CMA driver availability was assumed, and no
+device operation occurred.
+
+MMA is materially different. The target kernel has the MMA allocator, ION
+bridge, dma-buf exporter, cache flush, IOVA, DT buffer-tag parsing, and TEE
+authorization symbols; target Utopia exposes the matching `MsOS_MMA_*`
+wrappers. The stock DirectFB devmem plugin actually has JUMP_SLOT calls for
+the complete MMA lifecycle. The public T22 MMA source resolves a configured
+buffer tag to heap/MIU policy, allocates a dma-buf-backed ION object, and
+returns either a CMA PA or IOVA. It also exposes a CPU cache flush ioctl.
+That proves a graphics physical-memory path, not VPU interoperability: no
+target VDEC tag/table, address-space acceptance, cache handoff, or isolation
+from TVOS's global HVD/MVD/VPU objects is known. MMA remains static research
+only and must not be queried with invented tags.
+
+The application-owned 16x32 reference detiler was also strengthened without
+touching hardware: it now accepts separate storage, visible, and crop geometry
+and verifies an 854x480 crop in an 864-wide tiled surface. A manually supplied
+single-tile I420 vector supplements the existing generated coordinate tests.
+32x16 and 32x32 are still deliberately unsupported until target micro-kernel
+permutations are recovered. See `tools/pip/VDEC_CONTRACT.md`.
