@@ -173,6 +173,9 @@ int pip_frame_queue_self_test(void);
 int pip_vdec_start(const struct pip_config *config, const struct pip_h264_info *info);
 void pip_vdec_stop(void);
 
+/* Offline-only assertion of the recovered 0x8d VDEC init wire layout. */
+int pip_vdec_init_wire_self_test(void);
+
 int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *config);
 int pip_renderer_draw_wait(struct pip_renderer *renderer, unsigned seconds);
 int pip_renderer_egl_open(struct pip_renderer *renderer);

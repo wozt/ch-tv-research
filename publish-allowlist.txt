@@ -101,6 +101,7 @@ analysis/env/*.md
 analysis/research/*.md
 analysis/research/*.py
 analysis/research/*.c
+analysis/research/source_inventory/*.md
 analysis/research/probes/*.py
 analysis/research/probes/*.c
 analysis/research/probes/*.html

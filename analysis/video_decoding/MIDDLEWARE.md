@@ -160,3 +160,28 @@ Before a future VDEC or GPU-export proposal, static evidence must establish:
 Until all five are demonstrated, the only valid GPU input remains frames
 allocated and owned by this application. The existing raw-I420 renderer stays
 separate from stock VDEC output.
+
+## 7. Constructor/OMX/prototype comparison (static proof, Dec. 7)
+
+The two constructor paths share the VDEC API but do not share an allocation
+contract. The comparison below is chronological; a difference is not treated
+as the cause of the historical ES Reader timeout unless the target code proves
+that role.
+
+| Stage | VDP (`libvdplayer.so`) | OMX (`libOMX.MStar.so`) | Retired `vdecprobe` / `v2probe` | Consequence |
+|---|---|---|---|---|
+| Global setup | private media-session/VMBX transaction produces a validated `0x30e20` configuration and an internal record | `OMX_Init` enters `MS_OSAL_MmapInit`; no VMBX import is present | manually initialised libraries or performed an ABI-only audit | neither prototype supplied a constructor-owned resource chain |
+| Stream | obtains a stream as part of constructor state | `MsVdecOpenInteral` calls `GetFreeStream`, with retry/exit logic | historical probe called `GetFreeStream` directly | stream reservation is global state, not capability discovery |
+| Memory source | VDP consumes a record installed at context `+0x324`; upstream producer remains private | `MsVdecInit` looks up existing MMap IDs and registers ranges | fixed carve-out addresses and dynamic MPool mappings | the latter fabricated neither allocation ownership nor registration authority |
+| Pre-init controls | system and private wrapper presets precede init | legacy EX controls are translated into V2 controls, including dynamic-CMA and buffer-info registration | guessed control values and structures | OpenMAX proves an order, but its reservations remain stock-owned |
+| Init record | constructor converts framework VA fields to PA and fills the 0x8d wire record | builds the same-sized 0x8d wire record from its prepared state | hand-filled SDK structure with stock addresses | the wire shape alone does not grant valid address ownership |
+| Task startup | enters VDEC through global driver contexts | calls `MApi_VDEC_EX_Init`, then post-init controls, ES-buffer malloc, and Play | reached VPU task startup and timed out | target timeout occurs late, after firmware/shared-control work |
+| Input | constructor-specific producer | normally writes VDEC-provided ES storage, then queues/fires | copied bytes into an arbitrary carved-out alias | a CPU pointer is not automatically VDEC ES ownership |
+| Output/release | stock presentation remains private | preserves descriptor tokens, and releases through `MsVdecFree` | acquired/released manually without a demonstrated matching owner | application code needs an owned stream and exact-once tokens |
+| Teardown | private lifecycle | release residual frames, `Exit`, and possible secure cleanup | attempted release/exit against guessed stream state | close may alter global VPU state and is not a harmless rollback |
+
+The former `ES Reader Check timeout` is therefore narrowed to a missing
+pre-task contract: valid allocation ownership, registered ranges, full
+pre-init controls, shared global context coexistence, and cache protocol were
+all absent or unproven in the old path. The timeout itself is still not proof
+that any single missing item caused the failure.

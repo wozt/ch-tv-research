@@ -1,5 +1,25 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — OpenMAX VDEC contract advanced; active VDEC remains
+> prohibited.** Static target analysis proves that the legacy EX preset API
+> used by `libOMX.MStar.so` is translated to the direct V2 enum in
+> `utpa2k.ko`: legacy `0x2319` is `SET_BUFFER_INFO` and maps to V2 `0x231a`,
+> while direct V2 `0x2318/0x2319` mean `PRESET_STC/CAL_FRAMERATE`.
+> `MsVdecInit` registers existing MMap ranges through those buffer-info
+> records before passing an exactly `0x8d` packed init wire record to VDEC.
+> No per-instance allocation occurs in that observed path. A passive,
+> compile-checked C representation now asserts the recovered wire layout
+> offline only. On output, `MsVdecGet` retains VDEC token words in a private
+> `0x278` record; `MsVdecFree` is the sole direct `ReleaseFrame` caller and
+> restores those tokens before release. OMX also contains a CPU-copy/detile
+> output branch, but its format selector, mapping provenance, cache ordering,
+> normal callback timing, and independent allocation ownership are not yet
+> proven. The retired probe used fixed carve-outs and lacked both constructor
+> resource ownership and the demonstrated registration path. No TV, VDEC,
+> OMX, CMA, MMap, mapping, callback, or firmware operation was performed.
+> See `analysis/video_decoding/OMX_IL.md`, `MIDDLEWARE.md`, and
+> `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 6, 2026 — the MStar OMX core is a global-VDEC client, not a safe
 > headless wrapper.** The stock-matched `libOMX.MStar.so` (SHA-256
 > `ab58adf6f2dcb2013c31bffbc921e5b13707b9a814c19f20f73977374c40e675`)
@@ -72,9 +92,11 @@
 > (0x291b). A separate process can therefore attach to existing decoder driver
 > state owned by TVOS; locally allocated buffers would not make that state
 > application-private. This is a new hard gate against calling VDEC
-> initialisation while stock services are active. Target control dispatch and
-> the exact M7322 T31 header correlate `0x2318` with `PRESET_STC` and `0x2319`
-> with `CAL_FRAMERATE`, but neither control nor its parameters may be replayed.
+> initialisation while stock services are active. Direct V2 control dispatch
+> and the exact M7322 T31 header correlate `0x2318` with `PRESET_STC` and
+> `0x2319` with `CAL_FRAMERATE`; a later target trace proves that the legacy
+> EX wrapper used by OMX/VDP translates its own `0x2318/0x2319` values to V2
+> `0x2319/0x231a`. Neither API variant nor its parameters may be replayed.
 > The target VPU path performs firmware/CPU/task setup before the ES-reader
 > readiness poll, so the former timeout remains a late symptom rather than an
 > allocation-only diagnosis. No VDEC, CMA, mapping, callback, or TV action was
@@ -165,8 +187,10 @@
 > Static reconstruction of the stock `libvdplayer.so` H.264 constructor now
 > shows the missing pre-`MApi_VDEC_EX_Init` transaction: it obtains a stream,
 > conditionally applies system preset `0x2202`, applies two private preset
-> wrappers (`0x300` -> raw preset `0x2318`; `0x301` -> raw preset `0x2319`
-> only when an auxiliary framework record is present), sets control `20`,
+> wrappers (`0x300` -> legacy raw preset `0x2318`, now identified as
+> `CAL_FRAMERATE`; `0x301` -> legacy raw preset `0x2319`, now identified as
+> `SET_BUFFER_INFO`, only when an auxiliary framework record is present), sets
+> control `20`,
 > then builds the 0x8d-byte init record from framework-owned virtual buffers
 > through `MsOS_VA2PA`. The old raw-carve-out probes did not demonstrate any
 > of that allocation ownership or preset state. Separately, target
@@ -175,7 +199,7 @@
 > (`E_VDEC_EX_EVENT_DEC_CMA_ACTION`); that callback services HVD/MVD
 > allocation/release requests through the NDEC allocator, rather than being a
 > user-space `/dev/cmapool` loop. The condition which enables it, the exact
-> semantics of raw presets `0x2318/0x2319` in this firmware variant, the
+> semantics and parameter layouts of the legacy raw presets `0x2318/0x2319`, the
 > independent allocation provider, and its cache/shared-control lifecycle are
 > not yet proven. Therefore no hardware procedure is submitted and no ES
 > Reader/VDEC test was run.

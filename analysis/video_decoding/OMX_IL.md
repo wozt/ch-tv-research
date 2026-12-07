@@ -152,7 +152,7 @@ it does not encapsulate a self-contained allocation contract.
 | `OMX_Init` (`0x44c3ab84`) | calls `MS_OSAL_MmapInit`, then initialises core mutex/refcount/INI state | even core initialisation is not a harmless enumeration call |
 | `MsVdecOpenInteral` (`0x44c412c0`) | checks MMap information and calls `MApi_VDEC_EX_GetFreeStream` | acquiring a component reserves global VDEC stream state |
 | Open retry | on an initial failure, obtains controls, executes a private cleanup, calls `MApi_VDEC_EX_Exit`, then retries `GetFreeStream` | an exploratory open can reach global teardown |
-| `MsVdecInit` (`0x44c43cbc`) | creates an `0x8d` init record, applies VDEC presets including `0x230f`, `0x230b`, `0x230d`, `0x230c`, `0x230a`, and conditionally programs `0x2319` from MMap IDs; then calls `MApi_VDEC_EX_Init` and `Play` | MMap and VDEC global configuration are preconditions, not optional integration details |
+| `MsVdecInit` (`0x44c43cbc`) | creates an `0x8d` init record, applies legacy EX presets including `0x230f`, `0x230b`, `0x230d`, `0x230c`, `0x230a`, and conditionally programs legacy `0x2319` from MMap IDs; then calls `MApi_VDEC_EX_Init` and `Play` | the target wrapper translates legacy `0x2319` to V2 `0x231a` (`SET_BUFFER_INFO`); MMap and global VDEC configuration are preconditions, not optional integration details |
 | `MsVdecDecode` (`0x44c52618`) | normally copies compressed input into VDEC-owned ES storage, pushes the decode queue, and fires decode; another branch obtains a physical address from an application buffer | ordinary arbitrary user memory is not demonstrated as a valid zero-copy input buffer |
 | `MsVdecGet` (`0x44c4b01c`) | calls `MApi_VDEC_EX_GetNextDispFrame` and copies a target display descriptor into a private `0x278` record; fields include frame addresses, dimensions, and format/metadata | this is an internal frame descriptor, not a demonstrated application YUV mapping |
 | `MsVdecClose` (`0x44c4a364`) | calls `MApi_VDEC_EX_Exit`, frees private state, and can invoke OP-TEE/SVP cleanup branches | `OMX_FreeHandle` is not safe to test beside TVOS without isolation proof |
@@ -167,11 +167,73 @@ cache and address conversion are part of the stock contract, but static
 analysis has not recovered an independent client-side cache sequence or a safe
 CPU mapping for the output descriptor.
 
-`MsVdecGet` itself does not call `ReleaseFrame`; the core imports that API and
-the later private worker/release path has not yet been completely typed. A
-future implementation must retain the original decoder token and prove an
-exactly-once release after every CPU/GPU consumer. It must not infer a release
-token from the copied `0x278` metadata.
+## 5.1 Recovered preset and MMap contract
+
+The legacy API arguments in `MsVdecInit` are translated by
+`utpa2k.ko:FUN_0030a990` before reaching the direct V2 dispatcher. This
+resolves a prior documentation error: legacy `0x2319` is
+`SET_BUFFER_INFO`, mapped to V2 `0x231a`; it is not V2 `CAL_FRAMERATE`.
+The direct V2 values `0x2318` and `0x2319` remain `PRESET_STC` and
+`CAL_FRAMERATE`, respectively. The other observed legacy-to-V2 translations
+are `0x230b -> 0x230c` (MFCodec), `0x230c -> 0x230d` (VDEC feature),
+`0x230d -> 0x230e` (dynamic CMA), and `0x230f -> 0x2310` (display path).
+
+For `SET_BUFFER_INFO`, OMX passes 16-byte records containing a type, base,
+size, and zero configuration word. They originate in `MS_OSAL_MmapGetInfo`
+for IDs `0x17`, `0x18`, `0x13`, `0x20`, `0x14`, and `0x24`; observed type
+values are `0x101`, `0x102`, `1`, `3`, `2`, and `0x201`. This is a static
+MMap lookup and range registration path. No `PT_MMAP_GetBuffer` call is
+observed in `MsVdecInit`, no allocator call is observed in this path, and no
+VMBX import is present in the OMX core. This proves neither that the MMap
+reservations are application-owned nor that OMX is isolated from the existing
+global VPU state.
+
+## 5.2 Recovered output and release path
+
+The output worker calls a codec-specific function through context slot
+`+0x41c`. For H.264, that function calls `MS_GetNewFrame`, which allocates a
+private `0x278` record and fills it through `MsVdecGet`. `MsVdecGet` calls
+`MApi_VDEC_EX_GetNextDispFrame`; it retains the two tail token words copied
+from the packed VDEC descriptor at offsets `+34` (`private_data`) and `+38`
+(`queue_index`) in each `0x60`-byte subrecord, at offsets `+0x58/+0x5c` of
+the first subrecord.
+
+`MS_GenerateOutputData` then has two demonstrated output modes:
+
+| Mode selector | Output behaviour | Ownership result |
+|---|---|---|
+| zero | requires at least `0x278` bytes and copies the private record itself | the client sees opaque metadata, not a CPU YUV image |
+| non-zero | requires mode `2` and an output buffer whose length exactly equals the calculated frame size; invokes YUYV-to-YUV420 conversion or `MS_OSAL_DetileYUV420` | a CPU-copy output route exists structurally, but plane layout, mapping provenance, cache ordering, and frame-format selector remain untyped |
+
+The only direct call to `MApi_VDEC_EX_ReleaseFrame` in this core is
+`MsVdecFree` (`0x44c4d534`). It locks the stream, iterates the retained frame
+count at record `+0xc8`, restores each descriptor's two token words from
+`record + index * 0x60 + 0x58/+0x5c`, and invokes `ReleaseFrame`. Codec
+cleanup wrappers, including the H.264 path at `0x44c66d4c`, then free the
+`0x278` record. H.264 component deinitialisation calls this wrapper for a
+pending record at context `+0x338` before `MsVdecClose`.
+
+This establishes the VDEC release caller and token preservation, but not the
+entire successful `FillBufferDone` callback path: the final callback table
+slot and its normal client-return timing remain to be typed. The record must
+therefore stay private to an independently owned stream until every release
+path (success, flush, error, and destruction) is proven exactly once.
+
+## 5.3 Address conversion and cache evidence
+
+`MsVdecDecode` obtains decoder-provided ES addresses, converts those physical
+addresses through `MsVdecPA2VA`/`MsOS_PA2KSEG1`, copies compressed bytes, then
+pushes/fires the decoder queue. Its alternate path asks
+`MS_OSAL_GetPhyAddrFromMemory` for the caller buffer; this is not a general
+user-pointer-to-DMA authorization. The core also imports `MsOS_VA2PA`, MPool
+mapping/unmapping, `MsOS_MPool_Dcache_Flush`, and `MsOS_FlushMemory`.
+
+The directly recovered VDEC wrappers are only `MsVdecVA2PA` -> `MsOS_VA2PA`
+and `MsVdecPA2VA` -> `MsOS_PA2KSEG1`. The identified MPool D-cache wrapper is
+used by internal detile support, but this pass did not establish its direction,
+range, or the complete sequence around the CPU-copy mode. Consequently no
+cache operation, physical address conversion, or mapping sequence may be
+reused by `tools/pip`.
 
 ## 6. Headless output verdict
 
@@ -187,12 +249,14 @@ compressed client bytes -> stock ES buffer / registered physical input
 
 Neither a `NativeWindow` nor `OMXVideoRenderer` is required by the recovered
 core functions above, but excluding them does not remove VDEC/MMap/global-SHM
-coupling. More importantly, no evidence establishes any of these required
-properties:
+coupling. The recovered CPU-copy branch means a CPU output mode is no longer
+explicitly excluded; it remains unsafe to use. No evidence establishes any of
+these required properties:
 
 1. an independently owned MMap/CMA/resource-record session accepted by VDEC;
-2. an output `pBuffer` layout that is I420/NV12 and CPU mapped to our process;
-3. plane strides, offsets, colorimetry, cache invalidate/flush rules, or a
+2. the exact selector/format semantics for the CPU-copy output buffer;
+3. plane strides, offsets, colorimetry, mapping provenance, cache
+   invalidate/flush rules, or a
    fence;
 4. the callback-to-`ReleaseFrame` token relationship and exact-once lifetime;
 5. coexistence of a second component with stock TVOS VDEC contexts.
@@ -231,7 +295,8 @@ remain local and are not published.
 
 Before a hardware proposal can be submitted, static work must demonstrate:
 
-1. the full `MsVdecGet` consumer and exact `ReleaseFrame` call site/token;
+1. the final successful `FillBufferDone` consumer and exact-once release timing
+   (the direct `ReleaseFrame` call site and token tail are now recovered);
 2. exact port definitions and all vendor extension layouts for AVC output;
 3. the constructor-equivalent independent MMap/CMA/resource-record owner;
 4. CPU/VPU mapping plus cache and fence ordering for a copied YUV frame;

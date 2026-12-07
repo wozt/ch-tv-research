@@ -1238,9 +1238,11 @@ before the constructor invokes `MApi_VDEC_EX_Init`:
    branch calls `MApi_VDEC_EX_PreSetControl(stream, 0x2318, ...)`. Its second
    branch calls raw preset `0x2319` only when two fields in the framework
    allocation record are non-zero, with a local structure whose first word is
-   `0x201`. Public headers place known preset controls at `0x2300+`, but
-   conditional Utopia header variants change later enum numbering. The exact
-   names of `0x2318` and `0x2319` on this target are therefore unresolved.
+   `0x201`. Later target tracing recovered the wrapper mapper: these are
+   **legacy EX** values `CAL_FRAMERATE` and `SET_BUFFER_INFO`, translated to
+   direct V2 `0x2319` and `0x231a`. Direct V2 `0x2318` is instead
+   `PRESET_STC`. The target parameter structures and lifetime remain
+   incomplete, so no value may be replayed.
 4. `MApi_VDEC_EX_SetControl(stream, 20, ...)` precedes init.
 5. The call site clears 0x8d bytes and constructs the init record. Firmware
    and code addresses both come from one framework VA/size pair; frame,
@@ -1269,8 +1271,8 @@ may substitute arbitrary `MApi_CMA_Pool_*` calls.
 The remaining, test-blocking gaps are precise: identify the configuration
 that enables this V2 callback branch; recover the owner that creates the
 constructor's CPU/VPU shared records; prove its pool/heap choice, CPU mapping,
-cache hand-off, and HVD/MVD release order; and map raw presets `0x2318` and
-`0x2319` against the target's actual Utopia public-header variant. Only then
+cache hand-off, and HVD/MVD release order; and recover the parameter layouts
+and lifecycle for legacy presets `0x2318` and `0x2319`. Only then
 can an allocate/init/release-only hardware procedure be proposed. No VDEC,
 CMA, mapping, or TV test was performed during this analysis.
 

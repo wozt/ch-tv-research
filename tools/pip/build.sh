@@ -16,6 +16,7 @@ cd "$ROOT/tools/dfbtest"
   "$ROOT/tools/pip/video_parser.c" \
   "$ROOT/tools/pip/frame_queue.c" \
   "$ROOT/tools/pip/vdec_backend.c" \
+  "$ROOT/tools/pip/vdec_init_wire.c" \
   "$ROOT/tools/pip/renderer_dfb.c" \
   "$ROOT/tools/pip/renderer_egl.c" \
   "$ROOT/tools/pip/gpu_test.c" \

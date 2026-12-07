@@ -7,6 +7,36 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — OpenMAX legacy presets, init wire, and output ownership narrowed
+
+Target static analysis recovered the missing enum translation layer. The
+legacy `MApi_VDEC_EX_PreSetControl` wrapper calls `utpa2k.ko:FUN_0030a990`
+before the V2 dispatcher. Thus OpenMAX legacy `0x230b/0x230c/0x230d/0x230f`
+become V2 `0x230c/0x230d/0x230e/0x2310`, and legacy `0x2319`
+(`SET_BUFFER_INFO`) becomes V2 `0x231a`. Direct V2 `0x2318` and `0x2319` are
+instead `PRESET_STC` and `CAL_FRAMERATE`. This corrects the former assumption
+that the raw numbers passed by OMX had direct-V2 meanings.
+
+`MsVdecInit` first passes legacy controls for force-8-bit, MFCodec, VDEC
+feature, dynamic CMA, and display path, then looks up MMap IDs `0x17`,
+`0x18`, `0x13`, `0x20`, `0x14`, and `0x24`. It supplies 16-byte buffer-info
+records `{type, base, size, config}` through legacy `0x2319`. Target V2/NDEC
+code registers these as existing ranges; this path contains no demonstrated
+per-instance allocation, mapping, or ownership grant. Immediately before
+`MApi_VDEC_EX_Init`, OMX copies an exactly `0x8d` packed init record. Its
+field order matches legacy `VDEC_EX_InitParam` semantics, and a new passive
+`tools/pip/vdec_init_wire.h` checks all demonstrated offsets offline.
+
+Output reconstruction also advanced. `MS_GetNewFrame` owns a `0x278` record;
+its stored VDEC frame entries retain `private_data` and `queue_index` at
+subrecord offsets `+0x58/+0x5c`. `MsVdecFree` is the only direct
+`MApi_VDEC_EX_ReleaseFrame` caller and uses those exact token words before
+freeing the record. OMX has both an opaque-record output mode and a checked
+CPU-copy/detile mode. The latter is not yet usable: its format selector,
+buffer mapping provenance, cache protocol, normal `FillBufferDone` timing,
+and independent allocator ownership are still missing. No TV, OMX, VDEC,
+CMA, mapping, or firmware action was performed.
+
 ## MStar OMX core is not an independent headless VDEC path (2026-12-06)
 
 Static analysis of the stock-matched `libOMX.MStar.so` shows a 42-component
@@ -3379,8 +3409,10 @@ issues system preset `0x2202`, invokes internal wrapper selectors `0x300` and
 `0x301`, then applies `SetControl(20, ...)`. The wrapper resolves `0x300` to
 raw preset `0x2318`; it resolves `0x301` to raw preset `0x2319` only when an
 auxiliary framework record is present. The actual target meaning of the two
-later raw values remains unknown because public Utopia header variants alter
-the enum sequence, so neither may be replayed as a guessed command.
+later raw values is now identified as **legacy** `CAL_FRAMERATE` (`0x2318`)
+and `SET_BUFFER_INFO` (`0x2319`), translated to V2 `0x2319` and `0x231a`.
+Their target parameter layouts and lifecycle remain incomplete, so neither
+may be replayed.
 
 The same call site clears a 0x8d-byte init record and fills it with
 `MsOS_VA2PA` results from framework-owned VA/size pairs: firmware/code share
@@ -3581,13 +3613,14 @@ confirms the query/create/zero-on-create model but does not make the target
 layouts portable. This is now an explicit hard gate: no active VDEC call may
 be proposed until target-safe isolation and ownership are proven.
 
-The exact M7322 T31 header `apiVDEC_EX_v2.h` labels control `0x2318` as
+The exact M7322 T31 header `apiVDEC_EX_v2.h` labels **direct V2** control `0x2318` as
 `E_VDEC_EX_V2_USER_CMD_PRESET_STC` and `0x2319` as
 `E_VDEC_EX_V2_USER_CMD_CAL_FRAMERATE`. Separate target branches in
-`MApi_VDEC_EX_V2_PreSetControl` correlate with both values, and the stock
-constructor calls them. This establishes names only: target parameter
-structures, predicates, effects, and lifecycle are still unproven, so neither
-control may be replayed.
+`MApi_VDEC_EX_V2_PreSetControl` correlate with both values. Later target
+analysis established that stock constructors calling legacy EX use translated
+values instead; it does not make either direct V2 control callable. Target
+parameter structures, predicates, effects, and lifecycle remain incomplete,
+so neither control may be replayed.
 
 The target task creator reaches the existing ES-reader readiness check only
 after VPU firmware/configuration, CPU setting, command submission, and shared

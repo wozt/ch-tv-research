@@ -177,7 +177,7 @@ maintenance, acknowledgement, and destroy sequence remain unrecovered.
 | A. `MstPlayer` + native window | Private input/player methods and a Stagefright-style OMX path | No independent OMX resource session or decoded-frame release contract | Reject for active testing |
 | B. MMSDK + `OMXVideoRenderer` | Exact callback storage, detiler descriptor, and stock display dependencies | Caller cannot prove buffer, fence, cache, or teardown ownership; path can touch XC/MVOP | Reject for active testing |
 | C. Direct VDEC | Global SHM/VPU/VDP prerequisites and VMBX handoff have been traced | Independent VDEC/VMBX allocation, cache, lifetime, and frame-release contract absent | Reject for active testing |
-| D. Vendor OMX plugin | The exact plugin/core bridge, 42 built-in components, VDEC stream acquisition/init/frame retrieval/exit, and output-port queue are recovered | No independent VDEC session, CPU YUV layout/mapping, cache/fence protocol, callback-to-`ReleaseFrame` token, or coexistence proof | Reject for active testing |
+| D. Vendor OMX plugin | The exact plugin/core bridge, 42 built-in components, VDEC stream acquisition/init/frame retrieval/exit, output-port queue, retained release-token tail, and a CPU-copy/detile branch are recovered | No independent VDEC session, output format selector/layout, mapping provenance, cache/fence protocol, normal callback timing, or coexistence proof | Reject for active testing |
 
 The next permitted work is static: recover the OMX private worker's complete
 frame-release call path, then connect it to the constructor-side allocation

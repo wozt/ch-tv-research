@@ -13,11 +13,66 @@ stored in its context at offset `+0x324`. Its observed path converts several
 virtual-address fields with `MsOS_VA2PA` before filling VDEC configuration.
 Observed field uses include bitstream VA/size at record `+0x30/+0x34`, firmware
 or code VA/size at `+0x38/+0x3c`, and frame VA/size at `+0x40/+0x44`.
-Target dispatch has branches for raw controls `0x2318` and `0x2319`. The
-matching M7322 T31 V2 header names those values `PRESET_STC` and
-`CAL_FRAMERATE`, respectively; the target's full parameter ABI, predicates,
-and side effects remain unproven. Neither control may be replayed by this
+The legacy `MApi_VDEC_EX_PreSetControl` wrapper does **not** pass every raw
+legacy enum value through unchanged. Target `utpa2k.ko` function
+`FUN_0030a990` translates the historical EX enum into the V2 enum before its
+`UtopiaIoctl` dispatch. Earlier notes incorrectly applied the direct V2 names
+to the legacy values used by OpenMAX and VDP. The distinction is now proven:
+legacy `0x2318` maps to V2 `0x2319` (`CAL_FRAMERATE`), while legacy `0x2319`
+maps to V2 `0x231a` (`SET_BUFFER_INFO`). Direct V2 `0x2318` is
+`PRESET_STC`. Neither API variant or parameter may be replayed by this
 project.
+
+## OpenMAX legacy-preset translation (static proof, Dec. 7)
+
+`libOMX.MStar.so` calls the **legacy** EX wrapper, not the V2 entry point.
+The target mapper and the two M7322 headers give the following exact mapping
+for every preset used in `MsVdecInit`.
+
+| Legacy value used by OMX | Target V2 value after mapper | Legacy name / observed argument | Target precondition and result |
+|---:|---:|---|---|
+| `0x230a` | `0x230a` | `FORCE_8_BITS`; scalar `1` on a conditional path | V2 dispatcher stores a pre-init byte. The condition selecting it is internal to OMX. |
+| `0x230b` | `0x230c` | `MFCODEC`; scalar `0` or `2` | V2 dispatcher accepts it only before init and stores configuration. |
+| `0x230c` | `0x230d` | `VDEC_FEATURE`; scalar `1` on a conditional path | Target dispatcher logs the V2 feature command and stores a pre-init word. |
+| `0x230d` | `0x230e` | `DYNAMIC_CMA`; scalar `1` | Pre-init dynamic-CMA enable. It is not a CMA allocation and does not identify a pool. |
+| `0x230f` | `0x2310` | `CONNECT_DISP_PATH`; address of an 8-byte zeroed local record | Pre-init display-path configuration. The target parameter structure is still not fully typed. |
+| `0x2319` | `0x231a` | `SET_BUFFER_INFO`; address of a 16-byte `{type, base, size, config}` record | V2 registers an existing range for NDEC/VDEC; it does not allocate or CPU-map it. |
+
+`MsVdecInit` obtains the latter records from `MS_OSAL_MmapGetInfo`, not from a
+per-instance allocator. Its observed IDs are `0x17`, `0x18`, `0x13`, `0x20`,
+`0x14`, and `0x24`; their public MMap names and ownership have not been
+recovered. Observed type values include `0x101`, `0x102`, `1`, `3`, `2`, and
+`0x201`. These numeric IDs must not be used by an application: the static
+lookup proves a stock reservation dependency, not an allocation right.
+
+The direct V2 dispatcher additionally calls NDEC range-registration helpers
+for the relevant type classes. This agrees with the prior target proof that
+NDEC records pre-existing physical ranges. It does not show who allocated
+them, establish a CPU mapping, or establish cache maintenance.
+
+## Recovered 0x8d initialisation wire record (static proof, Dec. 7)
+
+Immediately before `MApi_VDEC_EX_Init`, target `MsVdecInit` clears a local
+`0x8d` buffer and copies precisely the first `0x8d` bytes of its prepared
+parameter block into it. The field order matches the legacy M7322
+`VDEC_EX_InitParam` semantics, with an explicitly packed target wire layout:
+
+| Offset | Size | Demonstrated semantic field |
+|---:|---:|---|
+| `0x00` | 4 | version |
+| `0x04` | 4 | codec type |
+| `0x08` | `0x38` | firmware/code/frame/bitstream/driver-process/VLC address-size pairs, debug level, firmware source |
+| `0x40` | `0x37` | source mode, timestamp type, MJPEG scale, Annex-B flag, rate/base, eight width/height entries, count |
+| `0x77` | 5 | dynamic scaling and error/drop/repeat flags plus threshold |
+| `0x7c` | 8 | dynamic-scaling width and height |
+| `0x84` | 9 | horizontal/vertical frame-reduction modes and enable flag |
+
+`tools/pip/vdec_init_wire.h` is a passive, explicitly packed C representation
+with compile-time checks for every demonstrated sub-layout and offset.
+`tools/pip/vdec_init_wire.c` adds only a host offline test. It neither links a
+target library nor supplies any address. The public SDK header itself has a
+build-dependent packing macro, so its native host `sizeof` is not accepted as
+evidence for the target wire ABI.
 
 `libvdplayer.so` imports ordinary heap allocation but no direct CMA pool or MMA
 allocation API. It is a consumer, not demonstrated as the allocation owner.
@@ -281,9 +336,12 @@ state precede decoding. `MsVdecDecode` usually copies bitstream input into an
 internal ES buffer; an alternate path requests a physical address for an
 application input buffer. Neither path permits an arbitrary CPU allocation or
 an inferred physical address. `MsVdecGet` calls `GetNextDispFrame` and copies
-the result to a private 0x278-byte descriptor, but no safe output CPU mapping
-or callback-to-`ReleaseFrame` token is recovered. Therefore OMX cannot be
-used to bypass this contract or to perform a preliminary VDEC test.
+the result to a private 0x278-byte descriptor. OMX has a structurally proven
+CPU-copy/detile branch and its release helper preserves the two VDEC token
+words, but the output-format selector, mapping provenance, cache ordering,
+normal callback timing, and independent ownership are not established.
+Therefore OMX cannot be used to bypass this contract or to perform a
+preliminary VDEC test.
 
 See `analysis/video_decoding/OMX_IL.md` for the core, plugin, port, and
 lifecycle evidence.

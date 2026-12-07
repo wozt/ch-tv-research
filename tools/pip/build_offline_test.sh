@@ -13,5 +13,6 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
   "$ROOT/tools/pip/gpu_test_stubs.c" \
   "$ROOT/tools/pip/diagnostics.c" \
   "$ROOT/tools/pip/yuv_rgb.c" \
+  "$ROOT/tools/pip/vdec_init_wire.c" \
   ${LDFLAGS:-} -o "$OUT"
 echo "built $OUT"
