@@ -1,5 +1,22 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 6, 2026 — the MStar OMX core is a global-VDEC client, not a safe
+> headless wrapper.** The stock-matched `libOMX.MStar.so` (SHA-256
+> `ab58adf6f2dcb2013c31bffbc921e5b13707b9a814c19f20f73977374c40e675`)
+> statically contains a 42-component in-core registry including
+> `OMX.MS.AVC.Decoder`. Its Stagefright `MSOMXPlugin` opens that core, resolves
+> `MS_OMX_Init/DeInit`, enumeration, handle, free, and role functions, then
+> calls initialization. The core itself directly enters MMap/VDEC: component
+> open calls `MApi_VDEC_EX_GetFreeStream`, init calls
+> `MApi_VDEC_EX_Init`, frame retrieval calls `GetNextDispFrame`, and close
+> calls `MApi_VDEC_EX_Exit`. It also imports MMap mapping and cache functions.
+> A headless output port exists structurally, but neither application-owned
+> YUV planes, CPU mapping, cache/fence rules, nor a callback-to-`ReleaseFrame`
+> token is proven. Consequently OMX is not authorised for an active TV test.
+> An offline-only ownership/lifecycle mock now covers the demonstrated IL
+> callback model; it cannot load a target DSO. No TV, OMX, VDEC, CMA, mapping,
+> or callback operation was performed. See `analysis/video_decoding/OMX_IL.md`.
+
 > **Dec 6, 2026 — stock OMX renderer boundary recovered; no active route is
 > safe.** `libstagefrighthw.so` was recovered and hash-matched to the stock
 > MSLIB image, but it is an OMX plugin, not `OMXVideoRenderer`; the renderer is implemented by

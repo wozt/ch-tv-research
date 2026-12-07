@@ -18,6 +18,9 @@ from typing import Iterable
 
 
 _DYNAMIC_RE = re.compile(r"\((NEEDED|RPATH|RUNPATH)\).*?\[(.*?)\]")
+_SYMBOL_ROW_RE = re.compile(
+    r"^\s*\d+:\s+[0-9A-Fa-f]+\s+\d+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*\S)\s*$"
+)
 
 
 def parse_dynamic(text: str) -> dict[str, list[str]]:
@@ -41,6 +44,19 @@ def demangle_symbols(path: Path) -> list[str]:
     return demangled.splitlines()
 
 
+def symbol_identity(row: str) -> str | None:
+    """Return the demangled symbol name without readelf's volatile columns.
+
+    `readelf -WsW` prefixes every symbol with an index, virtual address, and
+    section metadata.  Those fields differ between otherwise ABI-identical
+    libraries, so they must not be used when comparing exported/imported
+    names.  The remaining text is deliberately retained verbatim: overloaded
+    C++ signatures are part of the identity.
+    """
+    match = _SYMBOL_ROW_RE.match(row)
+    return match.group(1) if match else None
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -60,7 +76,7 @@ def print_inventory(path: Path, match: str | None) -> set[str]:
     selected = [line for line in symbols if match and match.lower() in line.lower()]
     for line in selected:
         print(f"SYMBOL {line.strip()}")
-    return set(selected)
+    return {identity for line in selected if (identity := symbol_identity(line))}
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -76,8 +92,8 @@ def main(argv: Iterable[str] | None = None) -> int:
         if not args.compare.is_file():
             parser.error(f"not a regular file: {args.compare}")
         right = print_inventory(args.compare, args.match)
-        for line in sorted(left & right):
-            print(f"COMMON {line.strip()}")
+        for identity in sorted(left & right):
+            print(f"COMMON {identity}")
     return 0
 
 

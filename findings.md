@@ -7,6 +7,22 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## MStar OMX core is not an independent headless VDEC path (2026-12-06)
+
+Static analysis of the stock-matched `libOMX.MStar.so` shows a 42-component
+in-core registry including `OMX.MS.AVC.Decoder`. `MSOMXPlugin` opens the core,
+resolves MStar OMX wrappers, and calls its initialization. The core directly
+uses target MMap/VDEC APIs: it gets a global VDEC stream, initialises VDEC,
+gets display frames, and exits VDEC during close. It imports the target MMap,
+address-conversion, and cache primitives as well.
+
+Its asynchronous output port makes a headless client structurally plausible,
+but it does not prove a client-owned I420/NV12 mapping, plane metadata,
+cache/fence synchronization, or an exact `ReleaseFrame` token. No target OMX
+call is safe while TVOS owns global decoder state. The offline-only
+`tools/omxprobe` mock tests callbacks and buffer ownership without loading any
+target binary. Details: `analysis/video_decoding/OMX_IL.md`.
+
 ## Stagefright / OMX renderer boundary (2026-12-06)
 
 Static-only analysis corrects the multimedia dependency map. The local

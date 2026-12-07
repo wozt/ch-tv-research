@@ -3,10 +3,12 @@
 > **Current safety update (2026-12-06):** This historical journal contains
 > earlier experiments and hypotheses. The current static result is stricter:
 > the VDP resource record is installed only after a private MMSDK/VMBX shared
-> configuration handoff, and the decoded-frame renderer callback ABI remains
-> unrecovered. Do not revive the local-engine, GStreamer, service, or direct
-> VDEC paths described below as a test procedure. The current evidence and
-> hard gates are in `MIDDLEWARE.md` and `tools/pip/VDEC_CONTRACT.md`.
+> configuration handoff, the decoded-frame renderer callback ABI remains
+> unrecovered, and the stock OMX core itself directly acquires, initializes,
+> retrieves frames from, and exits global VDEC state. Do not revive the
+> local-engine, GStreamer, service, OMX, or direct VDEC paths described below
+> as a test procedure. The current evidence and hard gates are in
+> `MIDDLEWARE.md`, `OMX_IL.md`, and `tools/pip/VDEC_CONTRACT.md`.
 
 Goal: hardware video decode (H.264/HEVC) on the CHiQ U43H7L, usable
 from our own code (custom rootfs / tools), like audhw does for MP3.

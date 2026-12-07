@@ -264,3 +264,26 @@ contexts; target allocator identity; target-safe pool or non-CMA route; full
 target structures; callback registration conditions; CPU/VPU cache
 synchronization; ES ownership; and exact frame release path.
 Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA call is safe.
+
+## OMX cross-check (static analysis, Dec. 6)
+
+The stock `libOMX.MStar.so` is an additional consumer of the same global VDEC
+contract, not an alternative allocation provider. Its `MsVdecOpenInteral`
+calls `MApi_VDEC_EX_GetFreeStream`; its initialisation creates a local
+`0x8d` VDEC record, applies private presets and MMap-dependent configuration,
+then calls `MApi_VDEC_EX_Init`. Its close routine calls `MApi_VDEC_EX_Exit`.
+It also imports `PT_MMAP_Initialize`, `PT_MMAP_GetBuffer`, MPool map/unmap,
+address conversion, and cache functions.
+
+This independently corroborates that the failed ES Reader prototype omitted
+more than an OMX wrapper: the required resource ownership and global VDEC
+state precede decoding. `MsVdecDecode` usually copies bitstream input into an
+internal ES buffer; an alternate path requests a physical address for an
+application input buffer. Neither path permits an arbitrary CPU allocation or
+an inferred physical address. `MsVdecGet` calls `GetNextDispFrame` and copies
+the result to a private 0x278-byte descriptor, but no safe output CPU mapping
+or callback-to-`ReleaseFrame` token is recovered. Therefore OMX cannot be
+used to bypass this contract or to perform a preliminary VDEC test.
+
+See `analysis/video_decoding/OMX_IL.md` for the core, plugin, port, and
+lifecycle evidence.

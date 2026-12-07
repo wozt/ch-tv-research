@@ -248,3 +248,21 @@ and exactly-once release semantics are unknown. Do not request texture mode,
 native buffers, or callback registration, and do not treat them as an
 `EGL_MST_image_native_buffer` export route. See
 `analysis/video_decoding/MIDDLEWARE.md`.
+
+## Stock OpenMAX is not a harmless headless decoder probe (2026-12-06)
+
+Do not call `OMX_Init`, `MS_OMX_Init`, component enumeration, `GetHandle`, or
+`FreeHandle` merely to inspect the stock MStar OMX implementation. Static
+target evidence shows that initialization enters MMap setup; opening a video
+component calls global `MApi_VDEC_EX_GetFreeStream`; initialization calls
+`MApi_VDEC_EX_Init`; and close calls `MApi_VDEC_EX_Exit`. An open retry can
+also reach an exit path before retrying stream acquisition.
+
+The core's output-port callbacks do not establish that the buffer is
+application-owned or CPU-mapped. Do not retain an output pointer, infer YUV
+planes, use an address as an EGL native buffer, or fabricate a release token.
+The private worker's complete `ReleaseFrame` relationship, cache/fence rules,
+and independent resource contract remain unproven. Use the offline
+`tools/omxprobe` lifecycle model for client ownership regression tests only;
+it must never be extended into a target library loader until all gates in
+`analysis/video_decoding/OMX_IL.md` are satisfied.

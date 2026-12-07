@@ -56,6 +56,10 @@ tools/pip/*.c
 tools/pip/*.h
 tools/pip/*.md
 tools/pip/*.sh
+tools/omxprobe/*.c
+tools/omxprobe/*.h
+tools/omxprobe/*.md
+tools/omxprobe/*.sh
 tools/pnlshim/*.c
 tools/pnlshim/*.sh
 tools/secprobe/*.c
