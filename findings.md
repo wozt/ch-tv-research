@@ -7,6 +7,68 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — Target MMA tags recovered; IOVA/VPU bridge remains unproven
+
+The locally retained stock `dtb` partition was inspected read-only and
+decompiled with `dtc`. Its complete `buf_tag` table has twelve exact string
+tags: `vdec_fb`, `vdec_es`, `xc_main`, `mali_gop_dma`, `mali_gop`,
+`xc_frc_pq`, `xc_frc_l`, `img_frame`, `jpd_write`, `directfb_frame0`,
+`directfb_frame1`, and `xc_hdr`. The two VDEC tags are `heaptype = 0`,
+`miu = 0`, with maxima of 236 MiB and 16 MiB. All target tag properties and
+limits are recorded in `tools/pip/VDEC_CONTRACT.md`; the DTB itself remains
+local and unpublished.
+
+The target table closely matches Amazon T22 M7322
+`m7322_Haier_holly.main_dts` at commit
+`5254e59183c97588fce38cb64624997c0ec9bb47`; the only observed table
+difference is `directfb_frame0` (target 200 MiB, reference 18 MiB). The public
+MMA source defines type 0 as IOMMU and creates a system-ION dma-buf followed
+by a TEE IOVA mapping. The target kernel has the matching MMA, ION, dma-buf,
+TEE-map, and IOVA symbols, which supports the family comparison but does not
+prove a byte-identical driver.
+
+This changes the safety decision. A target `vdec_fb`/`vdec_es` allocation must
+be treated as an IOVA candidate, not a physical or MIU-bus address. Target
+HVD/MVD/VPU code still exposes PA/MIU conversion and address-programming
+helpers, but no VPU IOMMU-client binding, dma-buf attachment, or IOVA import
+path was found. The DT also contains no IOMMU-client, ION-heap, CMA-pool, or
+heap-19 declaration, and its boot arguments contain no `CMA<n>` reservation.
+Public T22 examples placing VDEC1 on heap 19 are different product DTS files,
+not M7322 target evidence. That absence does not disprove a runtime facility,
+but it is insufficient to identify a legal CMA heap or VPU address translation.
+No MMA/CMA/VDEC allocation, mapping, ioctl, or TV test was performed.
+
+The target DirectFB devmem plugin has tags and MMA linkage, while reachable
+code invokes `dfb_MMA_Alloc`, conversion/MPool mapping, and `dfb_MMA_Free`.
+The `dfb_MMA_*` library wrappers dispatch indirectly, so static relocation or
+tag-string evidence is not a trace of a particular surface allocation. In
+`utpa2k.ko`, the generic `MsOS_MMA_Alloc` wrapper reaches `mma_alloc`/
+`mma_alloc_sec`, dma-buf tracking, and global-name export; its release and map
+paths reach `mma_free`, `mma_map`, `mma_unmap`, `mma_flush`, and
+`dma_buf_put`. No VDEC chain to that generic wrapper is proved.
+
+`scripts/inventory_cma_calls.py` now inventories CMA, MMA, DMA-BUF, and ION
+symbol groups and classifies branch relocations separately from PLT linkage
+and address-table references. The available stock/OAD corpus has no VDEC,
+OMX, or VDP userspace MMA consumer. The complete local rootfs scan adds Mali
+DMA-BUF attach/map and ION-allocation branch references, which demonstrate GPU
+interop infrastructure but not VPU import. Function pointers and dynamic
+lookup are explicitly outside this static method.
+
+The VDEC backend remains fail-closed. A memory runtime layer was intentionally
+not introduced because treating an unproven IOVA as an NDEC/HVD address would
+weaken the ownership gate. Required evidence is now exact: a target VPU import
+or PA-export contract, per-instance VPU/HVD/MVD isolation, cache/completion
+ordering, and verified cleanup. CMA heap 19 remains a public-reference value,
+not a target identifier.
+
+The CPU-only 16x32 crop detiler was restored to tile-row block copies for Y;
+U/V remains a bounded per-tile deinterleave pending a demonstrated NEON
+format. A host synthetic benchmark verifies byte-identical output and measured
+1080p at 2.95 ms/frame for the retained pixel baseline versus 0.52 ms/frame
+for the block-copy path. 32x16 and 32x32 are still not implemented because no
+target permutation proof exists.
+
 ## Dec 7 — Target Dynamic-CMA callback is NDEC arbitration, not a CMA provider
 
 The live target callback `_VDEC_EX_AllocateCMAActionCallBack` in

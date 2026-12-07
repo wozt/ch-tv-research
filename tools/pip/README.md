@@ -48,6 +48,15 @@ physical-address, or platform call. The 16x32 routine deliberately rejects
 storage widths and tile pitches not divisible by 16; 32x16 and 32x32 target
 layouts remain unsupported.
 
+`detile_bench.c` compares the prior pixel-loop crop reconstruction with the
+current tile-row block-copy implementation over application-owned synthetic
+data. It has no hardware linkage:
+
+```sh
+bash build_detile_bench.sh /tmp/pip-detile-bench
+/tmp/pip-detile-bench
+```
+
 Build an ARM soft-float executable with:
 
 ```sh

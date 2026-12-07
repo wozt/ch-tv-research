@@ -147,17 +147,144 @@ operation, not a VDEC completion fence.
 The target has IOMMU and dma-buf kernel support, but no evidence identifies
 the VPU as an IOMMU client or proves that an MMA address returned for a
 graphics tag is meaningful to HVD/MVD. The active target VDEC CMA callback
-uses NDEC records and has no `MsOS_MMA_*` call. The target's MMA buffer-tag
-table, a valid VDEC-specific tag, its heap/MIU type, and VDEC acceptance of
-the returned address are all still unknown. Tags and heap IDs must therefore
-not be guessed or queried on hardware.
+uses NDEC records and has no `MsOS_MMA_*` call. Tags and heap IDs must not be
+guessed or queried on hardware.
+
+### Target MMA buffer-tag configuration and address boundary (static proof, Dec. 7)
+
+The locally retained stock `dtb` partition is target-derived evidence and is
+not distributed. It was decoded read-only with `dtc`; its `buf_tag` node has
+the following complete child table. MMA looks up a tag as an exact child-node
+name (`mma_of_get_buftag_info`); there is no numeric tag ID in this ABI.
+`heaptype`, `miu`, `normal_zone`, and `max_size` below are the only properties
+present. In particular, the target table has no address range, alignment,
+cache mode, device allow-list, secure flag, or heap-number property.
+
+| Target tag | `heaptype` | MIU / zone property | Maximum | T22 M7322 comparison |
+|---|---:|---|---:|---|
+| `vdec_fb` | 0 | `miu = 0` | 236 MiB | Same name/properties/size in Haier M7322 DTS |
+| `vdec_es` | 0 | `miu = 0` | 16 MiB | Same |
+| `xc_main` | 0 | `miu = 0` | 88 MiB | Same |
+| `mali_gop_dma` | 0 | `normal_zone = 0` | 96 MiB | Same in the closest public variant |
+| `mali_gop` | 0 | `normal_zone = 1` | 200 MiB | Same in the closest public variant |
+| `xc_frc_pq` | 0 | `miu = 0` | 15 MiB | Same |
+| `xc_frc_l` | 0 | `miu = 0` | 90 MiB | Same |
+| `img_frame` | 0 | `miu = 0` | 32 MiB | Same |
+| `jpd_write` | 0 | `miu = 0` | 4 MiB | Same |
+| `directfb_frame0` | 0 | `miu = 0` | 200 MiB | Same tag/type, but public Haier variant has 18 MiB |
+| `directfb_frame1` | 0 | `miu = 0` | 18 MiB | Same |
+| `xc_hdr` | 0 | `miu = 0` | 48 MiB | Same |
+
+The close public comparison is
+[`m7322_Haier_holly.main_dts`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/blob/5254e59183c97588fce38cb64624997c0ec9bb47/kernel/mstar/t22/4.9/arch/arm64/boot/dts/m7322_Haier_holly.main_dts),
+whose comments identify `heaptype = 0` as `HEAP_TYPE_IOMMU`. The authoritative
+semantic definition is in its
+[`mma_api.h`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t22/blob/5254e59183c97588fce38cb64624997c0ec9bb47/kernel/mstar/t22/4.9/drivers/mstar2/drv/mma/mma_api.h):
+`IOMMU = 0`, `CMA = 1`, `NON_MMA = 2`. The target kernel exports the matching
+`mma_of_get_buftag_info`, `__mma_alloc_internal`, `mma_ion_get_id_flag`,
+`mma_tee_map`, `mma_map_iova`, and IOVA-space functions. This is a strong
+source/ABI correlation, not proof that every target implementation detail is
+byte-identical to T22.
+
+Under that public implementation, an IOMMU tag selects the system-ION heap,
+creates a dma-buf, attaches it to the MMA device, maps its scatter-gather
+table, and invokes `mma_tee_map(MMA_ADDR_TYPE_IOVA, ...)`. It returns that
+IOVA, whereas only the CMA branch derives a PA from `sg_phys`. Consequently a
+fresh target `vdec_fb` or `vdec_es` allocation must be treated as an **IOVA
+candidate**, never as a PA or MIU bus address. Whether the target kernel makes
+the same return-path choice is not safely testable without an allocation, so
+the conclusion remains conditional on the close source correlation.
+
+The target DT has no IOMMU-client, IOVA, ION-heap, CMA, or CMA-pool node, and
+its boot arguments contain only the target `LX_MEM` declaration rather than a
+`CMA<n>=...hid=...` reservation list.
+This absence does not disprove runtime IOMMU support: MMA's public path uses
+TEE mapping. It does establish that the DT itself cannot provide a VPU device
+ID, an IOVA translation, a cache attribute, a contiguity guarantee, or a
+permission to use a tag. Target HVD/MVD/VPU code still exposes
+`MsOS_VA2PA`, `HAL_MsOS_MPool_PA2BA`, `HAL_MsOS_MPool_BA2PA`,
+`HAL_MVD_SetFrameBuffAddr`, and `HAL_VPU_EX_SetBitstreamBufAddress`; no
+target VPU dma-buf attach/map call or VPU IOMMU-client binding is established.
+An IOVA must not be passed through any of those PA/BA paths.
+
+### DirectFB MMA lifecycle and static inventory (static proof, Dec. 7)
+
+`libdirectfb_devmem.so` contains the target strings `directfb_frame0` and
+`directfb_frame1` and imports the full `MsOS_MMA_*` family. Its relocations
+show both PLT entries and address-table entries, but a `JUMP_SLOT` is linkage
+only, not runtime proof. Separately, reachable code calls `dfb_MMA_Alloc`,
+then performs the constructor address conversion, MIU lookup, MPool mapping,
+and non-cached PA-to-VA mapping; its teardown reaches `dfb_MMA_Free`.
+The `dfb_MMA_*` wrappers in `libdirect-1.4.so.0.2.0` dispatch via a callback
+table, so this analysis does **not** prove which DirectFB surface selects which
+tag at runtime or the final ioctl arguments.
+
+The target `utpa2k.ko` provides a concrete wrapper reference:
+`MsOS_MMA_Alloc` branches to an internal allocator wrapper, which calls
+`mma_alloc` or `mma_alloc_sec`, obtains a dma-buf reference, exports a global
+name, and records the allocation under a mutex. The observed cleanup paths
+call `mma_free`, `dma_buf_put`, and remove the tracking record; mapping and
+unmapping reach `mma_map`/`mma_unmap`, while another path reaches
+`mma_flush`. `MsOS_MMA_Init` and `MsOS_MMA_Exit` themselves are success stubs
+in this module. This is a genuine target-side allocation ownership model, but
+the wrapper is generic Utopia infrastructure; no VDEC call chain to it has
+been proved.
+
+`scripts/inventory_cma_calls.py` is now a generic, read-only ELF/archive
+inventory. It distinguishes `branch-relocation`, `plt-linkage`, and
+`address-reference`; each is static linkage evidence, never a runtime trace,
+and function-pointer or `dlsym` resolution remains outside its scope. The
+reproducible command below found MMA users only in the Utopia libraries, the
+DirectFB devmem plugin, and `utpa2k.ko`. The complete local rootfs scan also
+finds static DMA-BUF attach/map and ION allocation branch relocations in the
+Mali module, which is GPU evidence rather than a VPU import contract. No
+VDEC/OMX/VDP user was found in the available stock/OAD/rootfs corpus.
+
+```sh
+python3 scripts/inventory_cma_calls.py --group cma --group mma --group dma-buf \
+  --group ion analysis/stock analysis/oad_deploy > /tmp/allocator-inventory.tsv
+```
+
+### CMA pool 19 and VDEC compatibility decision (static proof, Dec. 7)
+
+The public T22 CMA driver has per-process heap records and validates both
+offset and length at 8 KiB. It tracks allocations and frees them at explicit
+release or file close. Its reference heap number 19 is therefore a
+platform-specific configuration value, not a VDEC ABI constant: public T22
+examples assigning `hid=19` to `VDEC1` belong to other product DTS files, not
+the M7322 target table. The target DT has no CMA-pool/ION heap declaration,
+no `CMA<n>` boot argument, and no heap 19; the available target configuration
+and static callers do not demonstrate its creation, size, owner, or a safe
+free-range selection. This is an absence of target evidence, not evidence that
+the kernel cannot have a runtime CMA heap. Heap 19 must not be queried or used.
+
+NDEC accepts registered PA-oriented ranges and only subdivides them. MMA's
+target VDEC tags point to the IOMMU route under the public M7322 contract, and
+no bridge from a returned MMA dma-buf/IOVA to an NDEC registration or a
+HVD/MVD VPU address register is proved. In addition, HVD/MVD/VPU context names
+are globally shared with TVOS. MMA therefore does **not** satisfy the required
+independent VDEC memory contract today. A `vdec_memory` runtime layer has not
+been added: modelling a possible IOVA as an accepted VDEC address would make
+the backend less safe. It may be introduced only after a target VPU import or
+PA-export contract, per-instance isolation, cache handoff, and teardown are
+all demonstrated.
+
+For a DMA-BUF CPU mapping in the public MMA source, `mma_map` performs
+`dma_buf_begin_cpu_access` before `kmap`, and `mma_unmap` performs `kunmap`
+then `dma_buf_end_cpu_access`; `mma_flush` explicitly cleans/invalidates a
+CPU range. Those operations say nothing about decode completion. The required
+future sequence remains: owned allocation -> demonstrated VPU-address import
+-> CPU-to-VPU cache handoff for bitstream -> VPU completion/event ->
+VPU-to-CPU cache handoff for frame -> GPU completion -> exactly-once
+`ReleaseFrame` -> allocation release. Neither `FillBufferDone` nor a cache
+flush is a substitute for the VPU/GPU completion edge.
 
 ### Provider and route decision table
 
 | Route | What is proven locally | Missing target proof / result |
 |---|---|---|
 | A — CMA pool | Utopia wrapper ABI; public T22 driver ownership, 8-KiB range contract, and release model | Target heap ID, heap availability, safe mapping/cache rules, a constructor caller, and VDEC coexistence. Rejected for testing. |
-| B — MMA | Target kernel allocator and dma-buf support; DirectFB performs a real graphics allocation lifecycle | Target tag table and VDEC-specific tag; PA versus IOVA semantics for VPU; VDEC import/registration and isolation. Promising evidence, but not testable. |
+| B — MMA | Target DT tags; target kernel MMA/dma-buf/IOVA symbols; DirectFB lifecycle; public M7322 type-0 IOMMU route | Target VPU IOMMU client or PA export, HVD/MVD dma-buf import/registration, cache/completion handoff, and isolation. Rejected for testing. |
 | C — resource manager | VMBX/constructor handoff exists | No documented service API granting an independent VDEC lease or private allocation. Not a route. |
 | D — generic Linux | Kernel dma-buf and ION primitives exist | No userspace heap contract or VPU DMA/IOMMU attachment contract. Not a route. |
 | E — existing decoder service | OMX/VDP own a stock global VDEC path | No safe independent session/export/release ABI; shared HVD/MVD/VPU objects remain a hard block. Not a route. |

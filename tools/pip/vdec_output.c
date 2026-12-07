@@ -36,6 +36,29 @@ static int ranges_overlap(const void *left, size_t left_bytes,
                                     : left_start - right_start < right_bytes;
 }
 
+/* Copy one row fragment from a 16-byte luma tile without changing layout. */
+static void copy_luma_tile_row(uint8_t *destination, const uint8_t *source,
+                               unsigned samples)
+{
+    memcpy(destination, source, samples);
+}
+
+/*
+ * One chroma tile row is eight adjacent U/V pairs.  Keep the short scalar
+ * deinterleave explicit: it is correct for both a cropped edge and a complete
+ * tile, and gives a later NEON implementation a single replacement point.
+ */
+static void copy_chroma_tile_row(uint8_t *destination_u, uint8_t *destination_v,
+                                 const uint8_t *source, unsigned samples)
+{
+    unsigned sample;
+
+    for (sample = 0; sample < samples; ++sample) {
+        destination_u[sample] = source[sample * 2U];
+        destination_v[sample] = source[sample * 2U + 1U];
+    }
+}
+
 int pip_yuyv422_to_i420(const uint8_t *source, size_t source_bytes,
                         unsigned width, unsigned height, unsigned source_pitch,
                         uint8_t *destination, size_t destination_bytes)
@@ -142,28 +165,43 @@ int pip_detile_yuv420_16x32_crop_to_i420(const uint8_t *source_luma,
         const unsigned source_y = crop_y + y;
         const uint8_t *source_row = source_luma +
             (size_t)(source_y / 32U) * tile_row_bytes;
-        unsigned x;
+        uint8_t *output = destination + (size_t)y * visible_width;
+        unsigned source_x = crop_x;
+        unsigned remaining = visible_width;
+        unsigned written = 0U;
 
-        for (x = 0; x < visible_width; ++x) {
-            const unsigned source_x = crop_x + x;
-            const uint8_t *tile = source_row + (size_t)(source_x / 16U) * 512U;
-            destination[(size_t)y * visible_width + x] =
-                tile[(size_t)(source_y % 32U) * 16U + source_x % 16U];
+        while (remaining) {
+            const unsigned in_tile = source_x & 15U;
+            const unsigned samples = remaining < 16U - in_tile ? remaining : 16U - in_tile;
+            const uint8_t *tile = source_row + (size_t)(source_x / 16U) * 512U +
+                                  (size_t)(source_y % 32U) * 16U + in_tile;
+
+            copy_luma_tile_row(output + written, tile, samples);
+            source_x += samples;
+            written += samples;
+            remaining -= samples;
         }
     }
     for (y = 0; y < visible_height / 2U; ++y) {
         const unsigned source_y = crop_y / 2U + y;
         const uint8_t *source_row = source_chroma +
             (size_t)(source_y / 32U) * tile_row_bytes;
-        unsigned x;
+        uint8_t *output_u = destination_u + (size_t)y * (visible_width / 2U);
+        uint8_t *output_v = destination_v + (size_t)y * (visible_width / 2U);
+        unsigned source_x = crop_x / 2U;
+        unsigned remaining = visible_width / 2U;
+        unsigned written = 0U;
 
-        for (x = 0; x < visible_width / 2U; ++x) {
-            const unsigned source_x = crop_x / 2U + x;
-            const uint8_t *tile = source_row + (size_t)(source_x / 8U) * 512U;
-            const size_t offset = (size_t)(source_y % 32U) * 16U +
-                                  (source_x % 8U) * 2U;
-            destination_u[(size_t)y * (visible_width / 2U) + x] = tile[offset];
-            destination_v[(size_t)y * (visible_width / 2U) + x] = tile[offset + 1U];
+        while (remaining) {
+            const unsigned in_tile = source_x & 7U;
+            const unsigned samples = remaining < 8U - in_tile ? remaining : 8U - in_tile;
+            const uint8_t *tile = source_row + (size_t)(source_x / 8U) * 512U +
+                                  (size_t)(source_y % 32U) * 16U + in_tile * 2U;
+
+            copy_chroma_tile_row(output_u + written, output_v + written, tile, samples);
+            source_x += samples;
+            written += samples;
+            remaining -= samples;
         }
     }
     return PIP_OK;

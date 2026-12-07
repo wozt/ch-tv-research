@@ -23,3 +23,20 @@ summary line, and any visible colour or orientation finding.
 
 No benchmark may use VDEC output, CMA memory, a physical mapping, or a buffer
 owned by TVOS.
+
+## Dec. 7 host CPU detiler result
+
+`build_detile_bench.sh` was run locally with application-owned synthetic tiles.
+Each optimized result matched the retained per-pixel crop baseline checksum.
+The figures are CPU-only and are not TV, VDEC, DMA-BUF, or GPU measurements.
+
+| Visible geometry | Storage / crop | Pixel baseline | Block-copy crop | Relative reduction |
+|---|---|---:|---:|---:|
+| 640x360 | 640x360 / 0 | 0.272 ms/frame | 0.055 ms/frame | 79.8% |
+| 854x480 | 864x480 / x=2 | 0.481 ms/frame | 0.099 ms/frame | 79.4% |
+| 1280x720 | 1280x720 / 0 | 1.106 ms/frame | 0.216 ms/frame | 80.5% |
+| 1920x1080 | 1920x1080 / 0 | 2.916 ms/frame | 0.518 ms/frame | 82.2% |
+
+The optimized luma path copies tile-row fragments with `memcpy`; the chroma
+path keeps a bounded U/V deinterleave. No NEON implementation is added because
+the target 32x16 and 32x32 permutations are not yet demonstrated.

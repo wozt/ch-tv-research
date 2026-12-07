@@ -23,6 +23,20 @@ and every colour-bar animation offset. The EGL
 pbuffer test exercises padded planes, repeated uploads, resizing, and shader
 colour conversion without DirectFB or a TV.
 
+The detiler benchmark is also host-only. It fills application-owned synthetic
+16x32 tiles, compares the retained pixel-loop baseline to the block-copy crop
+path byte-for-byte, and prints milliseconds/frame, FPS, output throughput, and
+a checksum. It cannot access VDEC, MMA, CMA, DirectFB, or a TV:
+
+```sh
+bash build_detile_bench.sh /tmp/pip-detile-bench
+/tmp/pip-detile-bench
+```
+
+The benchmark covers 640x360, a cropped 854x480 image in 864x480 storage,
+1280x720, and 1920x1080. It is a CPU throughput comparison, not a decoder or
+panel-performance measurement.
+
 On-target GPU validation is limited to the built ARM binary, `/home/chiq/pip`,
 and application-owned raw I420 files. Before and after every run, query HDMI3
 read-only with the project's guarded `setsrc --get`; do not switch source as a

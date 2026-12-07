@@ -1,5 +1,26 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — the target MMA buffer-tag table is recovered, but it
+> blocks rather than authorizes standalone VDEC.** The locally retained stock
+> `dtb` partition was decoded read-only with `dtc`; its twelve `buf_tag`
+> children include `vdec_fb` (236 MiB) and `vdec_es` (16 MiB), both
+> `heaptype = 0`, `miu = 0`. The public M7322 T22 MMA source maps type `0` to
+> its IOMMU route: a system-ION dma-buf is TEE-mapped and MMA returns an IOVA,
+> not the CMA physical-address path. Target kernel symbol families closely
+> match that source, and the target table matches the public M7322 Haier
+> layout except that `directfb_frame0` is 200 MiB rather than 18 MiB. This is
+> strong evidence for the allocator route but not a whole-firmware identity.
+> No target VPU IOMMU client, dma-buf import, or HVD/MVD acceptance of an MMA
+> IOVA has been found; the HVD/MVD paths still expose PA/MIU conversions.
+> The existing global HVD/MVD/VPU shared contexts remain an independent hard
+> block. Heap 19 has no target DT/configuration evidence and was not queried.
+> The allocation layer is therefore deliberately not activated or added to
+> the VDEC backend. The CPU-only 16x32 crop detiler was restored to tile-row
+> block copies; its host synthetic benchmark improves 1080p from 2.95 to
+> 0.52 ms/frame (same checksum), while all offline/ASan checks remain clean.
+> No TV, MMA, CMA, VDEC, OMX, mapping, callback, or firmware operation was
+> performed. See `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 7, 2026 — complete local CMA-call inventory found no constructor CMA
 > owner; MMA is a real but unqualified physical-memory route.** A new
 > read-only ELF/archive inventory scanned the extracted stock/OAD trees and

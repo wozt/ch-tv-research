@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Inventory relocatable CMA pool API references in ELF files.
+"""Inventory selected allocator API references in ELF files.
 
 This is a static-analysis aid: it never loads a target executable and it
-never connects to a device.  An imported symbol alone is deliberately not
-reported as a call.  Relocations are classified as direct branch calls or
-address-table references; the latter need disassembly before they can be
-called live code.
+never connects to a device. An imported symbol alone is deliberately not
+reported as a call. Relocations are classified as branch relocation, PLT
+linkage, or address-table reference. None proves execution; indirect and
+dynamic resolution require separate disassembly/runtime evidence.
 
 The input may be an ELF file, a directory tree, or a tar/tar.gz rootfs image.
 Only ELF members are extracted to a temporary file for ``readelf``.  Results
@@ -14,22 +14,34 @@ are TSV so a target-derived rootfs is not accidentally added to the project.
 
 import argparse
 import os
-import pathlib
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 
-API_NAMES = (
-    "MApi_CMA_Pool_Init",
-    "MApi_CMA_Pool_GetMem",
-    "MApi_CMA_Pool_PutMem",
-    "MApi_CMA_Pool_Release",
-)
-DIRECT_RELOCATIONS = (
-    "CALL", "JUMP24", "JUMP_SLOT", "PLT32", "CALL26",
-)
+API_GROUPS = {
+    "cma": (
+        "MApi_CMA_Pool_Init", "MApi_CMA_Pool_GetMem", "MApi_CMA_Pool_PutMem",
+        "MApi_CMA_Pool_Release",
+    ),
+    "mma": (
+        "MsOS_MMA_Init", "MsOS_MMA_Alloc", "MsOS_MMA_Sec_Alloc", "MsOS_MMA_map",
+        "MsOS_MMA_getinfo", "MsOS_MMA_unmap", "MsOS_MMA_free", "MsOS_MMA_Exit",
+        "mma_alloc", "mma_alloc_sec", "mma_alloc_v2", "mma_free", "mma_map",
+        "mma_unmap", "mma_flush", "mma_query_buf_tag", "mma_get_heapinfo",
+    ),
+    "dma-buf": (
+        "dma_buf_get", "dma_buf_put", "dma_buf_attach", "dma_buf_detach",
+        "dma_buf_map_attachment", "dma_buf_unmap_attachment", "dma_buf_begin_cpu_access",
+        "dma_buf_end_cpu_access",
+    ),
+    "ion": (
+        "ion_alloc", "ion_import_dma_buf", "ion_import_dma_buf_fd", "ion_share_dma_buf",
+        "ion_share_dma_buf_fd",
+    ),
+}
+BRANCH_RELOCATIONS = ("CALL", "JUMP24", "PLT32", "CALL26")
 
 
 def elf_bytes(path):
@@ -72,17 +84,19 @@ def classify_relocation(line):
     if len(fields) < 3:
         return "unknown"
     relocation = fields[2]
-    if any(token in relocation for token in DIRECT_RELOCATIONS):
-        return "direct-call"
+    if "JUMP_SLOT" in relocation:
+        return "plt-linkage"
+    if any(token in relocation for token in BRANCH_RELOCATIONS):
+        return "branch-relocation"
     if "ABS" in relocation or "GLOB_DAT" in relocation:
         return "address-reference"
     return "other-reference"
 
 
-def inspect_elf(path, label):
+def inspect_elf(path, label, api_names):
     symbols = readelf(path, "-Ws")
     relocations = readelf(path, "-rW")
-    for api in API_NAMES:
+    for api in api_names:
         status = symbol_status(symbols, api)
         matching = [line for line in relocations.splitlines() if api in line]
         if not matching:
@@ -93,10 +107,14 @@ def inspect_elf(path, label):
             fields = line.split()
             offset = fields[0] if fields else "?"
             relocation = fields[2] if len(fields) >= 3 else "?"
-            yield label, api, status, classify_relocation(line), f"{offset}:{relocation}"
+            # Some stripped kernel modules retain relocation names but omit the
+            # corresponding entry from the symbol table emitted by readelf.
+            # Preserve that evidence instead of falsely reporting it absent.
+            observed_status = "relocation-only" if status == "absent" else status
+            yield label, api, observed_status, classify_relocation(line), f"{offset}:{relocation}"
 
 
-def archive_members(path):
+def archive_members(path, api_names):
     with tarfile.open(path, "r:*") as archive:
         for member in archive:
             if not member.isfile() or member.size < 4:
@@ -113,31 +131,38 @@ def archive_members(path):
                 temp.write(rest)
                 temp_name = temp.name
             try:
-                yield from inspect_elf(temp_name, f"{path}!{member.name}")
+                yield from inspect_elf(temp_name, f"{path}!{member.name}", api_names)
             finally:
                 os.unlink(temp_name)
 
 
-def path_entries(path):
+def path_entries(path, api_names):
     if os.path.isdir(path):
         for base, directories, filenames in os.walk(path):
             directories.sort()
             for name in sorted(filenames):
                 candidate = os.path.join(base, name)
                 if elf_bytes(candidate):
-                    yield from inspect_elf(candidate, candidate)
+                    yield from inspect_elf(candidate, candidate, api_names)
         return
     if tarfile.is_tarfile(path):
-        yield from archive_members(path)
+        yield from archive_members(path, api_names)
         return
     if elf_bytes(path):
-        yield from inspect_elf(path, path)
+        yield from inspect_elf(path, path, api_names)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--group", action="append", choices=sorted(API_GROUPS),
+                        help="API group to inventory (repeatable; default: cma)")
+    parser.add_argument("--symbol", action="append", default=[],
+                        help="additional exact symbol to inventory (repeatable)")
     parser.add_argument("paths", nargs="+", help="ELF, directory, or tar archive")
     args = parser.parse_args()
+    groups = args.group or ["cma"]
+    api_names = tuple(dict.fromkeys(
+        [api for group in groups for api in API_GROUPS[group]] + args.symbol))
     print("path\tapi\tsymbol-status\treference-kind\trelocation")
     found = 0
     for raw_path in args.paths:
@@ -145,7 +170,7 @@ def main():
         if not os.path.exists(path):
             print(f"inventory_cma_calls: not found: {raw_path}", file=sys.stderr)
             return 2
-        for entry in path_entries(path):
+        for entry in path_entries(path, api_names):
             print("\t".join(entry))
             found += 1
     print(f"# records={found}", file=sys.stderr)
