@@ -1,5 +1,27 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — the ShareInfo failure has a target-proven cause, but no
+> safe independent remedy.** The target's own
+> `MApi_VDEC_EX_V2_GetFreeStream` first initialises the VDEC shared contexts,
+> applies the global VPU/HVD secure-mode flags, obtains the TEE type, and for
+> OP-TEE sends its private get-SHM command before passing its three returned
+> values to `MDrv_MVD_REE_SetSHMBaseAddr`. The latter installs the resulting
+> VPU shared-memory base. The former `vdecprobe` acquired its stream first and
+> enabled security only afterwards, so it skipped this target transaction.
+> The target then routed the invalid `0xffffffff` ShareInfo sentinel to its
+> documented fallback layout; it did not demonstrate an application-owned VPU
+> control area. `HAL_HVD_EX_GetShmAddr` derives the HVD control block either
+> from the TEE-provided VPU base plus `0x10000`, or, only for the explicit
+> sentinel, from the decoder code buffer plus a task-specific 1-MiB window.
+> `HAL_HVD_EX_InitShareMem` clears `0x2000` bytes at that derived block.
+> `0x2303` is an MVD-only legacy share-memory control: historical return `5`
+> means `E_VDEC_EX_RET_UNSUPPORTED` for the H.264/HVD route and cannot repair
+> ShareInfo. This resolves the chronology behind ES Reader, not the ownership,
+> TEE-session, cache, VPU-global-lifetime, allocation, or teardown contracts.
+> No TV, VDEC, TEE, CMA, memory mapping, or firmware operation was performed;
+> an independent test remains prohibited. See
+> `analysis/video_decoding/MULTI_INSTANCE.md` and `tools/pip/VDEC_CONTRACT.md`.
+
 > **Dec 7, 2026 — the ES Reader condition is an exact shared-memory
 > handshake, not an allocator diagnostic.** Target `utpa2k.ko` proves that
 > `HAL_HVD_EX_GetData(stream, 0x1316)` reads one byte at HVD shared-memory

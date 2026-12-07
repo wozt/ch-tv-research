@@ -160,6 +160,86 @@ safe. It may still require framework-owned memory records, callback state,
 security configuration, cache synchronization, and a teardown sequence that
 will not affect TVOS.
 
+## 3a. ShareInfo and VPU SHM: recovered target contract
+
+The following target facts are static proofs from `utpa2k.ko`; offsets are
+implementation observations, not a portable C structure definition. In
+particular, the unaligned global-context fields must never be recreated by an
+application.
+
+| Object / field | Target producer | Target consumer and transformation | Status |
+|---|---|---|---|
+| VPU secure-mode byte, global context `+0xc5` | `HAL_VPU_EX_EnableSecurityMode` | `HAL_VPU_EX_GetSHMAddr` gates its result on this byte | Target-proven |
+| VPU SHM base, global context `+0xbd` | `HAL_VPU_EX_REE_SetSHMBaseAddr` after a TEE response | `HAL_VPU_EX_GetSHMAddr`; it is a physical/MIU-family base, not a CPU VA | Target-proven |
+| Per-task ShareInfo base | `HAL_VPU_EX_SetShareInfoAddr` | `HAL_VPU_EX_GetShareInfoAddr` | Target-proven |
+| HVD shared control block | `HAL_HVD_EX_InitShareMem` zeroes it | HVD data/control and the ES Reader handshake | Target-proven |
+| MVD SHM layout | `HAL_VPU_EX_InitMVDSHM` | MVD task-specific state only | Target-proven; distinct from HVD ShareInfo |
+
+`HAL_VPU_EX_SetShareInfoAddr` maps a main task to the first per-task slot and
+the sub task to the second. For a nonzero base, the target stores the base for
+task 0 and base plus `0x30000` for task 1. Its zero-base path writes the
+`0xffffffff` sentinel. `HAL_HVD_EX_GetShmAddr` then makes the distinction
+explicitly:
+
+```text
+if code_buffer_base == 0: return 0
+share = GetShareInfoAddr(stream)
+if share != 0xffffffff:
+    return PA2KSEG1(share + 0x10000)
+return PA2KSEG1(code_buffer_base + 0x100000 + task_id * 0x100000)
+```
+
+The value is therefore a sentinel selecting an internal fallback layout; it
+is not a valid shared base. `HAL_HVD_EX_InitShareMem` unconditionally clears
+`0x2000` bytes through this derived address. The `+0x1005` ES Reader byte and
+the `+0xe5a` selector byte are offsets in this HVD block, not in the raw VPU
+SHM base. `HAL_VPU_EX_InitMVDSHM` instead prepares MVD-specific regions at
+task-relative offsets around `+0x100000` to `+0x11b400`; it neither assigns a
+ShareInfo base nor supplies HVD control ownership.
+
+The complete target sequence before stream routing is also now recovered:
+
+```text
+MApi_VDEC_EX_V2_GetFreeStream
+  -> initialise VDEC shared contexts
+  -> MDrv_MVD_EnableVPUSecurityMode(flag)
+  -> MDrv_HVD_EX_SetVPUSecureMode(flag)
+  -> if secure: obtain TEE type
+       OP-TEE: private GETSHM command -> (base, size, MIU boundary)
+       -> MDrv_MVD_REE_SetSHMBaseAddr(type, base, size, boundary)
+  -> reserve HVD/MVD/VPU stream records
+```
+
+This is not inferred solely from public source: the target has direct calls
+to the secure-mode functions at `0x324274` and `0x324290`, the OP-TEE command
+at `0x324684`, and `MDrv_MVD_REE_SetSHMBaseAddr` at `0x3246fc`. The retained
+V3 source independently has the same semantic sequence. It also shows why
+the historical `vdecprobe` cannot be repaired by a later preset: it acquired
+the stream before enabling security, bypassing the required TEE-base
+transaction.
+
+### Memory-object cartography
+
+| Memory object | Allocation/owner evidence | Address domain | May an independent client use it? |
+|---|---|---|---|
+| Userspace named `MsOS_SHM` context | shared registry | process mapping | No ownership lease |
+| Kernel named `MsOS_SHM` context | kernel registry | kernel VA | No external ownership proof |
+| VPU HAL global context | Utopia/VDEC global state | kernel memory | No; process-global driver state |
+| TEE-returned VPU SHM base | private OP-TEE transaction | physical/MIU family | No; TEE controls lifetime |
+| Per-task ShareInfo slot | VPU HAL setup | physical base or sentinel | No independent producer |
+| Derived HVD 0x2000 control block | HVD init | PA then KSEG1 CPU mapping | No; address is constructor-derived |
+| HVD code buffer | VDEC init record | physical | No static carve-out reuse |
+| MVD task SHM | `InitMVDSHM` | task-relative physical layout | No; MVD-only internals |
+| NDEC range record | constructor registered ranges | allocator metadata | No physical-memory provider |
+| FB/ES/VPU MMap carve-outs | boot layout / stock framework | physical MIU range | No lease or reuse right |
+
+The public reference used for names and control-flow comparison is Amazon T1
+commit [`30772ada19cadc785c896987c13c026a830b95f6`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6/bootable/bootloader/uboot-mstar/t1/u-boot-2011.06/UTPA2-700.0.x/mxlib),
+in particular `halVPU_EX.c`, `halHVD_EX.c`, and `apiVDEC_EX.c`. It is a public
+GPL-family reference, not a claim that the target firmware ABI is identical.
+The local Utopia mirror was used only as a non-published comparison input
+because it carries proprietary notices.
+
 ## 4. M7322 archive comparison
 
 The T31 archive contains separate objects for V2 API, HVD, MVD, and VPU:

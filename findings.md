@@ -7,6 +7,62 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — ShareInfo is a TEE-provided VPU base, not an application buffer
+
+This finding supersedes the earlier hypothesis that ShareInfo was simply
+unregistered or that `0xffffffff` necessarily denoted an invalid CPU mapping.
+It is based on static disassembly of the target `utpa2k.ko`, cross-checked
+against the retained Utopia V3 source. No target code was loaded or called.
+
+The target `MApi_VDEC_EX_V2_GetFreeStream` (`0x00324238`) has the following
+pre-reservation transaction when its global secure-mode flag is set:
+
+1. initialise VDEC shared contexts;
+2. call `MDrv_MVD_EnableVPUSecurityMode` and
+   `MDrv_HVD_EX_SetVPUSecureMode`;
+3. obtain the TEE type; and
+4. for OP-TEE, issue the private get-SHM command and pass its three returned
+   words to `MDrv_MVD_REE_SetSHMBaseAddr`.
+
+Target `HAL_VPU_EX_REE_SetSHMBaseAddr` stores that base in the VPU global
+context. `HAL_VPU_EX_GetSHMAddr` returns it only while the VPU secure-mode byte
+is enabled. This matches the close V3 reference implementation, where OP-TEE
+returns a base, size, and MIU boundary; it is not an allocation request and
+does not transfer ownership to the caller.
+
+The old `vdecprobe` source called `GetFreeStream` before its security preset.
+It therefore demonstrably missed the above secure acquisition transaction.
+Later HVD initialisation read the untouched/stale VPU-base field and logged
+`0xffffffff`. This is a target-proven ordering defect in the retired probe;
+it is not a licence to reorder calls because the TEE command, global contexts,
+and final task teardown are still constructor-owned.
+
+`HAL_VPU_EX_SetShareInfoAddr` records a per-task base. Its zero-base path
+stores `0xffffffff`; `HAL_HVD_EX_GetShmAddr` explicitly recognises that
+sentinel. With a valid TEE base it derives the CPU uncached control address as
+`ShareInfo + 0x10000` followed by `MsOS_PA2KSEG1`. With the sentinel it uses
+the HVD code-buffer base plus `0x100000 + task * 0x100000`, then the same
+conversion. `HAL_HVD_EX_InitShareMem` clears 0x2000 bytes at the resulting
+address. The fallback is an internal firmware layout, not an authorisation to
+map the code buffer or manufacture a control block.
+
+The retained stock playback logs only establish a normal task creation with
+stock-provisioned FB, ES, and VPU ranges; none contains a ShareInfo trace that
+would identify a reusable allocation owner. The archived failing probe record
+is therefore useful only for the call-order comparison.
+
+`MApi_VDEC_EX_V2_PreSetControl(0x2303, ...)` is separately resolved as
+`SET_SHAREMEMORY_BASE`. In the V3 reference it forwards only to MVD; the
+target dispatcher returns `5` on the rejected HVD path. The public enum names
+that value `E_VDEC_EX_RET_UNSUPPORTED`. Thus the historical `0x5` result was
+an explicit rejection, not a partially successful registration and not a
+valid HVD ShareInfo setup.
+
+The ES Reader timeout remains fail-closed. Its `+0x1005` handshake byte is in
+the derived HVD control block, but the valid producer, ownership, cache
+protocol, TEE session lifetime, and global VPU teardown contract have not
+been recovered. No hardware observation or test is justified.
+
 ## Dec 7 — ES Reader is a VPU/HVD shared-byte handshake; no retry is safe
 
 Static disassembly of the target `utpa2k.ko` resolves the three previously

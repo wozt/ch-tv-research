@@ -179,6 +179,18 @@ are recovered, is `MApi_CMA_Pool_*`. It must allocate, map, synchronize, and
 release every buffer it supplies. Never use a VDEC frame PA returned from a
 service-owned stream as input to EGL, DirectFB, or a CPU mapping.
 
+## Do not replay the retired VDEC secure setup out of order (2026-12-07)
+
+Static target analysis proves that secure `MApi_VDEC_EX_V2_GetFreeStream`
+obtains a VPU SHM base through a private TEE transaction before it reserves a
+stream. The retired `vdecprobe` enabled security only after stream acquisition
+and consequently missed that transaction. This explains the historical
+ShareInfo sentinel and ES Reader failure, but it does not authorise a retry
+with the calls reordered: the TEE response, global VPU state, memory owner,
+cache protocol, and last-task teardown are still not an independent-client
+contract. Do not send the private TEE command, use `0x2303` as an HVD repair,
+or manufacture/map its ShareInfo fallback layout.
+
 ## CMA ioctl envelopes are not allocation authority (2026-12-05)
 
 The `/dev/cmapool` ioctl sizes and word positions can be recovered from

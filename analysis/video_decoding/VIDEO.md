@@ -966,6 +966,28 @@ ou OPTEE TA via cmd). Puis PushDecQ/GetNextDispFrame.
 This correction supersedes only the earlier inference that selector `0x1315`
 could cause a retry. It does not authorize a new run.
 
+### Dec 7 addendum — ShareInfo/secure-setup correction
+
+This addendum supersedes the older statements that `0x2303` fixed ShareInfo,
+that the `SetShareInfoAddr` before `InitShareMem` order was suspicious, or
+that `ctx+0xbd` was a flag byte. Target disassembly proves that `+0xbd` is the
+VPU SHM-base word, gated by secure-mode byte `+0xc5`. The normal HVD order is
+to register the per-task ShareInfo base first, then derive and clear the HVD
+control block; the observed order is therefore expected.
+
+`0xffffffff` is an explicit sentinel. HVD uses it to select its code-buffer
+fallback control layout, rather than treating it as a valid ShareInfo address.
+The failed probe caused this condition by acquiring a stream before enabling
+secure mode, which skipped the target `GetFreeStream` TEE/OP-TEE base-acquisition
+transaction. It must not be rerun with reordered calls: the missing TEE
+ownership, VPU-global lifetime, cache, allocation, and teardown contracts are
+still unproven.
+
+The historical `PreSetControl(0x2303, ...) -> 0x5` is now decoded as
+`E_VDEC_EX_RET_UNSUPPORTED` for the H.264/HVD route. It did not configure
+HVD ShareInfo. The full current result and the exact address transformations
+are in `MULTI_INSTANCE.md` and `tools/pip/VDEC_CONTRACT.md`.
+
 | Historical observation | Static target interpretation | Confidence |
 |---|---|---|
 | Stream `0x4040` was acquired and firmware source `0` reached task creation. | The prototype passed stream reservation and entered late VPU task setup. | Demonstrated by the retained log. |

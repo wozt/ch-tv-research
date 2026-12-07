@@ -646,6 +646,40 @@ bookkeeping, not an ownership boundary between TVOS and a new process.
 
 ## ES Reader timeout: exact target chain
 
+### ShareInfo precondition and retired-prototype comparison (static proof, Dec. 7)
+
+The target contains the missing setup transaction *inside*
+`MApi_VDEC_EX_V2_GetFreeStream`, before it selects a decoder stream. With its
+secure-mode flag set, it calls `MDrv_MVD_EnableVPUSecurityMode`,
+`MDrv_HVD_EX_SetVPUSecureMode`, obtains TEE information, sends the OP-TEE
+get-SHM request, and passes the resulting `(type, base, size, MIU boundary)`
+to `MDrv_MVD_REE_SetSHMBaseAddr`. The target call sites are `0x324274`,
+`0x324290`, `0x324684`, and `0x3246fc` respectively.
+
+The old `tools/vdecprobe/vdecprobe.c` called `GetFreeStream` first and only
+then enabled VPU security. It therefore skipped the demonstrated transaction.
+This directly explains why a later HVD init could observe an uninitialised or
+stale VPU shared-memory base. It does **not** make call reordering safe: the
+transaction is a private TEE protocol over global VPU state, and its response
+ownership, cache attributes, session lifetime, and teardown remain unknown.
+
+The target `HAL_VPU_EX_GetSHMAddr` returns the VPU global-context word at
+`+0xbd` only if the byte at `+0xc5` is enabled. `HAL_VPU_EX_SetShareInfoAddr`
+stores that result per task. `HAL_HVD_EX_GetShmAddr` then maps either
+`ShareInfo + 0x10000` or, for exact sentinel `0xffffffff`, the internal
+fallback `code_base + 0x100000 + task_id * 0x100000`, through `MsOS_PA2KSEG1`.
+`HAL_HVD_EX_InitShareMem` clears 0x2000 bytes at the derived HVD block.
+Consequently `0xffffffff` is a recognized fallback selector, not proof of an
+application-owned physical address; the HVD block must never be mapped or
+manufactured by this project.
+
+Legacy preset `0x2303` is `SET_SHAREMEMORY_BASE`, but its target dispatcher
+routes the supported case to `MDrv_MVD_SetShareMemoryBase`. The public V3
+implementation explicitly returns unsupported for HVD. The historical return
+`0x5` is `E_VDEC_EX_RET_UNSUPPORTED`; it was an explicit rejection, not a
+partly completed HVD registration. No `0x2303` retry or alternative parameter
+format is authorised.
+
 The target string `Task %d ES Reader Check timeout` has an exact relocation to
 `HAL_VPU_EX_CheckEsReaderSupport` at `0x0036514c` in `utpa2k.ko`. The function
 is called from `HAL_VPU_EX_TaskCreate` at `0x0036b104`, immediately after
@@ -713,13 +747,14 @@ layout, or EGL native-buffer compatibility is yet proven. In particular,
 
 ## ES Reader consequence and hardware-test gate
 
-The earlier `ES Reader Check timeout` is consistent with the prototypes lacking
-the constructor's resource registration and ownership chain, but causality is
-not proved. The following evidence is required before an active independent
-VDEC test can be proposed: target-safe isolation from the named global driver
-contexts; target allocator identity; target-safe pool or non-CMA route; full
-target structures; callback registration conditions; CPU/VPU cache
-synchronization; ES ownership; and exact frame release path.
+The earlier `ES Reader Check timeout` now has a demonstrated prerequisite
+failure: the retired probe missed the target's secure GetFreeStream-to-TEE SHM
+transaction. This is still insufficient for an active independent VDEC test.
+The following evidence remains required: target-safe isolation from named and
+global driver contexts; explicit authority to create a private TEE session;
+target allocator identity; a target-safe memory provider; full target
+structures; callback registration conditions; CPU/VPU cache synchronization;
+ES ownership; and exact frame release plus last-task teardown behavior.
 Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA call is safe.
 
 ## Multi-instance arbitration conclusion (static-only, Dec. 7)
