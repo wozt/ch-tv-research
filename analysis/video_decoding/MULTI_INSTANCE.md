@@ -552,3 +552,128 @@ No validation protocol is justified. The first required proof is a documented,
 externally authorized session/stream lease whose allocation, rollback, and
 close cannot alter TVOS's global task count. Until then `tools/pip` accepts
 only application-owned I420 frames.
+
+## 8. Utopia module transport and VDEC instance lifetime (Dec. 7)
+
+This section reconstructs the Utopia boundary without calling it. It compares
+the retained target `analysis/stock/mslib/utopia/liblinux.so` and
+`analysis/stock/kernel/ko/utpa2k.ko` with the GPL Amazon T1 UTPA2 reference
+at commit
+[`30772ada19cadc785c896987c13c026a830b95f6`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6/bootable/bootloader/uboot-mstar/t1/u-boot-2011.06/UTPA2-700.0.x/mxlib).
+The reference supplies architecture, not an M7322 ABI promise. Target
+disassembly supplies the target claims below. No target process, device,
+ioctl, Utopia module, or VDEC path was touched.
+
+### 8.1 Exact target boundary
+
+| Stage | Target evidence | Operation | Security conclusion |
+|---|---|---|---|
+| User proxy | `liblinux.so:UtopiaOpen` | Allocates a 16-byte user wrapper; for kernel-mode modules opens `/proc/utopia` and sends `0xc00c5501` (`SetMODULE`) with module ID, version, and attribute pointer | Module open is state-changing; it is not a discovery operation |
+| User proxy | `liblinux.so:UtopiaIoctl` | Sends `0xc0085503` (`IoctlMODULE`) with a module command and user argument pointer | The command ABI is adapter-specific, not a generic VDEC ABI |
+| User proxy | `liblinux.so:UtopiaClose` | Sends `0xc0045504` (`CloseMODULE`), then closes the descriptor and frees the wrapper | Close reaches module teardown; closing a handle is not harmless rollback |
+| Kernel adapter | `utpa2k.ko:utopia_proc_open/ioctl/release` | Stores one adapter record per opened file; `SetMODULE` installs that module's adapter callback, then calls kernel `UtopiaOpen`; `IoctlMODULE` dispatches via that callback; `CloseMODULE` calls kernel `UtopiaClose` | The file descriptor binds a process operation to a kernel instance, but does not prove exclusive hardware ownership |
+| User VDEC module | `libapiVDEC.so:VDEC_EXRegisterToUtopia` | Target registration creates module `0x1a`, pool 0, one two-byte resource, and installs the V2 Open/Close/Ioctl callbacks | Its two-byte resource is not held across a V2 instance; this is not a decoder lease |
+| Kernel VDEC adapter | `utpa2k.ko:VDEC_EX_adp_Ioctl` (0x21cc bytes) | Validates/copies the VDEC command graph before VDEC V2 dispatch | Private user pointers and layouts must not be fabricated |
+
+The target build strings identify an M7322 `KERN_MODE` UTPA2-700 build. This
+matches the user-proxy direction above. It does not show that the recovered
+Amazon sources were compiled into the TV, so no reference structure size,
+module ID, or VDEC command number may be reused.
+
+### 8.2 Framework objects and identities
+
+The public Utopia design has three separate object levels. Target symbols
+cover all corresponding core operations (`UtopiaInit`, `Open`, `Close`,
+`Ioctl`, `InstanceCreate/Delete/GetPrivate`, `ModuleCreate/Register/
+SetupFunctionPtr`, and `ResourceCreate/Register/Obtain/Release/GetPrivate`).
+
+| Object | Construction/lifetime in reference | Identity/ownership evidence | What it is not |
+|---|---|---|---|
+| Module | Registered once during `UtopiaInit`; holds Open/Close/Ioctl callbacks and shared module/resource-pool state | Global module ID; target contains `VDEC_EXRegisterToUtopia` | A per-client decoder |
+| Instance | Created by the module Open callback; has module-specific private state; destroyed by module Close | The kernel reference records `current->tgid`; target has `UtopiaInstanceGetPid`, PID-root, and instance-table symbols | A hardware-stream lease |
+| Resource | Shared-memory private payload in a resource pool; `Obtain` marks it in-use under a semaphore/mutex; `Release` clears it | Reference records the holder PID only while obtained; target exports `UtopiaResourceGetPid` and `UtopiaResourceRelease` | An allocation from CMA/MMA or a VDEC frame buffer |
+| `/proc/utopia` file | Kernel adapter private data stores callback plus one current module instance | Linux file descriptor and process context | An authorization boundary separating TVOS from another caller |
+
+Target disassembly proves that its VDEC module follows the same critical
+lifetime distinction. `VDEC_EXRegisterToUtopia` registers module `0x1a`, pool
+0, and one resource whose private payload is exactly two bytes. Its
+`VDEC_EX_V2_Open` obtains that resource, reads its private data, releases it
+immediately, and only then creates a `0x2c` (44-byte) instance-private
+function-table object. `VDEC_EX_V2_Close` performs the same short
+obtain/read/release sequence before deleting the instance. The reference
+names its analogous two-byte payload as `u8DecoderInUse[2]`, but the target
+does not prove that the reference's disabled tracking branch executes. The
+target proof is nevertheless sufficient to reject a pool-resource or instance
+as an exclusive decoded-video, hardware, allocation, or frame reservation.
+
+### 8.3 What actually gates a VDEC stream
+
+```text
+per-process file descriptor
+  -> Utopia adapter instance
+  -> VDEC V2 module callback
+  -> GetFreeStream global VDEC mutex/context
+  -> HVD/MVD selection and VPU stream bookkeeping
+  -> task creation, shared control, NDEC range registration, firmware state
+```
+
+The Utopia instance is therefore necessary transport in the vendor stack but
+is insufficient for an independent decode session. Stream reservation occurs
+later and modifies shared VDEC/HVD/MVD/VPU state. The target's last-task
+deletion can reset/deinitialize that global VPU state. PID bookkeeping in the
+framework cannot repair an application that acquires a global stream and then
+causes the count to reach zero while TVOS still depends on it.
+
+The target contains `utopia_proc_release`, but only its exact explicit
+`CloseMODULE` path is proven to dispatch module Close from user space. No
+assumption is made about cleanup on an abnormal process exit, optional garbage
+collection configuration, or recovery of an interrupted VDEC transaction.
+
+### 8.4 Architecture comparison and decision
+
+| Architecture | Acquisition | Isolation | CPU output | Cleanup | Verdict |
+|---|---|---|---|---|---|
+| Direct VDEC | `GetFreeStream` modifies global VDEC/HVD/MVD/VPU state | No external ownership or coexistence proof | No application-owned frame mapping/release contract | `Exit` can reach global task deletion | Rejected |
+| Utopia VDEC | Module `0x1a` creates a `0x2c` private object after a transient pool-0 check | Instance/file identity exists, but resource is immediately released and no stream is owned | No ES/FB/frame allocation or export | Instance delete is distinct from later global VDEC exit | Rejected |
+| Utopia VDEC exclusive | No observed public admission, availability event, or durable lease | No proof that HDMI3 leaves VDEC free or that TVOS cannot race | None | No complete outside-client rollback contract | Not testable |
+| OpenMAX | `MsVdecOpenInteral` calls global `GetFreeStream` | No independent Utopia owner; imports global MApi VDEC | Stock-owned CPU copy/detile path only | `OMX_FreeHandle` can call global VDEC exit | Static reference only |
+| MMSDK | Private item registration and current-item/slot checks | No client authorization or item-ownership contract | No FD, plane mapping, fence, or release token | Private delete/finalize sequence not recovered | Static research only |
+| MMPlayerService | Constructor service owns media graph and resources | Service-private, not an external lease | No application-owned decoded-image export | Service lifecycle is private | Do not touch |
+
+The rows distinguish direct target evidence from reference architecture as
+described above. They do not prove that no future sanctioned interface exists;
+they do prove that none of the recovered paths is a safe test route.
+
+### 8.5 MAIN, SUB, and N-stream finding
+
+The retained message `GetFreeStream Fail: Not Support Multi Main Stream. i:0`
+appears before session A's successful retained initialization. The closest
+VDEC3 reference searches used stream attributes and rejects another request
+whose *original stream* is MAIN; it has a parallel rejection for SUB. That
+explains the message as a logical-stream admission conflict. It does not prove
+that two hardware tasks were live, that the existing MAIN belonged to the
+calling process, or that MAIN may be borrowed after the failure.
+
+The public T1 revision has a different N-stream branch: it asks the driver for
+an available N stream and therefore is useful only as a family comparison.
+The target's `HAL_VPU_EX_GetFreeStream` generic-N table and HVD/MVD routing
+prove bookkeeping, while its runtime capacity and supported combinations are
+unrecovered. The only target-log fact is serial reuse of index 0. No MAIN,
+SUB, or N-stream configuration is a safe external test.
+
+### 8.6 Independent-session decision
+
+| Required property | Demonstrated? | Consequence |
+|---|---:|---|
+| Process/file-associated Utopia instance | Yes | Describes transport only |
+| Module Close dispatch on the normal explicit path | Yes | Teardown is state-changing |
+| PID-tagged framework resources in a close reference | Reference only | Does not establish target VDEC ownership |
+| Exclusive VDEC stream lease for an external process | No | Do not call `UtopiaOpen`/`GetFreeStream` |
+| Separate VDEC/HVD/MVD/VPU contexts from TVOS | No | Do not initialize or close VDEC |
+| Application-owned ES/FB/control allocation and cache contract | No | Do not submit compressed input |
+| Owned decoded-frame export/release contract | No | Do not connect VDEC to GLES |
+
+The direct PIP VDEC route remains rejected. The only permitted PIP data path
+is application-owned raw I420 to the GLES renderer. Further work may statically
+recover constructor ownership and an authorized export contract, but must not
+activate Utopia or resurrect `vdecprobe`.

@@ -7,6 +7,60 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — Utopia ABI is a process handle, not a VDEC lease
+
+This static-only result uses the retained target `liblinux.so` and
+`utpa2k.ko`, plus public Amazon T1 source at commit
+[`30772ada19cadc785c896987c13c026a830b95f6`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6/bootable/bootloader/uboot-mstar/t1/u-boot-2011.06/UTPA2-700.0.x/mxlib).
+The reference file `api/vdec_v3/apiVDEC_EX.c` is GPL-2.0-or-later; local SDK
+mirrors and target binaries remain unpublished. No target interface was
+opened or invoked.
+
+The target `liblinux.so` contains the Utopia user proxy. Its kernel-mode
+`UtopiaOpen` opens `/proc/utopia` and sends `UTOPIA_IOCTL_SetMODULE`
+(`0xc00c5501`); `UtopiaIoctl` sends `UTOPIA_IOCTL_IoctlMODULE`
+(`0xc0085503`); and target disassembly proves that `UtopiaClose` sends
+`UTOPIA_IOCTL_CloseMODULE` (`0xc0045504`) before closing the file descriptor.
+The target `utpa2k.ko` has the corresponding `utopia_proc_open`,
+`utopia_proc_ioctl`, and `utopia_proc_release` handlers, plus
+`VDEC_EXRegisterToUtopia`, `VDEC_EX_V2_Open`, `VDEC_EX_V2_IOctl`,
+`VDEC_EX_V2_Close`, and `VDEC_EX_adp_Ioctl`. The public framework design
+allocates a per-open instance/private record and has shared module/resource
+pools; the kernel reference records process-group PID for instances and
+currently obtained resources. This identifies the boundary, but neither an
+instance nor a file descriptor is a documented exclusive H.264 lease.
+
+Target `libapiVDEC.so` now makes the key narrow conclusion direct rather than
+reference-only. `VDEC_EXRegisterToUtopia` creates module `0x1a` with pool 0,
+registers exactly one resource with a two-byte private payload, and installs
+`VDEC_EX_V2_Open`, `VDEC_EX_V2_Close`, and `VDEC_EX_V2_IOctl`. Its Open obtains
+that pool-0 resource, reads its private payload, releases it immediately, then
+creates a 44-byte instance-private function-table object. Its Close repeats
+the short obtain/read/release sequence before deleting that object. The
+matching reference names the two-byte payload as two decoder-in-use bytes, but
+the target does not prove that its disabled reference tracking path is active.
+Thus the target proves that the resource is not held for the life of a V2
+instance; it is not a hardware reservation, stream lease, buffer allocation,
+or frame owner.
+
+Actual decoder selection is later performed by `GetFreeStream` against the
+global VDEC/HVD/MVD/VPU contexts. The target contains the same registration,
+adapter, stream-selection, and named-context families, but no proof that an
+external process receives separate resources or may coexist with TVOS. The
+retained `GetFreeStream Fail: Not Support Multi Main Stream. i:0` is explained
+by the reference VDEC3 check for an already-used logical MAIN stream; it is not
+proof of two active decode tasks and is not an acquisition protocol.
+
+The offline trace parser was corrected to preserve event order. It matches a
+release only to a preceding `(queue-index, private-token)` acquisition,
+reports orphan and duplicate releases separately, accepts reuse only after a
+release, and refuses to assign an unlabelled event while sessions overlap. On
+`dm_stock2.txt`, session A has 124 matched pairs, two orphan releases, no
+duplicate acquisition/release, and no active retained frame at exit. Eleven
+unit tests cover ordered pairing, orphan/double release, valid reuse,
+missing-security isolation, concurrent routing, truncation, close with live
+frames, and post-close events.
+
 ## Dec 7 — normalized constructor sessions rule out a multi-instance claim
 
 `scripts/analyze_stock_vdec_trace.py` is an offline parser for the retained
@@ -25,8 +79,9 @@ simultaneous H.264 tasks or capacity for an application-owned second stream.
 
 Session A records 124 display acquisitions and 126 releases. Each acquisition
 has a later release with the exact same `(queue index, private-data token)`;
-the two unmatched releases occur before the first retained acquisition and
-therefore belong to frames outside the trace window. The two queue indices
+the two unmatched releases are orphan events in the retained fragment. The
+parser cannot attribute them to a pre-window acquisition, a different session,
+or another cause. The two queue indices
 alternate evenly, and tokens 1010 through 1019 are reused only after release.
 This is direct target evidence for exact token-based constructor ownership. It
 does not yield a plane address, CPU mapping, image format, I420 copy API, or

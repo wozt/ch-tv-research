@@ -1,13 +1,38 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — Utopia is a process-bound transport to a shared VDEC
+> module, not an independent decoder-session API.** Static target analysis
+> proves the kernel-mode route from `liblinux.so` through `/proc/utopia` into
+> `utpa2k.ko`: `UtopiaOpen` selects a module on a per-file adapter, `Ioctl`
+> forwards an adapter-validated module command, and `UtopiaClose` explicitly
+> closes that module instance before the file descriptor. The target module
+> contains `VDEC_EXRegisterToUtopia`, `VDEC_EX_V2_Open`, `VDEC_EX_V2_IOctl`,
+> `VDEC_EX_V2_Close`, PID/resource bookkeeping, and the large
+> `VDEC_EX_adp_Ioctl` adapter. Target `libapiVDEC.so` additionally proves the
+> local VDEC registration is module `0x1a`, pool 0, with one two-byte resource:
+> its V2 Open only obtains/releases that resource, then creates a 44-byte
+> private function-table object; Close mirrors that short obtain/release before
+> deleting it. It is consequently not a decoder reservation. The library's
+> separate kernel-mode VDEC handle does not establish a durable lease either.
+> This proves an ABI boundary and a process lifetime, not a client-owned
+> hardware lease or TVOS isolation. A reference VDEC3 source
+> explains the retained `Not Support Multi Main Stream` message as an existing
+> MAIN logical-stream attribute; it neither proves concurrent hardware tasks
+> nor authorizes reuse of that stream. The ordered trace parser now reports
+> 124 valid acquire/release pairs and two unattributable orphan releases in
+> the retained fragment, with 11 offline lifecycle tests. No TV, Utopia,
+> VDEC, OMX, MMSDK, CMA, MMap, SHM, cache, or firmware operation was
+> performed. `tools/pip` remains I420-only and fail-closed. See
+> `analysis/video_decoding/MULTI_INSTANCE.md`.
+
 > **Dec 7, 2026 — the retained successful H.264 trace is serial, non-secure,
 > and does not provide an independent-session route.** A new offline parser
 > normalizes all three `dm_stock2.txt` sessions. They all use stream index 0,
 > H.264 codec 11, source mode 2, `bSecureModeEnable = 0`, setting `0x7800`,
 > and the same FB/VPU ranges. Session A has 124 `GetNextDispFrame` records;
 > every acquisition is matched to a later `ReleaseFrame` by its exact queue
-> index and private-data token, while two extra releases predate the retained
-> acquisition window. Session A closes before B starts, and B closes before C
+> index and private-data token, while two extra releases are orphaned within
+> the retained ordered fragment. Session A closes before B starts, and B closes before C
 > starts; B/C each reach task `0x4040` and first-frame-ready. The trace proves
 > neither two concurrent decoders, a spare stream, a resource lease, input
 > submission, a frame mapping, nor a CPU I420 export. It also refutes the

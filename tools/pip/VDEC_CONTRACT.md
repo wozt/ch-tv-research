@@ -802,6 +802,38 @@ No VDEC, NDEC, CMA, OMX, MMSDK, VMBX, MMap, physical-address, or stock-frame
 path is enabled. `MULTI_INSTANCE.md` has the evidence and architecture choice;
 no hardware protocol is justified yet.
 
+## Utopia transport gate (static-only, Dec. 7)
+
+The target's VDEC V2 path is not a direct userspace function-call ABI. Target
+`analysis/stock/mslib/utopia/liblinux.so` is a Utopia proxy: for kernel-mode
+modules it opens `/proc/utopia`, uses `SetMODULE` (`0xc00c5501`) to create a
+kernel module instance, passes subsequent module calls through
+`IoctlMODULE` (`0xc0085503`), and target disassembly shows that its normal
+close first issues `CloseMODULE` (`0xc0045504`). The target kernel has the
+matching proc handlers and VDEC adapter (`VDEC_EX_adp_Ioctl`), so the adapter
+remains a mandatory pointer-validation/marshalling boundary.
+
+This does not make the three ioctl encodings an interface for this project.
+Their VDEC command numbers and nested structures remain private; the user
+proxy passes caller pointers into a module-specific adapter. Target
+`libapiVDEC.so` directly confirms the same distinction for its V2 module:
+`VDEC_EXRegisterToUtopia` registers module `0x1a`, pool 0, and a single
+two-byte resource; its Open obtains/releases that resource before creating a
+44-byte instance-private function-table object, and its Close performs the
+same short obtain/release before deletion. It therefore neither holds a pool
+resource across the instance lifetime nor supplies an ES, FB, or frame
+allocation. The GPL family reference names a similar payload, but its source
+ABI must not be used as a target ABI. Hardware stream selection happens later in
+`GetFreeStream` against global VDEC/HVD/MVD/VPU contexts. Target symbols prove
+the same stages exist but do not grant an application an exclusive session,
+separate resource pool, or safe abnormal-exit cleanup.
+
+Accordingly `vdec_backend.c` must not open `/proc/utopia`, replay Utopia
+ioctls, call VDEC V2 directly, or translate the constructor VDEC adapter into
+an application ABI. The direct backend stays fail-closed. See
+`analysis/video_decoding/MULTI_INSTANCE.md` for the complete target/reference
+comparison and process/resource risks.
+
 ## OMX cross-check (static analysis, Dec. 6)
 
 The stock `libOMX.MStar.so` is an additional consumer of the same global VDEC

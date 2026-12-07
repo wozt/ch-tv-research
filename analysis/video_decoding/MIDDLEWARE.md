@@ -55,11 +55,12 @@ that two main streams coexist.
 `[T]` The frame log records two alternating display-queue indices,
 `0x50000` and `0x50001` (62 acquisitions each). The retained private-data
 tokens range from 1010 through 1019. Every one of the 124 acquisitions has a
-later release with the identical `(queue index, private-data token)` pair;
-the log also contains two releases before the first retained acquisition,
-which necessarily belong to frames acquired before this excerpt began. The
-last retained acquisition is released during exit. This is strong evidence
-for exact token return in the constructor path, but it does not expose plane
+later release with the identical `(queue index, private-data token)` pair. Two
+additional releases have no preceding matching acquisition in the retained
+ordered fragment. They may reflect an acquisition outside the retained window
+or a missing log line; the fragment cannot safely attribute them. The last
+retained acquisition is released during exit. This is strong evidence for
+exact token return in the constructor path, but it does not expose plane
 addresses, frame dimensions, an image mapping, or a client-transfer rule.
 
 The successive PTS values in the acquisition records are normally separated
@@ -301,8 +302,8 @@ recoverable from symbols alone.
 | `MMSDK_Play` / `MMSDK_Stop` | Validate and dispatch through the private media-item implementation. | State transition values, notifications, and whether either operation alters TVOS display or VPU-global state. |
 | `MMSDK_DeleteMediaItem` | Destroys the private item through its implementation. | Ordering against VDEC task exit, buffer release, VMBX unregister, and failure recovery. |
 | `MMSDK_Finalize` | Reaches porting-memory finalization and process-level cleanup after item teardown. | Whether it is safe while any stock client, item, worker, or VPU task exists. |
-| `MMSDK_DequeueVideoInputBuffer` / `MMSDK_CancelVideoInputBuffer` | Dispatch input-buffer requests to the private item/player object. | ES buffer descriptor, token ownership, valid state, cache operation, and whether arbitrary Annex-B input is accepted. |
-| `MMSDK_ES_PushPayload` / `MMSDK_ES_PushPayload64` | Exported compressed-input submission paths exist. | Payload structure, timestamp units, ownership until consume/cancel, and VDEC stream association. |
+| `MMSDK_DequeueVideoInputBuffer` / `MMSDK_CancelVideoInputBuffer` | Both reject slot 0 and slots above 9, reject null required pointers, verify that the slot's registered item is the current item, then call distinct private-item virtual methods (vtable offsets `+0x68` and `+0x6c`). | Input descriptor layout, token ownership, valid state, cache operation, and whether arbitrary Annex-B input is accepted. |
+| `MMSDK_ES_PushPayload` / `MMSDK_ES_PushPayload64` | Both apply the same 1--9 slot and current-item checks before private dispatch. The 32-bit form's debug path reads four 32-bit fields at offsets 0, 4, 8, and 12 of its non-null payload pointer; the 64-bit form has a different opaque envelope. | Payload layout/semantics, timestamp units, ownership until consume/cancel, and VDEC stream association. |
 | `MMSDK_GetThumbnail` / `MMSDK_SetPreviewMode` | Exported thumbnail/preview controls coexist with pipeline, display/XC, and JPEG-encoder dependencies. | Decode engine, source format, pixel format, output buffer owner, callback, and a client-owned image export. |
 
 `libmsrv_mmplayer.so` imports this MMSDK API and is the local engine layer.
@@ -328,6 +329,36 @@ sample. The local public-reference corpus remains limited to structural
 comparison: [Amazon MStar T1](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1)
 and the local-only Utopia mirror are not evidence that their private HVD or
 MMSDK ABI is compatible with this M7322 firmware.
+
+### 9.1 Compressed-input exports: recovered calling boundary, not a usable ABI
+
+Target ARM disassembly narrows the four exports without inventing parameter
+types. `MMSDK_ES_PushPayload` receives a slot in `r0` and one required pointer
+in `r1`; `MMSDK_ES_PushPayload64` has the same two-register entry boundary.
+`MMSDK_DequeueVideoInputBuffer` uses `r0`, `r1`, and `r2`, while
+`MMSDK_CancelVideoInputBuffer` uses `r0` and `r1`. The first register is
+zero-extended and only values 1 through 9 are admitted. Each wrapper checks
+that the slot has an object and that it is the active MMSDK item before it
+reaches the private implementation. These facts are target proof only of
+dispatch eligibility; they do not assign a type or an ownership rule to the
+pointer registers.
+
+The two queue/cancel wrappers resolve a private item and invoke separate
+virtual callbacks. The queue callback receives the two caller-supplied
+pointer/register values after object resolution; the cancel callback receives
+its one pointer/register value. Neither wrapper dereferences the client
+descriptor itself, so its size, fields, allocation domain, cache handoff, and
+the exact meaning of a success return cannot be recovered here. The PushPayload
+debug branch confirms that its payload points to at least four readable
+32-bit fields in that diagnostic path, but logging is not a stable ABI.
+
+This establishes a strict owner-mediated gateway rather than a standalone ES
+submission interface. In particular, a valid numeric slot is insufficient:
+the slot must already be registered to the framework's current private item.
+No target evidence connects an outside process to that registration, proves a
+client-created item is authorized, or proves a submitted payload is owned only
+until a documented completion/cancel event. These exports remain static
+research subjects and are not integrated into `tools/pip`.
 
 ## 10. Resource provider, control memory, and submission verdict (Dec. 7)
 
