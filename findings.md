@@ -7,6 +7,45 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — VDEC arbitration is global; last task resets the VPU
+
+Static target analysis of `utpa2k.ko`, cross-checked against the public Amazon
+T1 VDEC/VPU sources and the retained local Utopia mirror, separates stream
+bookkeeping from decoder capacity and ownership. `HAL_VPU_EX_GetFreeStream`
+uses a VPU mutex and a 16-entry table. Main/sub requests scan suitable table
+entries, MVC reserves entries 0 and 1 together, and generic N requests map to
+a fixed table index. HVD obtains a matching HVD slot and rolls the VPU marker
+back when the paired acquisition fails. The table has no recovered PID, client
+token, or process-specific reference count; it is coordination state.
+
+`HAL_VPU_EX_TaskCreate` uses a global task counter. Its first-task branch
+performs VPU firmware/controller and shared-control initialization; a later
+task uses per-task hardware setup and existing firmware. `HAL_VPU_EX_TaskDelete`
+issues a delete command, clears the selected task, decrements the same counter,
+and calls software reset plus global VPU deinit when it becomes zero. This
+proves a constructor-managed multi-task model, not safe `Exit` isolation for a
+process outside that constructor.
+
+NDEC records main/sub block IDs separately for FB1, FB2, and bitstream ranges,
+preventing overlap through global allocator block lists and freeing only IDs
+recorded for the departing stream. It has no process-owner field or physical
+memory creation step. MBoot creates the MMap layout; `libMMAPInfo`/`PT_MMAP`
+later look up metadata, then VDEC/NDEC register or subdivide existing ranges.
+A lookup is not a lease.
+
+The historical `ES Reader Check timeout` is now narrowed. After a task command,
+target `HAL_VPU_EX_CheckEsReaderSupport` polls HVD selector `0x1316` for state
+`2` with a one-second deadline; success then branches via selector `0x1315`
+and may write `0x1112`. The field semantics and writer remain unknown. The
+timeout is a late readiness symptom, not proof of a CMA, NDEC, or single
+missing-precondition failure.
+
+MMSDK exposes an internal media-item lifecycle and preview/thumbnail strings,
+but no recovered external stream lease or owned-frame export. OMX is likewise
+a global-VDEC client, not a session manager. No hardware activity occurred;
+the backend remains fail-closed. Full evidence and the five-route decision are
+in `analysis/video_decoding/MULTI_INSTANCE.md`.
+
 ## Dec 7 — Exact VDEC-tag consumers and target IOMMU gate recovered
 
 The literal tag inventory now covers the local constructor ELF, executables,

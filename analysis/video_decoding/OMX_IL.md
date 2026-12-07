@@ -392,3 +392,23 @@ Before a hardware proposal can be submitted, static work must demonstrate:
 
 Until all five are proven, no `OMX_Init`, component enumeration, handle
 creation, VDEC action, or resource allocation is authorised on the TV.
+
+## 9. OMX is a resource client, not a secondary-session manager (Dec. 7)
+
+The recovered lifecycle rules out a common interpretation. `OMX_Init` and
+`OMX_Deinit` manage core state; `OMX_GetHandle` and `OMX_FreeHandle` manage
+component objects; `MsVdecOpenInteral` acquires a global VDEC stream;
+`MsVdecInit` consumes pre-existing MMap records and registers their ranges;
+and `MsVdecClose` reaches VDEC exit. The core has retries and close/reopen
+error paths, but no independent allocator or externally visible lease manager.
+
+For `OMX.MS.AVC.Decoder`, this is arbitration over global VDEC state, not a
+mode that joins TVOS's session. No target proof exists for second-instance
+admission, client identity, a process-safe reference count, a new NDEC range,
+an owned output surface, or a close that cannot become the VPU last-task
+close. The disabled IOMMU helper only removes one unproven input-memory path.
+
+OMX is retained solely as a static reference for wire layout, preset order,
+CPU-copy logic, and frame-token handling. It must not be instantiated as a
+resource-management test before a constructor-approved stream/session lease
+proves allocation and teardown isolation.

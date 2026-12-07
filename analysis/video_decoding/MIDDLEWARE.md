@@ -185,3 +185,45 @@ pre-task contract: valid allocation ownership, registered ranges, full
 pre-init controls, shared global context coexistence, and cache protocol were
 all absent or unproven in the old path. The timeout itself is still not proof
 that any single missing item caused the failure.
+
+## 8. Session-management and secondary-feature audit (Dec. 7)
+
+The target exports a complete-looking MMSDK lifecycle:
+`MMSDK_Initialize`, `MMSDK_CreateMediaItem`, `MMSDK_Play`, `MMSDK_Stop`,
+`MMSDK_DeleteMediaItem`, and `MMSDK_Finalize`, with preview and thumbnail
+operations. This is constructor infrastructure, not a recovered public client
+contract.
+
+The qualified static lifecycle is:
+
+```text
+MMSDK_Initialize
+  -> MApp_MediaCodec_Initialize (global VMBX worker/infrastructure)
+  -> MMSDK_CreateMediaItem (media type 2 video path)
+       -> MMAP metadata/resource set + 0x190 media configuration
+       -> VMBX registration/enable + private messages
+       -> VDP validates 0x30e20 shared configuration
+       -> VDP installs its internal record and enters VDEC
+  -> Play / Stop -> DeleteMediaItem
+  -> MApp_MediaCodec_Destroy / MMSDK_Finalize
+```
+
+No export was found that returns a client-owned VDEC stream lease, frame
+descriptor, plane mapping, fence, or release token.
+`MMSDK_DequeueVideoInputBuffer` and `MMSDK_CancelVideoInputBuffer` concern
+compressed *input* buffering, while the known data-buffer IPC returns scalar
+information rather than an image. Guessing a media item, VMBX packet, or
+0x30e20 configuration would skip the constructor's ownership and teardown.
+
+Target strings also prove preview/thumbnail code (`MM_BeginPreview`,
+`MM_StopPreview`, `MM_StartThumbnail`, `MMSDK_SetPreviewMode`, and
+`MMSDK_GetThumbnail`). They route through MMPlayerService, the pipeline
+manager, and stock display/XC code. The product configuration reports
+`PIP_ENABLE=0`; neither this nor DLNA/WiDi/media-browser strings demonstrates
+a secondary H.264 task, HDMI3 coexistence, isolated resources, or an
+image-export ABI. These are research targets, not APIs to call.
+
+The next acceptable middleware proof is narrower than replaying
+`MMSDK_CreateMediaItem`: a documented client identity/authorization, complete
+create/delete ownership, and an owned-frame export/release interface. Without
+all three, an MMSDK route cannot progress to hardware validation.

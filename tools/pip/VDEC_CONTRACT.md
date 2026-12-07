@@ -717,6 +717,35 @@ target structures; callback registration conditions; CPU/VPU cache
 synchronization; ES ownership; and exact frame release path.
 Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA call is safe.
 
+## Multi-instance arbitration conclusion (static-only, Dec. 7)
+
+Target `utpa2k.ko` has multi-stream bookkeeping, not an application ownership
+API. `HAL_VPU_EX_GetFreeStream` serializes and marks one of 16 generic VPU
+table records; HVD pairs its own slot with that VPU slot and rolls it back on
+failure. `HAL_VPU_EX_TaskCreate` uses a first-task global firmware/controller
+path and a later per-task path. `HAL_VPU_EX_TaskDelete` decrements the same
+global count and, on zero, reaches software reset and global VPU deinit.
+
+NDEC tracks blocks by global stream index, never PID or external client. It
+only subdivides constructor-registered ranges. MMap reservations are created
+by MBoot's boot layout; TVOS/MMSDK later look them up as metadata, while
+VDEC/NDEC register and subdivide them. Lookup never transfers ownership.
+
+The target ES Reader timeout is a post-command HVD/VPU readiness poll:
+selector `0x1316` must become `2` within one second. The writer/type and all
+target preconditions remain unrecovered, so it is a late-init symptom rather
+than proof of a specific allocator failure.
+
+The backend remains deliberately narrow:
+
+```text
+application-owned I420 producer -> bounded frame queue -> GLES renderer
+```
+
+No VDEC, NDEC, CMA, OMX, MMSDK, VMBX, MMap, physical-address, or stock-frame
+path is enabled. `MULTI_INSTANCE.md` has the evidence and architecture choice;
+no hardware protocol is justified yet.
+
 ## OMX cross-check (static analysis, Dec. 6)
 
 The stock `libOMX.MStar.so` is an additional consumer of the same global VDEC

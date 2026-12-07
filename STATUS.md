@@ -1,5 +1,23 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — constructor multi-instance arbitration is real, but it is
+> global coordination rather than a safe external-client contract.** Target
+> `utpa2k.ko` statically proves mutexed VPU stream reservation across a
+> 16-entry bookkeeping table and paired HVD/VPU allocation. That does not
+> prove sixteen hardware decoders: the closest M7322 reference exposes two,
+> while target firmware capacity remains unknown. `HAL_VPU_EX_TaskCreate` has
+> separate first-task global firmware/controller setup and later per-task
+> setup. `HAL_VPU_EX_TaskDelete` decrements a shared task count and calls
+> software reset plus global VPU deinitialization when it reaches zero. NDEC
+> owns blocks by global stream index, never process identity, and only
+> subdivides constructor-registered ranges. The ES Reader timeout is now an
+> exact post-command HVD/VPU readiness poll (`0x1316` must become `2` within
+> one second), not a direct CMA error. MMSDK and OMX remain constructor
+> clients with no recovered external lease or owned-frame export. No VDEC,
+> OMX, CMA, MMap, MMSDK, cache, TV, or firmware operation was performed.
+> `tools/pip` remains fail-closed and accepts only application-owned I420.
+> See `analysis/video_decoding/MULTI_INSTANCE.md`.
+
 > **Dec 7, 2026 — the target tags are real, but stock OMX explicitly disables
 > its IOMMU ES helper and no VDEC-to-MMA route is proven.** The target DT has
 > `vdec_fb` (236 MiB) and `vdec_es` (16 MiB), both `heaptype = 0`, `miu = 0`.

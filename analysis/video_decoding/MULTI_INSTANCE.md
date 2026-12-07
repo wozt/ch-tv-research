@@ -232,3 +232,174 @@ descriptor and fence ownership, exactly-once frame release, and teardown that
 cannot reset or free TVOS resources. Until then, the VDEC backend remains
 fail-closed. The existing GPU renderer continues to accept only buffers owned
 by this application.
+
+## 7. Target stream arbitration and VPU lifecycle (Dec. 7)
+
+This update separates a *stream slot* from a hardware decoder. It is based on
+static disassembly of target `utpa2k.ko`, cross-checked against the GPL Amazon
+T1 tree at [`30772ada19cadc785c896987c13c026a830b95f6`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1/tree/30772ada19cadc785c896987c13c026a830b95f6/bootable/bootloader/uboot-mstar/t1/u-boot-2011.06/UTPA2-700.0.x/mxlib)
+and the local non-published Utopia mirror. No VDEC, OMX, CMA, MMap, SHM, or TV
+operation was performed.
+
+### 7.1 What `GetFreeStream` reserves
+
+Target `HAL_VPU_EX_GetFreeStream` (`0x003658f0`, 0x21c bytes) takes a VPU
+mutex and changes a state byte in a 16-entry VPU stream table:
+
+| Request | Selection | Marker | Result |
+|---|---|---|---|
+| Main | Scan 16 entries for a main-bit ID in `NONE` state | `GET` | matching encoded ID or zero |
+| Sub | Scan 16 entries for a sub-bit ID in `NONE` state | `GET` | matching encoded ID or zero |
+| MVC | Require entries 0 and 1 unused | `GET_MVC` in both | MVC main-view ID or zero |
+| Generic N | Accept only values 3 through 18, bind `N` to entry `N - 3` | `GET` | that entry's ID or zero |
+
+`HAL_VPU_EX_ReleaseFreeStream` maps an encoded ID back to index 0, 1, or an
+N-stream low nibble, then clears `GET` or both MVC markers. It is rollback for
+a failed paired allocation, not a process ownership release. No PID, client
+token, process lease, or process-specific reference count was recovered.
+
+`MApi_VDEC_EX_V2_GetFreeStream` adds another lock and routes H.264/HVD through
+`MDrv_HVD_EX_GetFreeStream`; MVD and MJPEG use their own drivers. HVD gets a
+VPU slot and a matching HVD slot, rolling the VPU reservation back if the HVD
+step fails. It also executes target security/TEE branches before selection.
+Thus `GetFreeStream` mutates global state and remains prohibited as a probe.
+
+The 16 generic records do **not** prove sixteen hardware decoders. The closest
+public M7322 header exposes `VDEC_EX_V2_MAX_DEC_NUM = 2`, while the family
+implementation models main/sub and exclusive MVC. Target firmware capacity,
+codec mixing, and concurrent H.264 capacity remain unknown. The supported
+conclusion is **16 software records; hardware capacity not demonstrated**.
+
+### 7.2 First task versus later task
+
+The target task creator is `HAL_VPU_EX_TaskCreate` (`0x0036a6f4`, 0xdc4
+bytes). Its direct calls establish this state machine:
+
+```text
+reserved VPU/HVD stream
+  -> take global VPU mutex and derive task offset from stream ID
+  -> task count == 0: global VPU/FW/controller/shared-control setup
+     task count > 0: per-task hardware setup with already-live firmware
+  -> configure share-info, mode, BBU/code/bitstream/frame parameters
+  -> issue HVD/VPU create-task command; flush/read controller memory
+  -> wait for task-command-ready acknowledgement
+  -> run target ES Reader readiness check
+  -> record decoder type; increment global task count
+```
+
+The target directly calls `MsOS_VA2PA`, `MsOS_PA2KSEG1`, `MsOS_ReadMemory`,
+`MsOS_FlushMemory`, `HAL_VPU_EX_IQMem_Init`, `HAL_VPU_EX_InitMVDSHM`, and
+`HAL_HVD_EX_SetCmd`; it has no direct MMA-provider call. The GPL family source
+corroborates that the first task loads/configures the controller, while a later
+task initializes task-local hardware, optionally loads VLC data, and uses the
+existing VPU firmware. It also checks a second-task firmware workspace before
+the create command. This is constructor coordination, not independent task
+creation: target rollback after any pre-increment failure is not reconstructed.
+
+### 7.3 Last-task deletion is global
+
+Target `HAL_VPU_EX_TaskDelete` (`0x003665bc`, 0x588 bytes) sends a
+delete-task command, waits for the task state, clears selected task/decoder
+state, releases external stream state, and decrements the same global count
+under the VPU mutex. Target disassembly directly reaches
+`HAL_VPU_EX_ReleaseExtStream`, `HAL_VPU_EX_SwRst`, and `HAL_VPU_EX_DeInit`.
+
+```text
+per-stream Exit -> delete-task acknowledgement -> decrement shared task count
+  count != 0 -> clear selected share-info; per-task hardware deinit
+  count == 0 -> software reset + global VPU deinit + clear all task state
+```
+
+The public family source supplies names to the target branches and shows
+timeout handling marks firmware state failed. It does not make the target
+timeout route safe. Most importantly, a zero transition resets/deinitializes
+the VPU. An external process cannot prove that a shared count includes every
+TVOS task or that a stale context view cannot corrupt it. Independent `Exit`
+is therefore not safe.
+
+### 7.4 Named SHM coordinates, but does not isolate clients
+
+Target userspace has named VDEC/VPU/HVD/MVD shared contexts; the target kernel
+has a separate registry whose allocation/free semantics differ. The GPL
+reference's `_VDEC_Init_Share_Mem` creates and zeroes `"Linux VDEC driver"` for
+a first client, while a later process attaches the existing `VDEC_EX_CTX` and
+restores register bases. That context contains `bUsed`, per-stream attributes,
+NDEC state, and the API mutex. It is evidence for family cross-process
+coordination, not an external-client authorization. Target evidence contains
+the same named VDEC context and global registries, but no compatible layout,
+PID/client authorization, lease, or safe external constructor is recovered.
+
+### 7.5 NDEC is stream-index allocation, not a new-memory provider
+
+Target V2 initialization mutex-protects NDEC registration/use before task
+start. It accepts frame classes 1/2/3 and bitstream classes 0x101/0x102;
+OMX's 0x201 is not accepted by that NDEC registration switch. The reference
+allocator has one main allocator, a fixed block pool, optional nested
+allocators, and one record per stream index:
+
+| Record | Block IDs | Behaviour |
+|---|---|---|
+| FB1 / `FB_MAIN` | `FB1Main`, `FB1Sub` | Split/record the stream's frame range |
+| FB2 / `FB_SUB` or bandwidth | `FB2Main`, `FB2Sub` | Same, optionally second CMA pool |
+| BS / `BS_MAIN` or `BS_SUB` | `BS1Main`, `BS1Sub` | Split/record bitstream range |
+
+Blocks are marked allocated, recorded by stream index, and released from those
+same IDs; no process field exists. Nested blocks may deliberately subdivide a
+parent but cannot be fabricated by a caller. The target dynamic-CMA callback
+also consumes these registered per-stream records and reports ranges to HVD;
+it does not create physical memory. NDEC can partition constructor-registered
+ranges among constructor-managed streams, but cannot grant TVOS reservations
+to our process.
+
+### 7.6 Boot ownership and real secondary-feature evidence
+
+```text
+MBoot parses CONFIG:mmap.ini and supplies LX_MEM/LX_MEM2 layout
+  -> Linux receives RAM banks and vendor MIOMAP/MPOOL services
+  -> TVOS/libMMAPInfo and PT_MMAP read metadata
+  -> MMSDK/OMX select existing records and VDEC registers ranges
+  -> NDEC subdivides registered ranges by global stream index
+```
+
+`PT_MMAP_GetBuffer` copies metadata; it never creates a reservation, maps a
+new owner, or installs a lease. The known VDPLAYER/AVPLAYER/WiDi/VDEC entries
+therefore remain constructor-owned boot reservations.
+
+Static strings identify media/USB/DLNA playback, preview/thumbnail, WiDi, and
+legacy PiP control. None proves a separate H.264 decoder beside HDMI3:
+
+| Feature | Evidence | Missing proof |
+|---|---|---|
+| Media, USB, DLNA | MMSDK/MDMP/media-browser interfaces | Concurrent decode and CPU-frame export |
+| Preview, thumbnails | `MM_BeginPreview`, `MMSDK_SetPreviewMode`, `MMSDK_GetThumbnail` | General session API, HDMI3 coexistence, owned frames |
+| WiDi | WiDi service strings and WIDI buffer label | Active product support and VDEC allocation route |
+| Legacy PiP | Control/pipeline strings; product config says `PIP_ENABLE=0` | Supported lifecycle; this remains an unsafe dead end |
+
+Preview/PiP paths reach stock pipeline/XC display code and are not to be
+invoked.
+
+### 7.7 ES Reader condition and architecture decision
+
+`HAL_VPU_EX_CheckEsReaderSupport` is called from target task creation at
+`0x0036b104`, after command submission and a shared-memory read. It derives a
+task index from the encoded stream ID. In applicable states it queries HVD
+selector `0x1316`: zero bypasses the poll; otherwise it must become `2` within
+one second. It then reads `0x1315`; a zero result writes `0x1112 = 3`, while a
+non-zero result clears TSP input and retries. The timeout therefore means the
+`0x1316 == 2` acknowledgement did not arrive. The selector type/writer and
+the exact missing prerequisite are not recovered. Allocation ownership,
+registered ranges, VPU shared control, cache ordering, source/mode, security,
+and firmware communication remain hypotheses, not causes.
+
+| Route | Evidence | Missing proof | Decision |
+|---|---|---|---|
+| A. Direct VDEC/new allocation | No target-safe provider | Allocation, cache, task, teardown | Rejected |
+| B. Direct VDEC/NDEC | Stream-index subdivision exists | External authorization/ownership | Rejected |
+| C. OpenMAX | Correct order and tokens partly known | Stock ownership, global exit, output release | Static reference only |
+| D. MMSDK session | Constructor resource path exists | Authorized session, destroy, owned-frame export | Best static-research route |
+| E. Existing service | Playback/preview/thumbnail controls | Compressed input plus owned images IPC | Not demonstrated |
+
+No validation protocol is justified. The first required proof is a documented,
+externally authorized session/stream lease whose allocation, rollback, and
+close cannot alter TVOS's global task count. Until then `tools/pip` accepts
+only application-owned I420 frames.
