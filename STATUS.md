@@ -1,22 +1,23 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
-> **Dec 7, 2026 — constructor multi-instance arbitration is real, but it is
-> global coordination rather than a safe external-client contract.** Target
-> `utpa2k.ko` statically proves mutexed VPU stream reservation across a
-> 16-entry bookkeeping table and paired HVD/VPU allocation. That does not
-> prove sixteen hardware decoders: the closest M7322 reference exposes two,
-> while target firmware capacity remains unknown. `HAL_VPU_EX_TaskCreate` has
-> separate first-task global firmware/controller setup and later per-task
-> setup. `HAL_VPU_EX_TaskDelete` decrements a shared task count and calls
-> software reset plus global VPU deinitialization when it reaches zero. NDEC
-> owns blocks by global stream index, never process identity, and only
-> subdivides constructor-registered ranges. The ES Reader timeout is now an
-> exact post-command HVD/VPU readiness poll (`0x1316` must become `2` within
-> one second), not a direct CMA error. MMSDK and OMX remain constructor
-> clients with no recovered external lease or owned-frame export. No VDEC,
-> OMX, CMA, MMap, MMSDK, cache, TV, or firmware operation was performed.
-> `tools/pip` remains fail-closed and accepts only application-owned I420.
-> See `analysis/video_decoding/MULTI_INSTANCE.md`.
+> **Dec 7, 2026 — the ES Reader condition is an exact shared-memory
+> handshake, not an allocator diagnostic.** Target `utpa2k.ko` proves that
+> `HAL_HVD_EX_GetData(stream, 0x1316)` reads one byte at HVD shared-memory
+> offset `+0x1005`, after `MsOS_ReadMemory`. `HAL_HVD_EX_SetData(stream,
+> 0x1112, value)` writes and flushes that same byte. After task-command
+> submission, `HAL_VPU_EX_TaskCreate` calls `HAL_VPU_EX_CheckEsReaderSupport`:
+> nonzero state is polled for one second until it becomes `2`, then the host
+> writes `3` as its acknowledgement. Selector `0x1315` is a different shared
+> byte's bit 3 at `+0xe5a`; if set, it clears TSP input before the same
+> acknowledgement. It does not cause a retry. The target has no recovered
+> host write of state `2`, so its VPU/HVD firmware is the high-confidence
+> producer, contingent on valid registered shared control memory. The old
+> prototype logged ShareInfo address `0xffffffff` and then this timeout: that
+> is consistent with the missing registration, but is not proof of a single
+> cause. MMSDK/OMX still expose no independent session lease or owned-frame
+> export. No VDEC, OMX, CMA, MMap, MMSDK, cache, TV, or firmware operation was
+> performed. `tools/pip` remains fail-closed and accepts only
+> application-owned I420. See `analysis/video_decoding/MULTI_INSTANCE.md`.
 
 > **Dec 7, 2026 — the target tags are real, but stock OMX explicitly disables
 > its IOMMU ES helper and no VDEC-to-MMA route is proven.** The target DT has

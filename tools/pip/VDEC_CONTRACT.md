@@ -648,12 +648,17 @@ bookkeeping, not an ownership boundary between TVOS and a new process.
 
 The target string `Task %d ES Reader Check timeout` has an exact relocation to
 `HAL_VPU_EX_CheckEsReaderSupport` at `0x0036514c` in `utpa2k.ko`. The function
-is called from `HAL_VPU_EX_TaskCreate` at `0x0036b104`, after a VPU command has
-been issued. For supported stream/codec cases it polls HVD data selector
-`0x1316` for state `2` for up to one second, using `MsOS_ReadMemory` between
-polls. Its timeout path emits that string. It is therefore a VPU task-start
-readiness failure, not a message emitted by CMA allocation, NDEC block
-registration, `GetNextDispFrame`, or `ReleaseFrame`.
+is called from `HAL_VPU_EX_TaskCreate` at `0x0036b104`, immediately after
+`HAL_HVD_EX_SetCmd` and `MsOS_ReadMemory`. For supported stream/codec cases it
+polls HVD data selector `0x1316` for state `2` for up to one second, using
+`MsOS_ReadMemory` between polls. Target `HAL_HVD_EX_GetData` reads selector
+`0x1316` as an unsigned byte at HVD shared memory `+0x1005`; its matching host
+setter, selector `0x1112`, writes and flushes that same byte. Success writes
+`3`. No host write of `2` was found, so VPU/HVD firmware is the
+high-confidence producer once shared control has been registered. Its timeout
+path emits that string. It is therefore a VPU task-start readiness failure,
+not a message emitted by CMA allocation, NDEC block registration,
+`GetNextDispFrame`, or `ReleaseFrame`.
 
 The HVD path reaches that task creator from `HAL_HVD_EX_InitRegCPU` at
 `0x003629ec`; separate MVD and MJPEG task paths also call the same creator.
@@ -732,9 +737,12 @@ by MBoot's boot layout; TVOS/MMSDK later look them up as metadata, while
 VDEC/NDEC register and subdivide them. Lookup never transfers ownership.
 
 The target ES Reader timeout is a post-command HVD/VPU readiness poll:
-selector `0x1316` must become `2` within one second. The writer/type and all
-target preconditions remain unrecovered, so it is a late-init symptom rather
-than proof of a specific allocator failure.
+selector `0x1316` reads shared byte `+0x1005`, which must become `2` within
+one second, then the host writes `3` through selector `0x1112`. Selector
+`0x1315` is bit 3 at separate offset `+0xe5a`; it only causes TSP input to be
+cleared before the same acknowledgement. The firmware instruction producing
+state `2` and all target preconditions remain unrecovered, so this is a
+late-init symptom rather than proof of a specific allocator failure.
 
 The backend remains deliberately narrow:
 

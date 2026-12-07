@@ -227,3 +227,46 @@ The next acceptable middleware proof is narrower than replaying
 `MMSDK_CreateMediaItem`: a documented client identity/authorization, complete
 create/delete ownership, and an owned-frame export/release interface. Without
 all three, an MMSDK route cannot progress to hardware validation.
+
+## 9. MMSDK and MMPlayerService boundary: what the exported API does prove
+
+The target `libmmsdk.so` export table contains the following entry points. The
+table records direct static evidence, rather than treating export names as a
+complete or supported application ABI. The library is stripped, so the exact C
+prototypes, opaque item layout, callback ABI, and failure codes are not yet
+recoverable from symbols alone.
+
+| Entry point | Directly observed local behaviour | What remains unproved |
+|---|---|---|
+| `MMSDK_Initialize` | Initializes MMSDK process state, including porting memory state and synchronization objects; the wider initialization path uses `MApp_MediaCodec_Initialize`. | Caller identity, required application type/configuration, and whether an independent process is authorized. |
+| `MMSDK_CreateMediaItem` | Media type `2` reaches `videoCreateMedia`, constructs a 0x190-byte item configuration, consults MMAP metadata, and drives private VMBX setup. | Item parameter layout, resource owner, session identifier semantics, and rollback contract. |
+| `MMSDK_Play` / `MMSDK_Stop` | Validate and dispatch through the private media-item implementation. | State transition values, notifications, and whether either operation alters TVOS display or VPU-global state. |
+| `MMSDK_DeleteMediaItem` | Destroys the private item through its implementation. | Ordering against VDEC task exit, buffer release, VMBX unregister, and failure recovery. |
+| `MMSDK_Finalize` | Reaches porting-memory finalization and process-level cleanup after item teardown. | Whether it is safe while any stock client, item, worker, or VPU task exists. |
+| `MMSDK_DequeueVideoInputBuffer` / `MMSDK_CancelVideoInputBuffer` | Dispatch input-buffer requests to the private item/player object. | ES buffer descriptor, token ownership, valid state, cache operation, and whether arbitrary Annex-B input is accepted. |
+| `MMSDK_ES_PushPayload` / `MMSDK_ES_PushPayload64` | Exported compressed-input submission paths exist. | Payload structure, timestamp units, ownership until consume/cancel, and VDEC stream association. |
+| `MMSDK_GetThumbnail` / `MMSDK_SetPreviewMode` | Exported thumbnail/preview controls coexist with pipeline, display/XC, and JPEG-encoder dependencies. | Decode engine, source format, pixel format, output buffer owner, callback, and a client-owned image export. |
+
+`libmsrv_mmplayer.so` imports this MMSDK API and is the local engine layer.
+`libmmplayerservice.so` imports its preview/thumbnail methods
+(`MM_BeginPreview`, `MM_StopPreview`, `MM_StartThumbnail`, and
+`MM_StopThumbnail`), while the client-side Binder library resolves the
+`mmplayer` service (`mstar.IMMPlayerService` / `mstar.IMMPlayer`). This proves
+a service/client split, but not a generic headless-decode service: the only
+recovered video-buffer Binder query returns two scalar `int32` values and no
+file descriptor, image, mapping, fence, or release token.
+
+The static thumbnail evidence is consequently negative for the current goal.
+The presence of `PT_encodeJpeg` and display/pipeline dependencies makes a
+stock-owned preview/capture pipeline plausible, but neither establishes that a
+thumbnail is hardware-decoded nor exposes application-owned YUV/RGB pixels.
+No thumbnail, preview, MMSDK, Binder, VMBX, or service action may be used as a
+probe until its complete session and output-ownership contract is recovered.
+
+The targeted public-source check was also negative: exact searches for
+`HAL_VPU_EX_CheckEsReaderSupport`, `MMSDK_DequeueVideoInputBuffer`, and
+`MMSDK_GetThumbnail` returned no publicly indexed implementation or client
+sample. The local public-reference corpus remains limited to structural
+comparison: [Amazon MStar T1](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1)
+and the local-only Utopia mirror are not evidence that their private HVD or
+MMSDK ABI is compatible with this M7322 firmware.

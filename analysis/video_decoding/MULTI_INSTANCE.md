@@ -151,7 +151,9 @@ The existing ES Reader failure fits this boundary. The target string is in
 `HAL_VPU_EX_CheckEsReaderSupport` (`0x0036514c`), called by task creation
 after firmware/configuration work, command submission, and shared-control
 handling. It waits up to one second for HVD selector `0x1316` to report `2`.
-It is a late task-readiness failure, not direct evidence of a CMA failure.
+This selector reads the byte at HVD shared-memory `+0x1005`; the paired host
+setter `0x1112` writes and flushes that same byte. It is a late task-readiness
+failure, not direct evidence of a CMA failure.
 
 Consequently, a free stream ID alone cannot demonstrate that task creation is
 safe. It may still require framework-owned memory records, callback state,
@@ -381,15 +383,36 @@ invoked.
 ### 7.7 ES Reader condition and architecture decision
 
 `HAL_VPU_EX_CheckEsReaderSupport` is called from target task creation at
-`0x0036b104`, after command submission and a shared-memory read. It derives a
-task index from the encoded stream ID. In applicable states it queries HVD
-selector `0x1316`: zero bypasses the poll; otherwise it must become `2` within
-one second. It then reads `0x1315`; a zero result writes `0x1112 = 3`, while a
-non-zero result clears TSP input and retries. The timeout therefore means the
-`0x1316 == 2` acknowledgement did not arrive. The selector type/writer and
-the exact missing prerequisite are not recovered. Allocation ownership,
-registered ranges, VPU shared control, cache ordering, source/mode, security,
-and firmware communication remain hypotheses, not causes.
+`0x0036b104`, immediately after a `HAL_HVD_EX_SetCmd` submission and
+`MsOS_ReadMemory`. It derives a task index from the encoded stream ID. In
+applicable states it queries HVD selector `0x1316`: zero bypasses the poll;
+otherwise it must become `2` within one second. Target `HAL_HVD_EX_GetData`
+implements that selector as an unsigned byte at HVD shared-memory `+0x1005`.
+The paired setter `0x1112` stores an unsigned byte at the same offset and
+flushes memory; success writes `3`. Thus this is a bidirectional CPU/VPU
+handshake. No host writer of `2` was recovered, so VPU/HVD firmware is the
+high-confidence producer, conditioned on a valid shared-control registration.
+
+Selector `0x1315` is independent: it returns bit 3 of shared byte `+0xe5a`.
+When set, task creation calls `HAL_EX_ClearTSPInput` and then still writes
+`0x1112 = 3`; it does **not** retry the state-2 poll. The target symbolic names
+are unavailable and the closest public headers lack these fields, so the
+numeric selectors must not be assigned a reference-source enum name. The
+historical invalid ShareInfo address (`0xffffffff`) followed by this timeout
+is consistent with missing shared-control registration, but does not prove the
+specific omitted action. Allocation ownership, registered ranges, VPU shared
+control, cache ordering, source/mode, security, and firmware communication
+remain hypotheses, not causes.
+
+The triggering operation is identified only at the safe level supported by the
+target: `TaskCreate` invokes `HAL_HVD_EX_SetCmd` with a task-specific selector
+and a packed argument containing the task/firmware context, then reads memory
+and enters the handshake. The final command's symbolic selector and firmware
+handler are not recoverable from the stripped target binary, so they must not
+be fabricated from a public HVD variant. The first task additionally takes the
+global firmware/controller path; later tasks use existing global state before
+their per-task setup. No evidence yet distinguishes their `+0x1005` state
+machine or grants safe coexistence with TVOS.
 
 | Route | Evidence | Missing proof | Decision |
 |---|---|---|---|

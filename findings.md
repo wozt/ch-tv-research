@@ -7,6 +7,32 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — ES Reader is a VPU/HVD shared-byte handshake; no retry is safe
+
+Static disassembly of the target `utpa2k.ko` resolves the three previously
+opaque selectors in `HAL_VPU_EX_CheckEsReaderSupport` without assigning
+unverified public-source names. `HAL_HVD_EX_GetData(stream, 0x1316)` obtains
+the HVD shared-memory address, executes the normal memory-read barrier, and
+returns the unsigned byte at `+0x1005`. Its paired host setter,
+`HAL_HVD_EX_SetData(stream, 0x1112, value)`, writes the same byte and calls
+`MsOS_FlushMemory`. The check skips zero, otherwise polls for state `2` for
+one second, then sets the byte to `3`. No target CPU path recovered here
+writes state `2`; from the host's perspective the VPU/HVD firmware is the
+high-confidence producer, but its exact instruction remains unavailable.
+
+`HAL_HVD_EX_GetData(stream, 0x1315)` instead returns bit 3 of byte `+0xe5a`.
+When it is set, the check calls `HAL_EX_ClearTSPInput`, then performs the same
+`0x1112 = 3` acknowledgement. It does not retry the state-2 poll. The closest
+public Utopia headers do not contain the target's `+0x1005` extension or a
+matching selector name, so their enums must not be projected onto this ABI.
+
+The old `vdecprobe` run did reach this late task-start stage but reported a
+ShareInfo physical address and offset of `0xffffffff`, followed by the ES
+Reader timeout. That record is strong evidence of an invalid or absent shared
+control registration; it is not enough to establish the missing operation,
+buffer ownership, cache lifecycle, or a safe retry. No active decoder,
+middleware, allocation, mapping, or TV operation was performed.
+
 ## Dec 7 — VDEC arbitration is global; last task resets the VPU
 
 Static target analysis of `utpa2k.ko`, cross-checked against the public Amazon
@@ -33,12 +59,11 @@ memory creation step. MBoot creates the MMap layout; `libMMAPInfo`/`PT_MMAP`
 later look up metadata, then VDEC/NDEC register or subdivide existing ranges.
 A lookup is not a lease.
 
-The historical `ES Reader Check timeout` is now narrowed. After a task command,
-target `HAL_VPU_EX_CheckEsReaderSupport` polls HVD selector `0x1316` for state
-`2` with a one-second deadline; success then branches via selector `0x1315`
-and may write `0x1112`. The field semantics and writer remain unknown. The
-timeout is a late readiness symptom, not proof of a CMA, NDEC, or single
-missing-precondition failure.
+The historical `ES Reader Check timeout` is now narrowed. After task-command
+submission, target `HAL_VPU_EX_CheckEsReaderSupport` polls the shared byte
+read by selector `0x1316` for state `2` with a one-second deadline, then
+writes its acknowledgement via `0x1112 = 3`. The timeout is a late readiness
+symptom, not proof of a CMA, NDEC, or single missing-precondition failure.
 
 MMSDK exposes an internal media-item lifecycle and preview/thumbnail strings,
 but no recovered external stream lease or owned-frame export. OMX is likewise

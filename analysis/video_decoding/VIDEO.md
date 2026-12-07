@@ -961,6 +961,28 @@ ou OPTEE TA via cmd). Puis PushDecQ/GetNextDispFrame.
   a verifier (FB=0x9c00000/ac00000fourni mais Out FB size=0).
 - PreSetControl SHAREMEM_BASE(0x2303)=0x8AC0000 -> ret 0x5 (pas 0x1!).
 
+## Dec 7 — historical ES Reader run: corrected, evidence-ranked chronology
+
+This correction supersedes only the earlier inference that selector `0x1315`
+could cause a retry. It does not authorize a new run.
+
+| Historical observation | Static target interpretation | Confidence |
+|---|---|---|
+| Stream `0x4040` was acquired and firmware source `0` reached task creation. | The prototype passed stream reservation and entered late VPU task setup. | Demonstrated by the retained log. |
+| VPU mailbox commands were sent, followed by `Task 0 ES Reader Check timeout`. | `HAL_VPU_EX_TaskCreate` submits `HAL_HVD_EX_SetCmd`, executes `MsOS_ReadMemory`, then calls `HAL_VPU_EX_CheckEsReaderSupport`. | Demonstrated by target disassembly. |
+| The check waited for `GetData(0x1316) == 2`. | `0x1316` is an unsigned byte at HVD shared-memory `+0x1005`; zero skips the wait, otherwise state `2` is required within one second. | Demonstrated by target disassembly. |
+| The log reported ShareInfo physical address and task offset `0xffffffff`, and garbage control values. | The historical path did not demonstrate a valid shared-control registration or a common CPU/VPU control location. | Demonstrated invalid value; causal link not proven. |
+| The timeout followed. | Missing or invalid shared control is consistent with the VPU never publishing state `2`; it is not proof that this was the sole missing prerequisite. | Plausible, not proved. |
+
+On success, the host reads `0x1315` (bit 3 of shared byte `+0xe5a`), optionally
+clears TSP input, then stores `3` through selector `0x1112`. Selector `0x1112`
+writes and flushes the same `+0x1005` byte read by `0x1316`. The target host
+code recovered in this path does not write `2`; VPU/HVD firmware is therefore
+the high-confidence producer after valid shared control has been installed.
+The exact firmware instruction, command selector semantics, registration
+operation, cache lifecycle, and first-versus-subsequent-stream differences
+remain unrecovered. The former test must not be repeated or bypassed.
+
 ### Pistes suivantes (par cout)
 1. Capturer le dmesg d'une LECTURE VIDEO STOCK reussie (chicken/mmplayer)
    pour comparer: FW type utilise, ShareInfoAddr value, GetSHMAddr path,
