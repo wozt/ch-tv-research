@@ -197,6 +197,13 @@ SHM base. `HAL_VPU_EX_InitMVDSHM` instead prepares MVD-specific regions at
 task-relative offsets around `+0x100000` to `+0x11b400`; it neither assigns a
 ShareInfo base nor supplies HVD control ownership.
 
+No complete target C structure for `HVD_ShareMem` has been recovered. What is
+demonstrated is narrower and more useful: `ShareInfoAddr` itself is a scalar
+per-task address slot in the VPU HAL context, while the HVD control structure
+begins at the derived address. Its target layout is not interchangeable with
+the nearby public `HVD_ShareMem` declarations. Initial value, release, and
+cross-process reference count for the VPU-global context remain unrecovered.
+
 The complete target sequence before stream routing is also now recovered:
 
 ```text
@@ -217,6 +224,45 @@ V3 source independently has the same semantic sequence. It also shows why
 the historical `vdecprobe` cannot be repaired by a later preset: it acquired
 the stream before enabling security, bypassing the required TEE-base
 transaction.
+
+### Task-start preconditions and command boundary
+
+`HAL_HVD_EX_InitRegCPU` reaches `HAL_VPU_EX_TaskCreate`; neither function
+creates a ShareInfo allocation. `TaskCreate` uses caller-supplied records,
+converts selected virtual addresses through `MsOS_VA2PA`, emits several HVD
+commands through `HAL_HVD_EX_SetCmd`, and flushes selected command/control
+words before later polling the HVD `+0x1005` byte. One MVD-specific branch
+calls `HAL_VPU_EX_InitMVDSHM(task, code_base, word)` before the common task
+flow. It is not a replacement for the HVD block.
+
+The exact command enum names and full argument-record layout at every
+`HAL_HVD_EX_SetCmd` call have not been recovered on the target. For that
+reason this report deliberately records only demonstrated selectors such as
+`0x303109`, `0x30310a`, `0x303112`, and `0x303113` and does not assign them
+public-family names. The demonstrable ordering is: derive/register ShareInfo,
+initialise its HVD block, submit command(s) with their required flushes, then
+perform the ES Reader state-2/3 handshake. A task may reach the final poll
+with the sentinel fallback because no explicit target validation rejects that
+fallback before task creation.
+
+### Constructor versus retired probe
+
+| Stage | Constructor/V2 target path | Retired `vdecprobe` | Demonstrated difference |
+|---|---|---|---|
+| Shared contexts | initialised in `GetFreeStream` | not proven to use same V2 transaction | Missing equivalence |
+| Secure configuration | before TEE SHM acquisition | after `GetFreeStream` | Target-proven wrong order |
+| VPU SHM base | private TEE response passed to `REE_SetSHMBaseAddr` | no demonstrated response/base installation | Target-proven missing transaction |
+| ShareInfo | automatic per-task registration from `GetSHMAddr` | observed sentinel `0xffffffff` | Target-proven divergent state |
+| HVD block | derived then zeroed by `InitShareMem` | fallback was reached, ownership unknown | No owned control block |
+| `0x2303` | MVD-only supported route | passed for H.264/HVD and returned `5` | Explicit unsupported result |
+| TaskCreate / ES Reader | constructor state and buffers | task creation reached, then timed out | Late symptom, not a valid session |
+| Teardown | global HVD/MVD/VPU exit path | not a demonstrated matching cleanup | Unsafe to replay |
+
+No direct constructor call to `0x2303` was recovered in the inspected
+`libvdplayer`, OMX, and middleware inputs. The target V2/TEE path supplies
+the VPU base through a different interface, so absence of that legacy call is
+consistent with the constructor path. This is negative static evidence, not
+proof that no build variant calls it.
 
 ### Memory-object cartography
 
