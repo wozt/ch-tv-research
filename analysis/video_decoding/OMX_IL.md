@@ -144,6 +144,44 @@ recovered.
 
 ## 5. What the component actually does with VDEC
 
+### Secure versus ordinary AVC: target evidence and limit
+
+The component registry contains both `OMX.MS.AVC.Decoder` and
+`OMX.MS.AVC.Decoder.secure`, but target static analysis currently proves only
+that both names enter the same in-core AVC factory and global VDEC lifecycle.
+It has not recovered a separate firmware image, allocator, TEEC session,
+output-plane policy, or CPU-frame ABI for the `.secure` name.
+
+Retained stock VDEC logs provide stronger evidence about ordinary playback
+than component-name inference: successful H.264 task creation and repeated
+frame acquire/release records report `bSecureModeEnable = 0`. Product boot
+logs also say `TEE_ENABLE disable` when declining `VDEC_SHARE_MEM`. Therefore
+OP-TEE is not demonstrated as mandatory for ordinary stock H.264 playback on
+this target. It remains available as an opt-in VPU-control branch, distinct
+from DRM service activity elsewhere in the product.
+
+This distinction does not make `OMX.MS.AVC.Decoder` safe to load in an
+application. Its ordinary path still reserves global VDEC streams, consumes
+static MMap records, and exits through global VDEC cleanup. The target has no
+recovered public ownership boundary that would let a second client obtain,
+map, copy, and release non-protected frames without affecting TVOS. Treat the
+normal component as an observed constructor client, not as a reusable API.
+
+### Architecture decision after the non-secure finding
+
+| Candidate | What the evidence establishes | Decision |
+|---|---|---|
+| Direct non-secure VDEC | It is a real stock path, but it shares static MMap ranges, VPU state, NDEC/resource records, and global final teardown. | Reject for a concurrent independent instance. |
+| Constructor secure VDEC | The target has an OP-TEE-controlled VPU branch, but no client-owned secure lease, buffer export, or teardown contract is recovered. | Reject; do not infer a TEE protocol. |
+| Stock OMX normal AVC | The normal component is an existing caller, yet enters the same global VDEC core and cleanup. | Reject as an isolation mechanism. |
+| MMSDK/VDPlayer route | Recovered resource records and ownership remain constructor-private; no external lease API is demonstrated. | Reject unless a documented, application-owned session is recovered. |
+| Software decode plus the existing application-owned GLES upload | It avoids VDEC/TEE/global media ownership. Its target performance is unmeasured in this investigation. | Only safe functional fallback; benchmark separately before selecting it. |
+
+The next permitted work is passive reconstruction of the constructor's
+resource ownership and lifetime, or an offline software-decoder benchmark.
+Neither conclusion authorizes loading OMX, opening a VDEC stream, calling
+OP-TEE, or reusing any TVOS allocation on the target.
+
 ### Target MMA tag handling is a disabled compatibility branch
 
 Static cross-references of the target OMX core recover two distinct uses of

@@ -7,6 +7,47 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — stock local H.264 follows the non-secure VDEC branch
+
+This result separates VPU secure-mode control from the presence of OP-TEE on
+the product. It is based on retained stock logs and offline target/source
+analysis only; no playback, VDEC, OMX, or TEE transaction was initiated.
+
+`analysis/logs/dm_stock2.txt` contains successful target VDEC activity. At
+least three H.264 VDEC initialisations report
+`[_MApi_VDEC_EX_V2_IsTaskSecureMode] bSecureModeEnable = 0`, then show codec
+type 11, stock FB/ES/VPU ranges, `HAL_VPU_EX_TaskCreate`, repeated
+`GetNextDispFrame`, and matching `ReleaseFrame` records. The same retained
+boot corpus repeatedly states that `E_MMAP_ID_VDEC_SHARE_MEM` is not needed
+because `TEE_ENABLE` is disabled. This is target evidence that the observed
+ordinary playback path runs with the VDEC secure flag off. It does not
+identify the content source or establish a client-owned session.
+
+The target nevertheless contains a secure branch. When its global VPU
+security flag is set, `MApi_VDEC_EX_V2_GetFreeStream` enables MVD/HVD security,
+queries the TEE type, and asks OP-TEE for the VPU SHM base before stream
+reservation. The public V3 reference initializes both `bSecureModeEnable` and
+the user-facing secure flag to false, distinguishes the VPU-security preset
+from per-stream `SET_SECURE_MODE`, and makes the TEE branch conditional on the
+former. The target has the equivalent branch and flag query, but no static
+evidence that a normal constructor AVC path enables it.
+
+The stock OMX core registers both `OMX.MS.AVC.Decoder` and
+`OMX.MS.AVC.Decoder.secure`. This proves that the product exposes a separate
+component name, not that either component owns a private decoder. Both use the
+same in-core VDEC implementation, global stream acquisition, MMap range
+registration, `GetNextDispFrame`, and VDEC exit. The `.secure` distinction,
+its buffer policy, and whether it activates VPU security have not been
+recovered. No application-accessible CPU I420 output or isolated teardown
+contract exists in the evidence.
+
+Conclusion: the non-secure path is a real target-supported stock path, while
+OP-TEE VDEC setup is optional rather than universally required for local H.264.
+It is **not** an independent-VDEC route. The remaining blockers are ownership
+of static ranges and shared driver contexts, coexistence with TVOS, cache and
+output-plane mapping, exactly-once frame release, and global last-task
+teardown. No active test is authorised.
+
 ## Dec 7 — ShareInfo is a TEE-provided VPU base, not an application buffer
 
 This finding supersedes the earlier hypothesis that ShareInfo was simply

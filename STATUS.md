@@ -1,5 +1,24 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — ordinary stock H.264 is non-secure; OP-TEE is not its
+> mandatory VDEC control provider.** Retained stock playback traces show the
+> target's `_MApi_VDEC_EX_V2_IsTaskSecureMode` reporting
+> `bSecureModeEnable = 0`, followed by H.264 VDEC init, VPU task creation,
+> `GetNextDispFrame`, and exactly paired `ReleaseFrame` activity. Separately,
+> product boot logs repeatedly report `TEE_ENABLE disable` while declining the
+> `VDEC_SHARE_MEM` MMap ID. Target code still includes an opt-in secure branch:
+> it enables VPU/HVD secure flags and obtains a VPU SHM base through OP-TEE
+> before stream reservation. The public V3 family source defaults that flag to
+> false and has distinct VPU-security and per-stream secure-mode controls.
+> Thus the former timeout was produced by an unnecessary secure-mode experiment,
+> not evidence that local H.264 requires OP-TEE. This does **not** make direct
+> non-secure VDEC safe: ordinary stock playback still consumes global static
+> MMap ranges, VDEC/NDEC records, VPU task state, and a constructor-owned
+> acquire/release lifecycle. OMX exposes normal and `.secure` AVC names but
+> both enter the same global VDEC core; no independent session or
+> application-owned CPU-frame contract is recovered. No TV, VDEC, OMX, or TEE
+> action was performed. See `analysis/video_decoding/OMX_IL.md`.
+
 > **Dec 7, 2026 — the ShareInfo failure has a target-proven cause, but no
 > safe independent remedy.** The target's own
 > `MApi_VDEC_EX_V2_GetFreeStream` first initialises the VDEC shared contexts,
