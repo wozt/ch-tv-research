@@ -14,10 +14,11 @@ ASAN_OPTIONS=detect_leaks=1 /tmp/pip-offline-asan
 ```
 
 The offline test covers the incremental Annex-B parser, queue ownership,
-BT.601/BT.709 and full/limited-range reference maths, the GPU source reader,
-normal EOF, loop rewind, truncated-frame rejection, and every colour-bar
-animation offset. The EGL pbuffer test exercises padded planes, repeated
-uploads, resizing, and shader colour conversion without DirectFB or a TV.
+BT.601/BT.709 and full/limited-range reference maths, linear YUYV-to-I420
+plane order and bounds, the GPU source reader, normal EOF, loop rewind,
+truncated-frame rejection, and every colour-bar animation offset. The EGL
+pbuffer test exercises padded planes, repeated uploads, resizing, and shader
+colour conversion without DirectFB or a TV.
 
 On-target GPU validation is limited to the built ARM binary, `/home/chiq/pip`,
 and application-owned raw I420 files. Before and after every run, query HDMI3

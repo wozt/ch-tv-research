@@ -181,12 +181,36 @@ are `0x230b -> 0x230c` (MFCodec), `0x230c -> 0x230d` (VDEC feature),
 For `SET_BUFFER_INFO`, OMX passes 16-byte records containing a type, base,
 size, and zero configuration word. They originate in `MS_OSAL_MmapGetInfo`
 for IDs `0x17`, `0x18`, `0x13`, `0x20`, `0x14`, and `0x24`; observed type
-values are `0x101`, `0x102`, `1`, `3`, `2`, and `0x201`. This is a static
-MMap lookup and range registration path. No `PT_MMAP_GetBuffer` call is
-observed in `MsVdecInit`, no allocator call is observed in this path, and no
-VMBX import is present in the OMX core. This proves neither that the MMap
-reservations are application-owned nor that OMX is isolated from the existing
-global VPU state.
+values are `0x101`, `0x102`, `1`, `3`, `2`, and `0x201`.
+
+The target `libMMAPInfo.so` and target `config/mmap.ini` resolve those
+numbers exactly. `MMAPFileParser` appends the base name of every non-zero
+`*_ADR` definition to the ID table in parse order; `StrToMMAPID` returns that
+zero-based position. This is a runtime table, not the incompatible short enum
+in the public T31 SBoot header. The observed pairings are:
+
+| MMap ID | Buffer-info type | Target config entry | Static configuration |
+|---:|---:|---|---|
+| `0x17` | `0x101` | `E_MMAP_ID_VDPLAYER_DATA` | MIU0, uncached, 4 KiB aligned, `0x00600000` bytes, `CMA_HID 0` |
+| `0x18` | `0x102` | `E_MMAP_ID_VDPLAYER_BITSTREAM` | MIU0, uncached, 4 KiB aligned, `0x00800000` bytes, `CMA_HID 0` |
+| `0x13` | `1` | `E_MMAP_ID_AVPLAYER` | MIU0, uncached, 4 KiB aligned, `0x01940000` bytes, `CMA_HID 0` |
+| `0x20` | `3` | `E_MMAP_ID_MAD_COMMON` | MIU0, uncached, zero configured length, `CMA_HID 0` |
+| `0x14` | `2` | `E_MMAP_ID_WIDI_STREAM_BUFFER` | MIU0, uncached, 4 KiB aligned, `0x00080000` bytes, `CMA_HID 0` |
+| `0x24` | `0x201` | `E_MMAP_ID_VDEC_BITSTREAM` | MIU0, uncached, 1 MiB aligned, `0x01000000` bytes, `CMA_HID 0` |
+
+The type values are constructor buffer classes paired with the entries; their
+target enum labels have not yet been recovered. `get_mmap` rejects a zero-size
+entry, so `MAD_COMMON` cannot be treated as usable memory without tracing the
+caller's optional/error handling. Every row is a boot-time static reservation,
+not an OMX or application allocation.
+
+This is a static MMap lookup and range registration path. No
+`PT_MMAP_GetBuffer` call is observed in `MsVdecInit`, no allocator call is
+observed in this path, and no VMBX import is present in the OMX core. The first
+two entries nevertheless bind OMX to constructor VDP carve-outs; absence of a
+VMBX import is therefore not independence from existing platform state. This
+proves neither that the MMap reservations are application-owned nor that OMX
+is isolated from the existing global VPU state.
 
 ## 5.2 Recovered output and release path
 
@@ -205,6 +229,28 @@ the first subrecord.
 | zero | requires at least `0x278` bytes and copies the private record itself | the client sees opaque metadata, not a CPU YUV image |
 | non-zero | requires mode `2` and an output buffer whose length exactly equals the calculated frame size; invokes YUYV-to-YUV420 conversion or `MS_OSAL_DetileYUV420` | a CPU-copy output route exists structurally, but plane layout, mapping provenance, cache ordering, and frame-format selector remain untyped |
 
+`MS_OMX_VideoDecodeSetConfig` recognizes the vendor configuration index
+`0x7f100000` and stores its first 32-bit value at component offset `+0x2dc`.
+Every recovered video-codec worker passes that value to `MS_GetNewFrame` and
+`MS_GenerateOutputData`; zero selects the opaque-record branch and non-zero
+selects CPU copy. The symbolic extension name and parameter validation for
+this raw index are not recovered, so it must not be sent by this project.
+
+The observed CPU branch passes a final format argument of zero to
+`MS_OSAL_ConvertYUYVtoYUV420` and `MS_OSAL_DetileYUV420`. Their target
+wrappers dispatch zero to `MsVdec_ConvertYUYVtoI420`, `MsVdec_DetileYUV420`,
+and `MsVdec_BlankCropAreaI420`; one selects the distinct YV12 functions. The
+demonstrated CPU layout is consequently I420: Y, then U, then V. It does not
+carry demonstrated colorimetry or range metadata. The linear converter uses
+packed `Y0 U Y1 V` pairs and retains chroma from every even luma row.
+
+`tools/pip/vdec_output.c` implements only this bounded, CPU-owned linear
+YUYV-to-I420 staging primitive, with plane-order and bounds tests. It has no
+MPool, VDEC, physical-address, or driver call. The tiled path is not copied:
+the recovered normal layout uses 16x32 luma tiles (with 32x16 and 32x32
+format-specific variants), but its target NEON micro-kernels still need an
+independent byte-permutation proof.
+
 The only direct call to `MApi_VDEC_EX_ReleaseFrame` in this core is
 `MsVdecFree` (`0x44c4d534`). It locks the stream, iterates the retained frame
 count at record `+0xc8`, restores each descriptor's two token words from
@@ -213,11 +259,17 @@ cleanup wrappers, including the H.264 path at `0x44c66d4c`, then free the
 `0x278` record. H.264 component deinitialisation calls this wrapper for a
 pending record at context `+0x338` before `MsVdecClose`.
 
-This establishes the VDEC release caller and token preservation, but not the
-entire successful `FillBufferDone` callback path: the final callback table
-slot and its normal client-return timing remain to be typed. The record must
-therefore stay private to an independently owned stream until every release
-path (success, flush, error, and destruction) is proven exactly once.
+The normal worker is now also partly typed. It invokes the codec-specific
+producer at component slot `+0x41c`, then `FUN_44c62a18` transfers the prepared
+output header to `FUN_44c622dc`, which invokes the client output callback
+through slot `+0x1d4`. H.264 component initialization installs
+`FUN_44c695a4` in the later cleanup slot `+0x448`; that function calls
+`MsVdecFree` and then frees the `0x278` record. `MS_DataReset` reaches that
+slot only for a non-null internal pending-record field. This proves the normal
+callback and H.264 cleanup handlers, but not which client buffer-return or
+queue transition populates that pending field for every success, flush, and
+error case. The record must therefore stay private to an independently owned
+stream until every release path is proven exactly once.
 
 ## 5.3 Address conversion and cache evidence
 

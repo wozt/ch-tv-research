@@ -195,6 +195,16 @@ void pip_yuv_to_rgb_ex(uint8_t y, uint8_t u, uint8_t v,
                        uint8_t rgb[3]);
 int pip_yuv_rgb_self_test(void);
 
+/*
+ * Convert a CPU-owned, linear YUYV422 image to a CPU-owned, tightly packed
+ * I420 image.  This is an offline staging primitive only: it accepts no
+ * physical address, MPool mapping, or decoder-owned frame.
+ */
+int pip_yuyv422_to_i420(const uint8_t *source, size_t source_bytes,
+                        unsigned width, unsigned height, unsigned source_pitch,
+                        uint8_t *destination, size_t destination_bytes);
+int pip_vdec_output_self_test(void);
+
 void pip_log(const char *level, const char *message);
 void pip_logf(const char *level, const char *format, ...);
 

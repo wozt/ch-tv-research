@@ -1,5 +1,25 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — target MMap IDs and OMX I420 CPU-copy path recovered;
+> standalone VDEC remains prohibited.** Static analysis of target
+> `libMMAPInfo.so` plus the target `config/mmap.ini` proves that its MMap IDs
+> are dynamic parse-order indices of non-zero `*_ADR` entries, rather than the
+> public T31 SBoot enum. OMX's six `SET_BUFFER_INFO` lookups now resolve to
+> `VDPLAYER_DATA` (`0x17`), `VDPLAYER_BITSTREAM` (`0x18`), `AVPLAYER`
+> (`0x13`), zero-length `MAD_COMMON` (`0x20`), `WIDI_STREAM_BUFFER` (`0x14`),
+> and `VDEC_BITSTREAM` (`0x24`). They are static MIU0 uncached carve-outs with
+> `CMA_HID 0`, not allocations or a lease for a new client. Separately, raw
+> OMX `SetConfig` index `0x7f100000` controls the CPU-copy selector at
+> component `+0x2dc`; its zero-format conversion wrappers prove I420 plane
+> order (Y/U/V), including the linear YUYV sampling rule. A bounded,
+> application-owned YUYV-to-I420 staging primitive and offline tests were
+> added; tiled VDEC conversion is intentionally not implemented because its
+> NEON byte permutation and target cache contract remain incomplete. The
+> recovered normal worker invokes the output callback and has an H.264 cleanup
+> slot leading to `MsVdecFree`, but exact requeue/release timing is still not
+> fully proven. No TV, VDEC, OMX, CMA, MMap, mapping, callback, or firmware
+> operation was performed.
+
 > **Dec 7, 2026 — OpenMAX VDEC contract advanced; active VDEC remains
 > prohibited.** Static target analysis proves that the legacy EX preset API
 > used by `libOMX.MStar.so` is translated to the direct V2 enum in

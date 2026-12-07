@@ -39,11 +39,17 @@ for every preset used in `MsVdecInit`.
 | `0x2319` | `0x231a` | `SET_BUFFER_INFO`; address of a 16-byte `{type, base, size, config}` record | V2 registers an existing range for NDEC/VDEC; it does not allocate or CPU-map it. |
 
 `MsVdecInit` obtains the latter records from `MS_OSAL_MmapGetInfo`, not from a
-per-instance allocator. Its observed IDs are `0x17`, `0x18`, `0x13`, `0x20`,
-`0x14`, and `0x24`; their public MMap names and ownership have not been
-recovered. Observed type values include `0x101`, `0x102`, `1`, `3`, `2`, and
-`0x201`. These numeric IDs must not be used by an application: the static
-lookup proves a stock reservation dependency, not an allocation right.
+per-instance allocator. The target parser resolves the observed IDs exactly:
+`0x17` is `E_MMAP_ID_VDPLAYER_DATA`, `0x18` is
+`E_MMAP_ID_VDPLAYER_BITSTREAM`, `0x13` is `E_MMAP_ID_AVPLAYER`, `0x20` is the
+zero-length `E_MMAP_ID_MAD_COMMON`, `0x14` is
+`E_MMAP_ID_WIDI_STREAM_BUFFER`, and `0x24` is
+`E_MMAP_ID_VDEC_BITSTREAM`. All are MIU0, uncached, boot-time static entries
+with `CMA_HID 0`; none is an application allocation. The paired observed type
+values are `0x101`, `0x102`, `1`, `3`, `2`, and `0x201` respectively. Their
+target enum names are still unknown. These numeric IDs must not be used by an
+application: the static lookup proves a stock reservation dependency, not an
+allocation right.
 
 The direct V2 dispatcher additionally calls NDEC range-registration helpers
 for the relevant type classes. This agrees with the prior target proof that

@@ -8,8 +8,8 @@ MIOMAP, or physical-address mapping.
 The current executable has three deliberately separate paths:
 
 - `--self-test` validates the incremental Annex-B H.264 parser, an
-  application-owned CPU frame queue, and reference BT.601 YUV-to-RGB math
-  entirely offline.
+  application-owned CPU frame queue, bounded linear YUYV-to-I420 staging, and
+  reference BT.601 YUV-to-RGB math entirely offline.
 - `--input FILE --inspect` parses an Annex-B elementary stream only.
 - `--overlay-test` opens the already-established DirectFB overlay mechanism
   and draws a neutral diagnostic rectangle. It has no decoder or video frame.
@@ -36,6 +36,11 @@ texture-upload code with synthetic data:
 ./build_egl_offline_test.sh /tmp/pip-egl-offline-test
 /tmp/pip-egl-offline-test
 ```
+
+`vdec_output.c` is an offline CPU staging primitive, not a decoder backend.
+It converts only application-owned linear `Y0 U Y1 V` images to tightly packed
+I420 and validates all sizes before writing. It has no VDEC, MPool, cache,
+physical-address, or platform call. Tiled VDEC surfaces remain unsupported.
 
 Build an ARM soft-float executable with:
 

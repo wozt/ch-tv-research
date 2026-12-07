@@ -7,6 +7,36 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — Target MMap runtime IDs and OMX I420 CPU-copy selector
+
+Static target analysis resolved the six MMap IDs used by `MsVdecInit` without
+borrowing a public-family enum. Target `libMMAPInfo.so` parses
+`config/mmap.ini`, appends the base name of every non-zero `*_ADR` entry in
+file order, and returns that zero-based index from `StrToMMAPID`. The target
+mapping is: `0x17` `E_MMAP_ID_VDPLAYER_DATA`, `0x18`
+`E_MMAP_ID_VDPLAYER_BITSTREAM`, `0x13` `E_MMAP_ID_AVPLAYER`, `0x20`
+zero-length `E_MMAP_ID_MAD_COMMON`, `0x14`
+`E_MMAP_ID_WIDI_STREAM_BUFFER`, and `0x24`
+`E_MMAP_ID_VDEC_BITSTREAM`. All are static MIU0 uncached entries with
+`CMA_HID 0`; none is an independently acquired allocation. The exact target
+buffer-class enum for the paired values `0x101`, `0x102`, `1`, `3`, `2`, and
+`0x201` remains unknown.
+
+`MS_OMX_VideoDecodeSetConfig` writes the first word of vendor index
+`0x7f100000` into component field `+0x2dc`; its value selects opaque record
+output when zero and CPU copy when non-zero. In the observed CPU branch,
+format argument zero dispatches explicitly to I420, not YV12: Y/U/V planes.
+The packed linear YUYV converter samples `Y0 U Y1 V` and retains chroma from
+each even luma row. `tools/pip/vdec_output.c` implements only that
+application-owned, bounds-checked CPU primitive and has offline tests. The
+tiled layout's final NEON micro-kernel permutation, mapping provenance, and
+cache protocol remain incomplete, so no tiled converter or VDEC operation is
+enabled.
+
+The output worker's normal client callback and H.264 cleanup slot have also
+been traced, but the transition that schedules every successful copied frame
+for `MsVdecFree` still needs exact requeue/flush proof. No TV action occurred.
+
 ## Dec 7 — OpenMAX legacy presets, init wire, and output ownership narrowed
 
 Target static analysis recovered the missing enum translation layer. The
