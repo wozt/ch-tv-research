@@ -198,11 +198,17 @@ in the public T31 SBoot header. The observed pairings are:
 | `0x14` | `2` | `E_MMAP_ID_WIDI_STREAM_BUFFER` | MIU0, uncached, 4 KiB aligned, `0x00080000` bytes, `CMA_HID 0` |
 | `0x24` | `0x201` | `E_MMAP_ID_VDEC_BITSTREAM` | MIU0, uncached, 1 MiB aligned, `0x01000000` bytes, `CMA_HID 0` |
 
-The type values are constructor buffer classes paired with the entries; their
-target enum labels have not yet been recovered. `get_mmap` rejects a zero-size
-entry, so `MAD_COMMON` cannot be treated as usable memory without tracing the
-caller's optional/error handling. Every row is a boot-time static reservation,
-not an OMX or application allocation.
+The target NDEC pre-set switch accepts frame classes `1` (family `FB_MAIN`),
+`2` (`FB_SUB`), and `3` (`FB_BW`), plus bitstream classes `0x101`
+(`BS_MAIN`) and `0x102` (`BS_SUB`); it registers the init parameter through
+base selectors `0` (`FB_BASE`) and `0x100` (`BS_BASE`). These labels come from
+a nearby MStar VDEC header, while the target module corroborates the numeric
+switches but retains no enum names. `0x201` is not accepted by that NDEC
+switch, so it must not be assumed to name a second VDEC bitstream class or a
+CMA heap. Its separate OMX/legacy interpretation remains unresolved.
+`get_mmap` rejects a zero-size entry, so `MAD_COMMON` cannot be treated as
+usable memory without tracing the caller's optional/error handling. Every row
+is a boot-time static reservation, not an OMX or application allocation.
 
 This is a static MMap lookup and range registration path. No
 `PT_MMAP_GetBuffer` call is observed in `MsVdecInit`, no allocator call is
@@ -227,7 +233,7 @@ the first subrecord.
 | Mode selector | Output behaviour | Ownership result |
 |---|---|---|
 | zero | requires at least `0x278` bytes and copies the private record itself | the client sees opaque metadata, not a CPU YUV image |
-| non-zero | requires mode `2` and an output buffer whose length exactly equals the calculated frame size; invokes YUYV-to-YUV420 conversion or `MS_OSAL_DetileYUV420` | a CPU-copy output route exists structurally, but plane layout, mapping provenance, cache ordering, and frame-format selector remain untyped |
+| non-zero | requires mode `2` and an output buffer whose length exactly equals the calculated frame size; invokes YUYV-to-YUV420 conversion or `MS_OSAL_DetileYUV420` | a CPU-copy output route exists structurally, but mapping provenance, cache ordering, and the selector's safe use remain untyped |
 
 `MS_OMX_VideoDecodeSetConfig` recognizes the vendor configuration index
 `0x7f100000` and stores its first 32-bit value at component offset `+0x2dc`.
@@ -244,12 +250,16 @@ demonstrated CPU layout is consequently I420: Y, then U, then V. It does not
 carry demonstrated colorimetry or range metadata. The linear converter uses
 packed `Y0 U Y1 V` pairs and retains chroma from every even luma row.
 
-`tools/pip/vdec_output.c` implements only this bounded, CPU-owned linear
-YUYV-to-I420 staging primitive, with plane-order and bounds tests. It has no
-MPool, VDEC, physical-address, or driver call. The tiled path is not copied:
-the recovered normal layout uses 16x32 luma tiles (with 32x16 and 32x32
-format-specific variants), but its target NEON micro-kernels still need an
-independent byte-permutation proof.
+`tools/pip/vdec_output.c` implements a bounded, CPU-owned linear
+YUYV-to-I420 staging primitive and a reference reconstruction of the normal
+16x32 tiled layout. Static decompilation proves that each 16x32 luma tile is
+32 contiguous 16-byte rows, and that each chroma row stores eight interleaved
+U/V pairs; the reference copies luma rows and deinterleaves those pairs to
+I420. It validates range sizes and rejects non-16-aligned width/pitch. Offline
+coordinate-pattern tests cover a partial-height image plus 640x360, 1280x720,
+and 1920x1080. It has no MPool, VDEC, physical-address, or driver call.
+The 32x16 and 32x32 variants, source mapping provenance, and cache protocol
+remain unsupported; this routine cannot be passed a decoder-owned surface.
 
 The only direct call to `MApi_VDEC_EX_ReleaseFrame` in this core is
 `MsVdecFree` (`0x44c4d534`). It locks the stream, iterates the retained frame

@@ -1,5 +1,24 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — target dynamic-CMA callback is NDEC-only; it cannot grant
+> an independent VDEC allocation.** Static disassembly of the live
+> 2,300-byte `_VDEC_EX_AllocateCMAActionCallBack` in target `utpa2k.ko`
+> (`0x0030183c`) establishes its complete external call set: it serializes on
+> the VDEC mutex; queries HVD/MVD allocation or release state; obtains an
+> already-registered NDEC buffer record; and reports an address/result back
+> to HVD/MVD. It has **no call** to `MApi_CMA_Pool_Init`, `GetMem`, `PutMem`,
+> or `Release`. This differs materially from the older GPL T1 pool route.
+> The target NDEC pre-set routine accepts only frame classes `1`, `2`, `3`
+> and bitstream classes `0x101`, `0x102` (with bases `0`/`0x100`); it proves
+> that the OMX value `0x201` is not an NDEC buffer class on this path. NDEC
+> itself is a globally mutex-protected range suballocator (128 blocks and a
+> target-correlated 34-slot allocator pool), not a physical-memory provider.
+> Therefore dynamic CMA cannot turn an application allocation, a fabricated
+> PA, or a TVOS reservation into an owned VDEC resource. The missing gate is
+> a demonstrated target-side provider that creates a private CMA/MIU lease
+> and a coexistence contract for global VPU state. No TV, VDEC, OMX, CMA,
+> mapping, callback, or firmware operation was performed.
+
 > **Dec 7, 2026 — target MMap IDs and OMX I420 CPU-copy path recovered;
 > standalone VDEC remains prohibited.** Static analysis of target
 > `libMMAPInfo.so` plus the target `config/mmap.ini` proves that its MMap IDs
@@ -13,8 +32,10 @@
 > component `+0x2dc`; its zero-format conversion wrappers prove I420 plane
 > order (Y/U/V), including the linear YUYV sampling rule. A bounded,
 > application-owned YUYV-to-I420 staging primitive and offline tests were
-> added; tiled VDEC conversion is intentionally not implemented because its
-> NEON byte permutation and target cache contract remain incomplete. The
+> added. The exact CPU byte layout of the 16x32 tiled branch is now reproduced
+> offline for application-owned ranges (including 640x360, 1280x720, and
+> 1920x1080 synthetic tests); 32x16/32x32 layouts and every VDEC mapping/cache
+> contract remain unsupported. The
 > recovered normal worker invokes the output callback and has an H.264 cleanup
 > slot leading to `MsVdecFree`, but exact requeue/release timing is still not
 > fully proven. No TV, VDEC, OMX, CMA, MMap, mapping, callback, or firmware

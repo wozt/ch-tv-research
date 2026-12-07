@@ -203,6 +203,19 @@ int pip_yuv_rgb_self_test(void);
 int pip_yuyv422_to_i420(const uint8_t *source, size_t source_bytes,
                         unsigned width, unsigned height, unsigned source_pitch,
                         uint8_t *destination, size_t destination_bytes);
+/*
+ * Detile CPU-owned 16x32 YUV420 tiles to tightly packed I420. The tile pitch
+ * and width must be multiples of 16. This routine performs no VDEC mapping,
+ * cache operation, or decoder-frame release.
+ */
+int pip_detile_yuv420_16x32_to_i420(const uint8_t *source_luma,
+                                    size_t source_luma_bytes,
+                                    const uint8_t *source_chroma,
+                                    size_t source_chroma_bytes,
+                                    unsigned width, unsigned height,
+                                    unsigned tile_pitch,
+                                    uint8_t *destination,
+                                    size_t destination_bytes);
 int pip_vdec_output_self_test(void);
 
 void pip_log(const char *level, const char *message);

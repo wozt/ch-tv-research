@@ -7,6 +7,33 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — Target Dynamic-CMA callback is NDEC arbitration, not a CMA provider
+
+The live target callback `_VDEC_EX_AllocateCMAActionCallBack` in
+`utpa2k.ko` (`0x0030183c`, 2,300 bytes) was disassembled end-to-end. Its call
+set takes the VDEC mutex, queries HVD/MVD allocation and release state, obtains
+an already registered NDEC buffer record, and reports allocation data/status
+back to HVD/MVD. It contains no call to `MApi_CMA_Pool_Init`,
+`MApi_CMA_Pool_GetMem`, `MApi_CMA_Pool_PutMem`, or
+`MApi_CMA_Pool_Release`. Although those APIs remain imported by the module,
+they are not used by this active callback.
+
+This establishes that the target `DYNAMIC_CMA` event does not acquire a new
+pool or physical range. It subdivides a previously registered NDEC range.
+Consequently it cannot make a process-owned CPU allocation valid, nor grant a
+new client a lease over TVOS carve-outs. The independent-allocation blocker is
+now precise: a target-supported, isolated CMA/MIU provider and its ownership,
+registration, cache, release, and global-VPU coexistence contracts have not
+been found.
+
+The target NDEC pre-set switch accepts `0`, `1`, `2`, `3`, `0x100`, `0x101`,
+and `0x102`. A nearby MStar VDEC header identifies them as `FB_BASE`,
+`FB_MAIN`, `FB_SUB`, `FB_BW`, `BS_BASE`, `BS_MAIN`, and `BS_SUB`; the target
+corroborates the numeric switch and uses bases `0`/`0x100` for init-range
+registration. The constructor's `0x201` buffer-info value is outside this
+NDEC class set, so it cannot be treated as an NDEC type or a heap ID. No TV,
+VDEC, OMX, CMA, mapping, callback, or firmware operation occurred.
+
 ## Dec 7 — Target MMap runtime IDs and OMX I420 CPU-copy selector
 
 Static target analysis resolved the six MMap IDs used by `MsVdecInit` without
@@ -19,19 +46,23 @@ zero-length `E_MMAP_ID_MAD_COMMON`, `0x14`
 `E_MMAP_ID_WIDI_STREAM_BUFFER`, and `0x24`
 `E_MMAP_ID_VDEC_BITSTREAM`. All are static MIU0 uncached entries with
 `CMA_HID 0`; none is an independently acquired allocation. The exact target
-buffer-class enum for the paired values `0x101`, `0x102`, `1`, `3`, `2`, and
-`0x201` remains unknown.
+buffer-class values `0x101`, `0x102`, `1`, `3`, and `2` are now correlated to
+the numeric NDEC switch and the nearby family enum; `0x201` remains outside
+that NDEC class set.
 
 `MS_OMX_VideoDecodeSetConfig` writes the first word of vendor index
 `0x7f100000` into component field `+0x2dc`; its value selects opaque record
 output when zero and CPU copy when non-zero. In the observed CPU branch,
 format argument zero dispatches explicitly to I420, not YV12: Y/U/V planes.
 The packed linear YUYV converter samples `Y0 U Y1 V` and retains chroma from
-each even luma row. `tools/pip/vdec_output.c` implements only that
-application-owned, bounds-checked CPU primitive and has offline tests. The
-tiled layout's final NEON micro-kernel permutation, mapping provenance, and
-cache protocol remain incomplete, so no tiled converter or VDEC operation is
-enabled.
+each even luma row. Target `MsVdec_DetileYUV_Neon` also now proves the normal
+16x32 layout: luma tiles are 32 contiguous 16-byte rows, and chroma tiles hold
+eight interleaved U/V pairs per row. `tools/pip/vdec_output.c` implements
+bounded, application-owned reference conversions for both layouts, with
+coordinate-pattern tests at 16x2, 640x360, 1280x720, and 1920x1080. It rejects
+non-16-aligned tile width/pitch and has no target mapping or driver call.
+32x16/32x32 variants, mapping provenance, and cache protocol remain
+incomplete, so no VDEC operation is enabled.
 
 The output worker's normal client callback and H.264 cleanup slot have also
 been traced, but the transition that schedules every successful copied frame

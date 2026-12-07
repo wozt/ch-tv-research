@@ -13,11 +13,12 @@ The CPU producer -> GLES upload -> DirectFB/EGL surface path is deliberately
 independent of video decoding. It is the only PIP rendering path enabled on a
 TV today.
 
-`vdec_output.c` adds one offline staging operation that can later sit between a
-demonstrated CPU-readable output and the renderer: bounded linear YUYV422 to
-tightly packed I420 conversion. It accepts only application-owned CPU ranges.
-It does not establish a VDEC mapping, cache operation, or frame-release rule,
-and it does not support tiled surfaces.
+`vdec_output.c` adds offline staging operations that can later sit between a
+demonstrated CPU-readable output and the renderer: bounded linear YUYV422 and
+the statically reconstructed 16x32 tiled YUV420 layout to tightly packed
+I420. They accept only application-owned CPU ranges. They do not establish a
+VDEC mapping, cache operation, or frame-release rule; 32x16 and 32x32 tiled
+formats remain unsupported.
 
 ## Inactive decoder path
 

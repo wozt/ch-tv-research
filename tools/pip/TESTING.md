@@ -14,7 +14,9 @@ ASAN_OPTIONS=detect_leaks=1 /tmp/pip-offline-asan
 ```
 
 The offline test covers the incremental Annex-B parser, queue ownership,
-BT.601/BT.709 and full/limited-range reference maths, linear YUYV-to-I420
+BT.601/BT.709 and full/limited-range reference maths, linear YUYV-to-I420,
+16x32 tiled-YUV420-to-I420 coordinate patterns at 16x2, 640x360, 1280x720,
+and 1920x1080,
 plane order and bounds, the GPU source reader, normal EOF, loop rewind,
 truncated-frame rejection, and every colour-bar animation offset. The EGL
 pbuffer test exercises padded planes, repeated uploads, resizing, and shader

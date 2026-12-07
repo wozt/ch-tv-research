@@ -38,9 +38,12 @@ texture-upload code with synthetic data:
 ```
 
 `vdec_output.c` is an offline CPU staging primitive, not a decoder backend.
-It converts only application-owned linear `Y0 U Y1 V` images to tightly packed
-I420 and validates all sizes before writing. It has no VDEC, MPool, cache,
-physical-address, or platform call. Tiled VDEC surfaces remain unsupported.
+It converts application-owned linear `Y0 U Y1 V` images and the statically
+reconstructed 16x32 tiled YUV420 layout to tightly packed I420. Both paths
+validate dimensions, padded input pitch, byte counts, and non-overlap before
+writing. They have no VDEC, MPool, cache, physical-address, or platform call.
+The 16x32 routine deliberately rejects widths and tile pitches not divisible
+by 16; 32x16 and 32x32 target layouts remain unsupported.
 
 Build an ARM soft-float executable with:
 

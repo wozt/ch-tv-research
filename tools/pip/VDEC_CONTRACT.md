@@ -233,6 +233,45 @@ allocation/release queries, NDEC registered-buffer lookup, and result/status
 setters. This supports a family-level control-flow correspondence, not a
 M7322 ABI or HAL compatibility claim.
 
+### Target callback call set and allocation conclusion (Dec. 7)
+
+Disassembly of the whole target callback (`utpa2k.ko`
+`_VDEC_EX_AllocateCMAActionCallBack`, `0x0030183c`, 2,300 bytes) now narrows
+this conclusion substantially. Its direct external calls are:
+
+1. `MsOS_ObtainMutex` / `MsOS_ReleaseMutex`;
+2. HVD/MVD allocation and release status/info queries;
+3. `_VDEC_EX_NdecAllocator_GetRegisterBufferInfo` for buffer classes `1` or
+   `3`;
+4. HVD/MVD allocation-data and completion-status setters.
+
+There is no direct call in that function to `MApi_CMA_Pool_Init`,
+`MApi_CMA_Pool_GetMem`, `MApi_CMA_Pool_PutMem`, or
+`MApi_CMA_Pool_Release`. The module has unresolved imports for those APIs, but
+an import is not a call path: none appears in this active callback's relocation
+or call list. On an allocation request, the callback obtains the relevant
+already-registered NDEC range, checks the requested offset/length against that
+range, creates or extends an NDEC sub-block, then returns the selected physical
+range to HVD or MVD. On a release request it resolves the recorded block and
+marks the corresponding HVD/MVD release status complete.
+
+Accordingly, **the target active `DYNAMIC_CMA` callback is not an independent
+CMA allocator**. It only arbitrates pieces of a range registered earlier by
+the VDEC setup. The older T1 non-NDEC branch remains useful to identify the
+separate historical pool contract, but it does not demonstrate that this M7322
+callback opens a pool or can safely be invoked by a new process. A legitimate
+independent allocation path would still have to prove all of the following:
+
+* target-supported pool/heap creation and an assigned handle;
+* ownership of the resulting MIU range by this process, rather than a TVOS
+  carve-out;
+* registration of that exact range before NDEC allocation;
+* isolation from the existing global HVD/MVD/VPU contexts; and
+* the matching pool and NDEC release path.
+
+None is established. This is a hard no-go for an active VDEC/CMA experiment,
+not merely an incomplete convenience wrapper.
+
 The newer Utopia NDEC design also adds explicit registration of init parameters
 before it searches or subdivides a range. This is directly corroborated by the
 target: inside `MApi_VDEC_EX_V2_Init` at `0x00318298` and `0x003182b4`, it calls
@@ -249,9 +288,39 @@ registers `E_VDEC_EX_EVENT_DEC_CMA_ACTION` only when CMA is enabled, dynamic
 CMA is enabled for the stream, and the codec is H.264 or HEVC. The target has
 the corresponding call at `0x0031ad5c`: it passes mask `0x20000`, callback
 `_VDEC_EX_AllocateCMAActionCallBack`, and a stream-handle-derived parameter to
-`_MApi_VDEC_EX_V2_SetEvent_MultiCallback`. Its exact M7322 predicates,
-lifetime, and pool setup have not yet been recovered. No event, callback,
-pool, or VDEC API has been invoked by this project.
+`_MApi_VDEC_EX_V2_SetEvent_MultiCallback`. The exact M7322 registration
+predicates and callback lifetime still need a direct target trace; the active
+callback's NDEC-only behavior is now demonstrated. No event, callback, pool,
+or VDEC API has been invoked by this project.
+
+### NDEC classes, ownership, and lifetime
+
+The target pre-set function accepts the numeric set `0`, `1`, `2`, `3`,
+`0x100`, `0x101`, and `0x102`; the target code uses `0` and `0x100` when it
+registers the init parameter's frame and bitstream ranges. The exact nearby
+VDEC header names these values as follows. The names are a strong
+target-family correlation, while the target module itself retains only numeric
+switches and no enum strings.
+
+| Value | Family enum name | NDEC role | Target evidence |
+|---:|---|---|---|
+| `0` | `FB_BASE` | frame-buffer class selector | passed to target init-range registration |
+| `1` | `FB_MAIN` | main frame-buffer range | accepted by target pre-set; used by target callback |
+| `2` | `FB_SUB` | sub frame-buffer range | accepted by target pre-set |
+| `3` | `FB_BW` | second/bandwidth-balance frame range | accepted by target pre-set; used by target callback |
+| `0x100` | `BS_BASE` | bitstream class selector | passed to target init-range registration |
+| `0x101` | `BS_MAIN` | main bitstream range | accepted by target pre-set |
+| `0x102` | `BS_SUB` | sub bitstream range | accepted by target pre-set |
+| `0x201` | none in this NDEC enum | not an NDEC pre-set class | rejected by the target pre-set switch; its OMX meaning remains separate |
+
+The target's `PreSetBufferInfo` serializes access with the VDEC mutex and
+refuses a conflicting re-registration. The reference allocator identifies
+allocations per stream as FB1, FB2, and BS main/sub block IDs. It searches only
+within a pre-registered range, records the chosen block IDs, and frees those
+records in the inverse FB1/FB2/BS order. The target corroborates the same
+shape: it validates 128 block IDs and 34 allocator IDs, and its active callback
+uses the registered record before publishing an address. This is shared global
+bookkeeping, not an ownership boundary between TVOS and a new process.
 
 ## ES Reader timeout: exact target chain
 
