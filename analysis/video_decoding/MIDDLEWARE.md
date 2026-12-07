@@ -27,6 +27,64 @@ no permitted active VDEC test.
 | \`libmmutils.so\` | \`OMXVideoRenderer\`, \`Detiler\`, \`GraphicBufferMstar\` | Implements the renderer and reaches stock XC/GOP/MVOP display dependencies | No caller-owned frame export, fence, or release contract |
 | \`tvroot/mslib/libmmp.so\` | \`android_mct::MstPlayer\` symbols | Supplies compressed-input and Android-native-window plumbing | It does not expose a documented client-owned decoded-frame API |
 
+## 0. Normalized non-secure H.264 trace (target log, Dec. 7)
+
+`analysis/logs/dm_stock2.txt` contains three serial H.264 initializations.
+This section distinguishes what the retained target log proves (`[T]`) from
+static reconstruction (`[D]`) and from information that remains absent
+(`[U]`). The log is a partial debug trace, not an API trace: an absent line
+does not prove an absent call.
+
+| Session | Target-log interval | Proven initialization facts | Proven output/close facts | Limits |
+|---|---|---|---|---|
+| A | 46.532066 to 54.826972 s | `[T]` stream index 0, source mode 2, H.264 codec 11, secure flag 0, setting `0x7800`, FB `0x09c00000/0x0ac00000`, ES `0x08c00000/0x01000000`, VPU `0x087c0000/0x00300000`. NDEC logs also name PB `0x08ac0000/0x00060000`. | `[T]` 124 `GetNextDispFrame` records, 124 matching later releases, then exit complete. | `[U]` no task-create line, frame geometry, ES submission, or preset calls are logged. |
+| B | 55.074179 to 65.772606 s | `[T]` same index, mode, codec, flag, setting, FB, and VPU; ES is `0x08c00000/0x00800000`; the VDEC output line adds driver-process `0x08c00000/0x0000f000`. Task `0x4040` is created with command `0x40102`, argument `0x00100000`, BBU ID 0, offset 0. | `[T]` `first frame ready`, then exit complete. | `[U]` this verbosity level contains no get/release or submission lines. |
+| C | 66.013590 s to end of retained trace | `[T]` same configuration and task-create tuple as B; `first frame ready` is logged. | `[T]` no close is retained. | `[U]` the trace ends before a lifetime conclusion is possible. |
+
+The two completed sessions are ordered, not concurrent: A's `Exit Done` is at
+54.826972 s, before B starts at 55.074179 s; B's is at 65.772606 s, before C
+starts at 66.013590 s. All three use stream index 0 and the same FB/VPU
+ranges. The trace therefore **does not demonstrate two simultaneous decoder
+tasks**, resource partitioning between clients, or a spare independent
+stream. The initial `GetFreeStream Fail: Not Support Multi Main Stream` in A
+is an admission failure for the then-current main-stream state, not evidence
+that two main streams coexist.
+
+### Frame ownership visible in session A
+
+`[T]` The frame log records two alternating display-queue indices,
+`0x50000` and `0x50001` (62 acquisitions each). The retained private-data
+tokens range from 1010 through 1019. Every one of the 124 acquisitions has a
+later release with the identical `(queue index, private-data token)` pair;
+the log also contains two releases before the first retained acquisition,
+which necessarily belong to frames acquired before this excerpt began. The
+last retained acquisition is released during exit. This is strong evidence
+for exact token return in the constructor path, but it does not expose plane
+addresses, frame dimensions, an image mapping, or a client-transfer rule.
+
+The successive PTS values in the acquisition records are normally separated
+by 6030 units, while wall-clock log timestamps are roughly 65 ms apart. The
+PTS timebase and source content are not recorded, so this is not reported as
+a video frame rate. No `PushDecQ`, `FireDecCmd`, ES write, NAL, SPS/PPS,
+flush, or EOF event appears in the retained trace. Compressed-input
+submission cannot be reconstructed from this log alone.
+
+### What the trace changes about the ES Reader diagnosis
+
+`[T]` All three ordinary H.264 initializations report
+`bSecureModeEnable = 0`, and B/C reach task creation plus first-frame-ready.
+`[D]` The private OP-TEE transaction is conditional on the separate global
+secure-VPU branch. It cannot be a prerequisite demonstrated by these
+non-secure sessions. The retired prototype's secure call order remains an
+invalid experiment, but it is **not** a demonstrated cause of the ES Reader
+timeout on the ordinary constructor route.
+
+The remaining valid conclusion is narrower: task creation needs correctly
+registered constructor control state, resource records, and global driver
+state; the trace does not identify their allocation owner or the firmware
+condition that produces ES Reader state 2. No secure-mode, OP-TEE, CMA, MMA,
+or IOMMU action follows from this analysis.
+
 ## 1. MMAP records are inputs, not VDEC allocations
 
 \`PT_MMAP_GetBuffer(itemId, destination)\` in the target porting library lazily
@@ -270,3 +328,75 @@ sample. The local public-reference corpus remains limited to structural
 comparison: [Amazon MStar T1](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t1)
 and the local-only Utopia mirror are not evidence that their private HVD or
 MMSDK ABI is compatible with this M7322 firmware.
+
+## 10. Resource provider, control memory, and submission verdict (Dec. 7)
+
+The successful non-secure trace identifies *which ranges were consumed*, not
+an application-visible provider. The following table deliberately separates
+these facts.
+
+| Region / state | Evidence | Owner/allocation conclusion | Return/lifetime conclusion |
+|---|---|---|---|
+| FB | `[T]` all sessions use `0x09c00000/0x0ac00000`; `[D]` VDP converts a framework record's frame VA/size into the init record. | The provider remains upstream of VDP. Reuse after serial exits is consistent with a static reservation, not a per-client lease. | `[T]` A frees NDEC blocks during exit; no caller-visible FB return API is recovered. |
+| ES | `[T]` A uses 16 MiB and B/C 8 MiB at the same base; B/C also report a 0xf000 driver-process subrange at that base. `[D]` OMX writes only into VDEC-provided ES storage before queue/fire. | No independent ES allocator or zero-copy user-buffer import is demonstrated. The physical numbers are historical stock data, never application parameters. | `[U]` the log contains no input-ring write/read, full, EOF, or flush event. |
+| VPU firmware/work area | `[T]` all sessions use `0x087c0000/0x00300000`; A logs the adjacent PB range. `[D]` VDP gets code VA/size from its private resource record. | The framework supplies a pre-existing resource record; neither VDP nor NDEC is the demonstrated allocator. | `[D]` last-task VPU teardown is global, so a private client lifetime is unproved. |
+| HVD/VPU control memory | `[D]` HVD/VPU use named global contexts and a task-associated shared-control address; `[T]` B/C complete normal task creation without the secure flag. | No log or static path identifies a non-secure application-owned control-memory provider. It must not be fabricated from the VPU range. | The firmware-produced ES Reader transition and control-cache protocol remain unrecovered. |
+
+For session A, the logged VPU, PB, ES, and FB intervals do not overlap; VPU
+ends where PB begins, while the 16-MiB ES interval ends exactly where FB
+begins. This is a useful description of the constructor layout, not a
+permission to recreate it. The logs do not establish how the framework avoids
+overlap across processes, and B/C serial reuse does not establish a
+multi-client allocator.
+
+The constructor's static pre-init evidence is similarly bounded. VDP first
+obtains a stream, conditionally applies system control `0x2202`, uses private
+wrappers that may issue legacy `0x2318`/`0x2319`, applies stream control 20,
+then prepares the 0x8d init record. OMX independently demonstrates a larger
+legacy preset set and its translation. `dm_stock2.txt` logs none of those
+calls, so it cannot identify a minimum non-secure preset sequence. The preset
+tables in `tools/pip/VDEC_CONTRACT.md` are a reference for static analysis,
+not an executable recipe.
+
+The exact output relation is stronger than the input relation: target OMX
+retains the two VDEC token words and `MsVdecFree` restores them immediately
+before `ReleaseFrame`; the target log shows the same queue-index/private-data
+pairs returning. This still does not expose a frame copy. The CPU-copy branch
+needs a valid owner, CPU mapping, cache direction, output-buffer selector, and
+callback/requeue timing, none of which is supplied by the trace. There is no
+legitimate I420-export interface recovered for an external client.
+
+## 11. Standard Linux interface audit (Dec. 7)
+
+No standard hardware-decode interface is established for this target. The
+retained target kernel symbol list has no `v4l2`, `video_device`,
+`v4l2_m2m`, `vb2`, or media-controller symbol, and the previously inspected
+`/dev/video0` node is static with no registered driver
+(`analysis/video_decoding/HDMI3_RE.md`). The target's exact Kconfig is not
+retained, so this is not a claim about a hidden build option.
+
+The closest public reference is Amazon's Linux-4.9 M7322 Supernova Utopia2K
+configuration at commit
+[`d0011b595354dbb8da1671b61d880a683a4d8873`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/blob/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/.config_m7322_SMP_arm_supernova_emmc_nand_utopia2k).
+Its GPL-2.0 Linux tree sets `CONFIG_MEDIA_SUPPORT` off. It is a close
+same-family reference, not proof of the CHiQ configuration; nevertheless it
+matches the target's lack of a recovered V4L2/media UAPI. No V4L2 M2M, V4L2
+Request API, Media Controller, or FFmpeg hardware-device route can therefore
+be proposed.
+
+The installed GStreamer 0.10 stack does not change that result. Its former
+MDMP/sink experiments are already disproved as a continuous VPU-frame export
+in `DEADEND-MISTAKE.md`, and no MStar V4L2 or FFmpeg hardware-acceleration
+plugin was found in the local corpus. OpenMAX remains a global VDEC client,
+not a standard Linux isolation layer.
+
+### Current hardware-test decision
+
+No legitimate independent session has been recovered. `MMSDK_*` offers the
+only plausible constructor-facing lifecycle and compressed-input names, but
+the required client authorization, parameter ABI, resource lease, isolated
+teardown, and owned-frame export are all missing. The next concrete work is
+offline typing of the MMSDK input functions and their caller/return paths;
+even a typed input API is insufficient unless it also leads to an owned output
+and release contract. There is no safe first-frame VDEC procedure to submit
+for approval yet.

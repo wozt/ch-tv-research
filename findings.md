@@ -7,6 +7,56 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 7 — normalized constructor sessions rule out a multi-instance claim
+
+`scripts/analyze_stock_vdec_trace.py` is an offline parser for the retained
+text-only VDEC trace. It neither loads a target binary nor opens any device.
+Its complete result for `analysis/logs/dm_stock2.txt` separates three H.264
+sessions rather than treating adjacent log lines as concurrent playback.
+
+All three explicitly report `bSecureModeEnable = 0`, stream index 0, source
+mode 2, codec type 11, setting `0x7800`, FB `0x09c00000/0x0ac00000`, and VPU
+`0x087c0000/0x00300000`. Session A uses a 16-MiB ES range and logs FW/FB/BS/PB
+NDEC inputs; B and C use an 8-MiB ES range and log the same `0x4040` VPU task
+creation tuple followed by `first frame ready`. A completes exit before B
+initializes, and B completes exit before C initializes. The retained fragment
+ends before C closes. This proves serial reuse of constructor resources, not
+simultaneous H.264 tasks or capacity for an application-owned second stream.
+
+Session A records 124 display acquisitions and 126 releases. Each acquisition
+has a later release with the exact same `(queue index, private-data token)`;
+the two unmatched releases occur before the first retained acquisition and
+therefore belong to frames outside the trace window. The two queue indices
+alternate evenly, and tokens 1010 through 1019 are reused only after release.
+This is direct target evidence for exact token-based constructor ownership. It
+does not yield a plane address, CPU mapping, image format, I420 copy API, or
+an external release capability.
+
+The log does not contain preset calls, ES-ring writes, NAL units, PTS/DTS
+submission, flush, EOF, frame geometry, or a full non-secure control-memory
+initialization. Those operations must be treated as unobserved, not absent.
+The target's conditional secure branch can no longer be presented as the
+cause of the retired ES Reader timeout: successful ordinary sessions do not
+enable it. The timeout remains an unresolved retired-prototype symptom with
+several non-secure constructor-state prerequisites still missing.
+
+## Dec 7 — standard Linux hardware-decoder audit is negative
+
+The retained target kernel symbol list has no recovered V4L2, media-controller,
+videobuf2, or V4L2-M2M symbols. The read-only device inventory had already
+established that `/dev/video0` is a static unregistered node. The exact CHiQ
+Kconfig is not retained, so absence is reported as an interface result rather
+than an assertion about a configuration option.
+
+The closest public comparison is Amazon T31 commit
+[`d0011b595354dbb8da1671b61d880a683a4d8873`](https://github.com/Amazon-OSS-Kernels/android_kernel_mstar_t31/blob/d0011b595354dbb8da1671b61d880a683a4d8873/kernel/mstar/t31/4.9/.config_m7322_SMP_arm_supernova_emmc_nand_utopia2k),
+whose M7322 Utopia2K Linux-4.9 configuration sets `CONFIG_MEDIA_SUPPORT` off.
+It is a GPL Linux-family reference, not the CHiQ configuration, but agrees
+with the target evidence. No V4L2 M2M, V4L2 Request API, Media Controller, or
+FFmpeg hardware-device route is supported by current evidence. The installed
+GStreamer 0.10 stack and stock OMX core are vendor paths, not replacements for
+that missing standard interface.
+
 ## Dec 7 — stock local H.264 follows the non-secure VDEC branch
 
 This result separates VPU secure-mode control from the presence of OP-TEE on

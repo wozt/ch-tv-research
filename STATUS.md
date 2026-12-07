@@ -1,5 +1,24 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 7, 2026 — the retained successful H.264 trace is serial, non-secure,
+> and does not provide an independent-session route.** A new offline parser
+> normalizes all three `dm_stock2.txt` sessions. They all use stream index 0,
+> H.264 codec 11, source mode 2, `bSecureModeEnable = 0`, setting `0x7800`,
+> and the same FB/VPU ranges. Session A has 124 `GetNextDispFrame` records;
+> every acquisition is matched to a later `ReleaseFrame` by its exact queue
+> index and private-data token, while two extra releases predate the retained
+> acquisition window. Session A closes before B starts, and B closes before C
+> starts; B/C each reach task `0x4040` and first-frame-ready. The trace proves
+> neither two concurrent decoders, a spare stream, a resource lease, input
+> submission, a frame mapping, nor a CPU I420 export. It also refutes the
+> former claim that the secure OP-TEE branch was a prerequisite for ordinary
+> playback: it is conditional and irrelevant to these successful sessions.
+> VDEC remains fail-closed because the non-secure control-memory provider,
+> resource owner, cache protocol, global-context isolation, and teardown
+> contract are still missing. No TV, VDEC, OMX, MMSDK, CMA, or mapping action
+> was performed. See `analysis/video_decoding/MIDDLEWARE.md` and the
+> reproducible `scripts/analyze_stock_vdec_trace.py`.
+
 > **Dec 7, 2026 — ordinary stock H.264 is non-secure; OP-TEE is not its
 > mandatory VDEC control provider.** Retained stock playback traces show the
 > target's `_MApi_VDEC_EX_V2_IsTaskSecureMode` reporting

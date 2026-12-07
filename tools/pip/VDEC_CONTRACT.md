@@ -646,6 +646,18 @@ bookkeeping, not an ownership boundary between TVOS and a new process.
 
 ## ES Reader timeout: exact target chain
 
+> **Revision from the retained successful target trace (Dec. 7, 2026):** this
+> section describes the retired prototype's secure-mode path and the target's
+> conditional secure branch. `dm_stock2.txt` proves that ordinary constructor
+> H.264 instead runs with `bSecureModeEnable = 0`, reaches VPU task creation,
+> and reports first-frame-ready. Therefore the private OP-TEE transaction is
+> not an established prerequisite for non-secure playback and is excluded from
+> this project's future work. The old prototype's ordering was invalid, but it
+> is not a demonstrated explanation for the non-secure ES Reader timeout.
+> Valid remaining gates are constructor resource ownership, global-context
+> coexistence, registered shared control memory, cache ordering, and complete
+> cleanup.
+
 ### ShareInfo precondition and retired-prototype comparison (static proof, Dec. 7)
 
 The target contains the missing setup transaction *inside*
@@ -707,12 +719,13 @@ control-state handling before this readiness poll. The timeout is thus late in
 a global VPU-task start transaction. It must not be reduced to a CMA allocation
 failure or used as a reason to replay the stock task sequence.
 
-This establishes a narrower diagnosis for the former timeout: the old
-prototype reached VPU task start without proving all preceding decoder state
-and owned buffer registration. It does *not* prove that CMA alone caused the
-failure, nor license a retry. The missing target-safe prerequisites remain the
-allocation owner, complete init fields/presets, shared-control setup, cache
-protocol, callback condition/lifetime, and teardown path.
+This establishes a narrow diagnosis for the **retired secure experiment**: it
+reached VPU task start without proving its preceding decoder state and owned
+buffer registration. It does *not* identify the cause of the ordinary
+non-secure timeout, prove that CMA alone caused any failure, or license a
+retry. The missing target-safe prerequisites remain the allocation owner,
+complete init fields/presets, shared-control setup, cache protocol, callback
+condition/lifetime, and teardown path.
 
 ## Record field table
 
@@ -747,15 +760,15 @@ layout, or EGL native-buffer compatibility is yet proven. In particular,
 
 ## ES Reader consequence and hardware-test gate
 
-The earlier `ES Reader Check timeout` now has a demonstrated prerequisite
-failure: the retired probe missed the target's secure GetFreeStream-to-TEE SHM
-transaction. This is still insufficient for an active independent VDEC test.
-The following evidence remains required: target-safe isolation from named and
-global driver contexts; explicit authority to create a private TEE session;
-target allocator identity; a target-safe memory provider; full target
-structures; callback registration conditions; CPU/VPU cache synchronization;
-ES ownership; and exact frame release plus last-task teardown behavior.
-Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA call is safe.
+The earlier `ES Reader Check timeout` remains an incomplete retired-prototype
+observation, not a validation gate with a single known fix. Successful
+non-secure constructor sessions show that a TEE session is not required for
+ordinary H.264. An active independent VDEC test would still require target-safe
+isolation from named/global driver contexts, an application-owned allocation
+provider, complete constructor-equivalent resource registration, CPU/VPU cache
+synchronization, ES ownership, and exact frame release plus last-task teardown
+behavior. Until then, `vdec_backend.c` remains fail-closed and no VDEC/CMA
+call is safe.
 
 ## Multi-instance arbitration conclusion (static-only, Dec. 7)
 
