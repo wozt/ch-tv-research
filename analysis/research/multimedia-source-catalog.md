@@ -67,8 +67,11 @@ input entry points is `libmsrv_mmplayer.so`. Its C++ facade
    back with `MMSDK_Finalize` on failure.
 2. `MM_CreateMediaItem` accepts an opaque `ST_MEDIA_INFO` reference, builds a
    larger private temporary configuration, calls `MMSDK_CreateMediaItem`, then
-   registers the returned item in `MediaInstance`. The observed input copy is
-   176 bytes; that is an observed wrapper copy, not a public struct definition.
+   attempts to register the output item in `MediaInstance` before returning.
+   The observed input copy is 176 bytes; that is an observed wrapper copy, not
+   a public struct definition. The MMSDK callee receives a 64-byte-prefix
+   temporary, a 16-by-24-byte temporary table, maximum index 15, and an output
+   pointer. It is an observed private call boundary, not a callable ABI.
 3. `MM_PushPayload` first configures a custom ES-header operation and then
    calls `MMSDK_ES_PushPayload`; its 32-bit envelope is at least four readable
    words in this wrapper. The 64-bit entry point has a different opaque
@@ -89,6 +92,23 @@ This proves that the stock caller owns an additional item registry, callback
 dispatcher, and global lifecycle above MMSDK. It does **not** prove that an
 outside process is authorized to create an item, define the private input
 envelopes, access decoded frames, or safely finalize shared MMSDK state.
+The facade allocates ten 40-byte bookkeeping records; that limit is strictly
+an application registry capacity and cannot be interpreted as ten decoder
+instances or hardware leases.
+
+The target video-create path also registers private VMBX classes `0x2b`,
+`0x2c`, and `0x2d` with an observed queue-depth argument of 32 and sends a
+four-byte packet on class `0x2b`. The VDP receiver documented elsewhere uses
+class `0x15`; the intermediary translation and the producer of its physical
+shared configuration remain unknown. This is stronger evidence of a private
+multi-stage protocol, not an instruction to replay a packet.
+
+MMSDK's VMBX symbols are dynamically supplied by `libvdplayer.so`. That
+provider's `MApp_MediaCodec_Initialize` calls VMBX initialization with the
+observed argument tuple `(2, 0, 2000)`, creates a global worker with a 1-MiB
+stack, and its destroy counterpart joins the worker before VMBX
+deinitialization. MMSDK is therefore not a self-contained decoder library;
+its lifetime reaches the VDP global message layer.
 
 ## Best sources and missing components
 

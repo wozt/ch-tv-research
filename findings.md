@@ -39,6 +39,29 @@ target but rules out treating its exported names as a safe external VDEC API.
 No target service, media item, VDEC, OMX, allocator, mapping, or TV operation
 was invoked.
 
+The same facade gives the first bounded shape of the private create boundary.
+It allocates exactly ten 40-byte `MediaInstance` bookkeeping records, not ten
+decoder resources. Its create wrapper passes MMSDK a first temporary with a
+64-byte copied prefix, a 16-entry table of 24-byte records, maximum index 15,
+and an output pointer. The wrapper's own 176-byte `ST_MEDIA_INFO` copy and
+these temporary sizes are observations, not an external ABI or permission to
+construct an item. MMSDK selects a private create implementation from those
+objects; the resource producer and destructor remain unrecovered.
+
+The target video-create implementation registers VMBX classes `0x2b`, `0x2c`,
+and `0x2d` with queue-depth argument 32, enables the mailbox layer, and sends
+a four-byte private packet on `0x2b`. This is not the VDP receiver class
+`0x15`; no translation, payload schema, or ownership link between them is
+recovered. The message path remains constructor-private and must not be used
+as an active probe.
+
+MMSDK imports those VMBX routines from `libvdplayer.so`, rather than owning an
+independent message provider. `MApp_MediaCodec_Initialize` invokes VMBX init
+with observed arguments `(2, 0, 2000)` and starts a global 1-MiB-stack worker;
+destruction joins that worker before VMBX deinitialization. This confirms that
+MMSDK lifetime reaches global VDP infrastructure and cannot be treated as a
+private PIP session.
+
 ## Dec 7 — Utopia ABI is a process handle, not a VDEC lease
 
 This static-only result uses the retained target `liblinux.so` and

@@ -1,5 +1,21 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 8, 2026 — the MMSDK constructor boundary is a multi-stage global VMBX
+> protocol, not a four-call media API.** Target disassembly now proves the
+> MSrv facade keeps ten 40-byte bookkeeping records and invokes
+> `MMSDK_CreateMediaItem` with a 64-byte-prefix configuration, a 16-by-24-byte
+> table, maximum index 15, and an output pointer. Those are private observed
+> temporary objects, not a VDEC capacity or an external ABI. The video-create
+> path registers VMBX classes `0x2b`, `0x2c`, and `0x2d` with queue-depth 32
+> and sends a four-byte class-`0x2b` packet; VDP separately receives class
+> `0x15`, leaving the inter-stage translation and physical shared-configuration
+> producer unresolved. `libmmsdk.so` imports that VMBX implementation from
+> `libvdplayer.so`, whose global initialization calls VMBX init `(2, 0, 2000)`
+> and starts a 1-MiB-stack worker. Therefore MMSDK has no private messaging
+> lifetime or demonstrated independent session. No target interface, TV, VDEC,
+> OMX, MMSDK, VMBX, allocation, mapping, or firmware operation was performed.
+> See `analysis/video_decoding/MIDDLEWARE.md`.
+
 > **Dec 8, 2026 — no public M7322-compatible independent decoder client was
 > found; the stock MMSDK facade adds a critical ownership boundary.** A
 > focused public-source catalogue examined exact MMDK/OMX/MMSDK identifiers,

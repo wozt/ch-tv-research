@@ -120,6 +120,16 @@ video-create call sends a four-byte payload with private header values
 including \`0x2b\` and \`0x10\`. This is evidence of a protocol transaction, not
 enough evidence to assign field names or replay the packet.
 
+The target video-create implementation makes the mailbox layer more concrete
+without making it public. It registers VMBX classes \`0x2b\`, \`0x2c\`, and
+\`0x2d\` with an observed queue-depth argument of 32, calls the VMBX enable
+operation with argument 1, and constructs a four-byte private send on class
+\`0x2b\` with observed message value 4. The VDP receiver separately consumes
+class \`0x15\`. No direct transition from the \`0x2b\` packet to that receiver,
+no complete packet schema, and no ownership of its payload or resulting shared
+configuration has been recovered. These classes are process-global constructor
+infrastructure, not safe discovery probes or application message IDs.
+
 The \`MMSDK_CreateMediaItem\` path also depends on the wider MMSDK object graph,
 including initialization and media-item lifetime handling. Calling the helper
 or fabricating its input from an application would skip ownership and teardown
@@ -163,11 +173,14 @@ sufficient to prohibit reproducing the transaction.
 
 The target exports \`MApp_MediaCodec_Initialize\` and
 \`MApp_MediaCodec_Destroy\` from \`libvdplayer.so\`. Static reconstruction shows
-that the initializer has no media-resource argument: it creates global VMBX
-infrastructure and a worker thread, then waits for its start state. The
-destroy routine signals and joins that worker and deinitializes the VMBX
-layer. \`libmmsdk.so\` calls this pair as part of its broader media lifecycle and
-performs cleanup when initialization fails.
+that the initializer has no media-resource argument: it calls VMBX init with
+observed arguments \`(2, 0, 2000)\`, creates a global worker with a 1-MiB
+stack, and waits for its start state. The destroy routine signals and joins
+that worker before VMBX deinitialization. \`libmmsdk.so\` has an explicit
+dynamic dependency on \`libvdplayer.so\`; its VMBX imports resolve to this
+provider rather than to an independent MMSDK implementation. MMSDK calls this
+pair as part of its broader media lifecycle and performs cleanup when
+initialization fails.
 
 Consequently, a successful bare call to \`MApp_MediaCodec_Initialize\` would not
 create a decoder, allocate a bitstream/frame buffer, register CMA callbacks,
@@ -373,13 +386,27 @@ can clear the facade's `MediaInstance` registry. It is consequently not a
 client-scoped cleanup primitive.
 
 `MM_CreateMediaItem` builds a large private temporary configuration before
-calling `MMSDK_CreateMediaItem`, then records the resulting item through
-`MediaInstance::InitItem`. The observed wrapper copies 176 bytes from its
-opaque `ST_MEDIA_INFO` argument, but that copy does not establish a public
-structure layout. `MM_DeleteMediaItem` first resolves the same item registry,
-calls `MMSDK_DeleteMediaItem`, and invokes `MediaInstance::DeinitItem` on the
-observed failure path. This proves an additional owner and rollback layer
-above MMSDK; it does not authorize an outside process to manufacture an item.
+calling `MMSDK_CreateMediaItem`, then attempts to record the output item
+through `MediaInstance::InitItem` before returning its status. The observed
+wrapper copies 176 bytes from its opaque `ST_MEDIA_INFO` argument, but that
+copy does not establish a public structure layout. `MM_DeleteMediaItem` first
+resolves the same item registry, calls `MMSDK_DeleteMediaItem`, and invokes
+`MediaInstance::DeinitItem` on its observed nonzero-return branch. This proves
+an additional owner and rollback layer above MMSDK; it does not authorize an
+outside process to manufacture an item.
+
+The two layers also expose a concrete but deliberately bounded wire boundary.
+The facade constructs four arguments for `MMSDK_CreateMediaItem`: a first
+temporary object whose first 64 bytes are copied by MMSDK, a second temporary
+table containing 16 records of 24 bytes, a constant maximum index of 15, and
+an output-item pointer. MMSDK scans that table, copies the first 64-byte
+object locally, and dispatches on fields in it before its private media-create
+implementation. The facade independently allocates exactly ten 40-byte
+`MediaInstance` records. Each record contains an opaque item pointer, a media
+type word, a 24-byte I/O-ack area, and a one-byte I/O return state. These sizes
+and counts are disassembly observations, not externally usable definitions or
+decoder-capacity evidence. In particular, ten bookkeeping slots do not prove
+ten VDEC instances.
 
 The facade also establishes the purpose of the similarly named input calls.
 `MM_DequeueInputBuffer` requires a registered item and a non-null caller
