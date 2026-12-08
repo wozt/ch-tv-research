@@ -8,27 +8,82 @@ copies under \`analysis/video_decoding/mmplayer/\`; they are not published. No
 TV connection, media IPC, VDEC/CMA call, physical mapping, or service-owned
 buffer access occurred while producing this report.
 
-The result closes an important ambiguity: the pointer stored by
-\`libvdplayer.so\` at decoder-context offset \`+0x324\` is not a caller-created
-CMA allocation and is not one 0x38-byte MMAP record. It is an internal VDP
-record built after a mailbox handoff of a larger, pre-existing shared
-configuration. The full message schema, ownership, cache policy, and teardown
-remain unrecovered. There is therefore no safe standalone VDEC prototype and
-no permitted active VDEC test. The December 8 pass additionally disproves an
-earlier implied `0x2b`-to-`0x15` VMBX route: those are distinct named mailbox
-classes, and the retained static corpus contains no demonstrated translation
-between them.
+The result closes the immediate source question for the shared configuration:
+MMSDK obtains the existing `E_MMAP_ID_VDPLAYER_DATA` static reservation through
+the porting/MMAP stack. Its embedded porting record carries both a physical
+address and the CPU KSEG1 alias of that same reservation. VDP receives a
+physical address over its private mailbox, converts it to KSEG1 itself, and
+reads the resulting configuration. This does **not** make the reservation
+caller-owned: its full message schema, cache policy, exclusion protocol, and
+teardown remain unrecovered. There is therefore no safe standalone VDEC
+prototype and no permitted active VDEC test. The December 8 pass additionally
+disproves an earlier implied `0x2b`-to-`0x15` VMBX route: those are distinct
+named mailbox classes, and the retained static corpus contains no demonstrated
+translation between them.
 
 ## Evidence map
 
 | Component | Static evidence | Established fact | Boundary that remains unknown |
 |---|---|---|---|
-| \`libmmsdk_porting.so\` | \`PT_MMAP_GetBuffer\` | Returns a copied 0x38-byte MMAP metadata record for an existing reservation | It does not allocate CMA memory, grant an ownership lease, or establish cache state |
-| \`libmmsdk.so\` | \`MMSDK_CreateMediaItem\`, \`videoCreateMedia\`, VMBX wrappers | Creates the media-session configuration and drives mailbox infrastructure | Private session/message layouts and their destruction order |
+| \`libmmsdk_porting.so\` | \`PT_MMAP_Initialize\`, \`PT_MMAP_GetBuffer\` | Resolves porting ID 13 to \`E_MMAP_ID_VDPLAYER_DATA\`, caches a 0x38-byte record, and exposes its physical and KSEG1 forms | It does not allocate CMA memory, grant an ownership lease, or establish cache state |
+| \`libmmsdk.so\` | Global initializer, \`MMSDK_CreateMediaItem\`, VMBX wrappers | Allocates/zeros a 0x940-byte global object; obtains the VDPLAYER_DATA record and writes the media-session configuration through its CPU alias | Private session/message layouts, mailbox sender, and destruction order |
 | \`libvdplayer.so\` | VMBX receiver, \`FUN_4356ebcc\`, \`FUN_43588738\` | Receives a physical configuration address, maps it with \`MsOS_PA2KSEG1\`, and installs an internal record at context \`+0x324\` | All fields, allocation owner, cache synchronization, and lifetime |
 | \`libmmsdk_mmp.so\` | \`NativeWin*\` wrappers | Bridges MMSDK to a private \`OMXVideoRenderer\` | Callback descriptor ABI, fences, buffer ownership, and release procedure |
 | \`libmmutils.so\` | \`OMXVideoRenderer\`, \`Detiler\`, \`GraphicBufferMstar\` | Implements the renderer and reaches stock XC/GOP/MVOP display dependencies | No caller-owned frame export, fence, or release contract |
 | \`tvroot/mslib/libmmp.so\` | \`android_mct::MstPlayer\` symbols | Supplies compressed-input and Android-native-window plumbing | It does not expose a documented client-owned decoded-frame API |
+
+## A. MMAP bridge and exact meaning of MMSDK `+0x144` (Dec. 8)
+
+The relevant MMSDK global pointer slot is at target virtual address
+`0x45169630` in `libmmsdk.so` `.bss`. Its unnamed initializer allocates
+`0x940` bytes with `PT_MsOS_AllocateMemory`, stores the result in that slot,
+and calls `memset(..., 0, 0x940)`. It maintains a separate initialization flag
+and reference count, and the finalizer joins/destroys initialized resources,
+frees the object, and clears the slot. This establishes that `+0x144` begins
+as zero and is populated by a later initializer path rather than by the
+global allocator.
+
+`MMSDK_CreateMediaItem` passes that global object to its internal MMAP setup
+helper. The helper calls `PT_MMAP_GetBuffer(13, global + 0x140)`. The target
+porting library maps numeric porting ID 13 to the exact string
+`E_MMAP_ID_VDPLAYER_DATA`. On its first use, `PT_MMAP_Initialize` loops over
+42 porting IDs; for each it resolves the string through
+`MMAPInfo::GetInstance()`, `MMAPInfo::StrToMMAPID`, and
+`MMAPInfo::get_mmap`. Target `libMMAPInfo.so` contains the parser plus literal
+paths `/config/mmap.ini` and `/config/mmaps.ini`. This is a stock static-MMAP
+lookup, not CMA/MMA allocation.
+
+The porting initializer writes a private 0x38-byte destination record. Its
+first fields are proven directly by instructions:
+
+| Offset from `global + 0x140` | Proven transformation | Use in MMSDK/VDP |
+|---:|---|---|
+| `+0x00` | MMAP source-record word `+0x04` | Physical address of VDPLAYER_DATA |
+| `+0x04` | `MsOS_PA2KSEG1(record + 0x00)` | CPU KSEG1 alias; this is global `+0x144` |
+| `+0x08` | MMAP source-record word `+0x08` | Size value |
+| `+0x0c`, `+0x10`, `+0x14` | Copies/derivations from source offsets `+0x15` and `+0x0d` | Untyped private control values |
+
+The source `MMAPInfo::get_mmap` implementation validates a non-`0xffffffff`
+address at source `+0x04` and a nonzero size at `+0x08`; it searches packed
+source entries by ID. The retained target code does not establish semantic
+names for its later packed fields, so no C structure is asserted beyond the
+observed offsets.
+
+The media constructor loads `global + 0x144`, stores it at `global + 0x100`,
+and then writes its large configuration via the latter. It writes the marker
+at configuration `+0xffc` and header `0x00030e1f` at `+0x00`. Conversely, the
+VDP class-`0x15`, command-`1` receiver supplies a physical value to
+`MsOS_PA2KSEG1` and validates the mapped configuration. Its exact
+`0x00030e20` plus-marker path is a fast path; the following bounded legacy
+range includes `0x00030e1f`, so the prior claim that the one-unit difference
+alone proves rejection is withdrawn.
+
+This establishes address correspondence, not a usable interface. The direct
+MMSDK call-site scan finds no class-`0x15`, command-`1` call to its generic
+sender; observed class-`0x15` sends use other commands. The physical-address
+emitter, lock/cache transition, allocation authority, and teardown owner
+remain unknown. Nothing here authorizes mapping the physical address, using
+the static reservation, or submitting VDEC work from our application.
 
 ## A. VMBX classes, dispatch, and the removed false link (Dec. 8)
 
@@ -178,7 +233,7 @@ including initialization and media-item lifetime handling. Calling the helper
 or fabricating its input from an application would skip ownership and teardown
 that the target uses internally.
 
-### Configuration candidate built by MMSDK, not yet linked to the VDP input
+### VDPLAYER_DATA configuration built by MMSDK (superseded boundary update)
 
 The media-type-2 construction route beginning at `0x450cedc4` first calls
 `PT_MMAP_GetMminfo` and allocates a separate 0x190-byte per-item object. The
@@ -188,23 +243,24 @@ allocates a decoder resource nor returns an ownership lease. The 0x190-byte
 allocation is likewise a normal MMSDK heap object, not the large shared
 configuration.
 
-The same route reads a pointer from its broader MMSDK global object at `+0x144`
-and stores it at `+0x100` before constructing fields through that pointer. Its
-origin is outside the recovered function. The constructor writes at least the
-following candidate-config fields:
+The later MMAP pass resolves the pointer's origin. The helper has already
+filled `global + 0x140` using porting ID 13 (`E_MMAP_ID_VDPLAYER_DATA`): its
+physical address is at `+0x140` and `MsOS_PA2KSEG1(physical)` is at `+0x144`.
+The route stores that CPU alias at `+0x100` before constructing fields through
+it. The constructor writes at least the following shared-configuration fields:
 
 | Target write | Direct observation | What it proves | What it does not prove |
 |---|---|---|---|
-| `[candidate + 0xff4]`, `[candidate + 0xff8]` | Values are copied from global offsets `+0x6b8` and `+0x6c0`. | MMSDK propagates pre-existing resource information into this object. | Field types, reservation ownership, PA/VA meaning, or CMA/MMA backing. |
-| `[candidate + 0xffc] = 0x5a5aa5a5` | Literal store at `0x450cef8c`. | The marker is shared with the VDP validator's marker-present format. | That this exact object is sent, physically contiguous, or visible to VDP. |
-| `[candidate + 0] = 0x00030e1f` | Literal store at `0x450cef98`. | This construction branch labels or sizes its candidate with an observed value. | Compatibility with the VDP parser, which requires `0x00030e20` on its validated marker-present path. |
+| `[VDPLAYER_DATA + 0xff4]`, `[VDPLAYER_DATA + 0xff8]` | Values are copied from global offsets `+0x6b8` and `+0x6c0`. | MMSDK propagates pre-existing resource information into the static reservation. | Field types, ownership, or CMA/MMA backing. |
+| `[VDPLAYER_DATA + 0xffc] = 0x5a5aa5a5` | Literal store at `0x450cef8c`. | The marker is shared with the VDP validator's marker-present format. | That the caller may use the reservation. |
+| `[VDPLAYER_DATA + 0] = 0x00030e1f` | Literal store at `0x450cef98`. | This construction branch labels the observed configuration revision. | The complete schema or lock/cache contract. |
 
-The one-unit header mismatch is material. It could reflect a revision, a later
-write, a distinct object, or an incomplete reconstruction, but none of those
-possibilities is evidence. Therefore the strongest safe conclusion is that
-MMSDK is a **content producer for a related large configuration candidate**;
-the producer of the physical address supplied to VDP, the allocator/backing of
-that object, and the handoff transaction are still unknown.
+The initial exact `0x00030e20` comparison is followed by a bounded legacy
+range that includes `0x00030e1f`. The one-unit difference therefore does not
+prove rejection. MMSDK is a content producer for the stock VDPLAYER_DATA
+reservation, but neither this fact nor the address correspondence supplies an
+application-owned allocation, the class-`0x15` command-`1` physical-address
+emitter, cache synchronization, exclusion, or teardown contract.
 
 ## 3. Exact handoff into the VDP record
 
@@ -214,10 +270,10 @@ The receiving side in \`libvdplayer.so\` is now partially resolved:
    reconstructs a 32-bit value from the received bytes and passes it to
    \`FUN_4356ebcc\`.
 2. \`FUN_4356ebcc\` immediately passes that value to \`MsOS_PA2KSEG1\`; the value
-   is therefore consumed as a physical address. On the recovered marker-present
-   validation path it requires header word \`0x00030e20\` at byte offset \`+0\`
-   and marker \`0x5a5aa5a5\` at word index \`0x3ff\` (byte offset \`+0xffc\`)
-   before deriving internal state from it.
+   is therefore consumed as a physical address. It has a fast marker-present
+   check for header \`0x00030e20\` at byte offset \`+0\` and marker
+   \`0x5a5aa5a5\` at word index \`0x3ff\` (byte offset \`+0xffc\`), followed by
+   a bounded fallback accepting the observed \`0x00030e1f\` revision.
 3. The VDP initialization paths \`FUN_4356bee0\` and \`FUN_43576708\` use the
    resulting internal static record. A direct reference trace locates that
    record at module virtual address \`0x436478b8\` in this stock-library build.
@@ -230,19 +286,19 @@ the observed bitstream, code, and frame VA/size pairs, and translates them via
 \`MsOS_VA2PA\`. This establishes the real direction of dependency:
 
 \`\`\`text
-static MMAP metadata ----> MMSDK media item and configuration candidate
-                                  | (physical-address producer unknown)
+MMAP VDPLAYER_DATA physical address + CPU KSEG1 alias
+                                  | (private physical-address emitter unknown)
                                   v
 VDP class 0x15, command 1 -> PA2KSEG1 -> validated VDP configuration
   -> internal VDP record -> decoder context +0x324 -> VDEC setup
 \`\`\`
 
-The following are deliberately **not** inferred: that the MMSDK candidate is
-the physical VDP input; the complete \`0x30e20\` layout; the VMBX header,
-routing, or authorization fields; whether either object's storage is CMA, a
-boot reservation, or another framework object; CPU/VPU cache operations; and
-the reference-counted destroy path. Any of those gaps is sufficient to
-prohibit reproducing the transaction.
+The following are deliberately **not** inferred: that an application may use
+the VDPLAYER_DATA reservation; the complete \`0x30e20\` layout; the VMBX
+header, routing, or authorization fields; whether its storage is CMA, a boot
+reservation, or another framework object; CPU/VPU cache operations; and the
+reference-counted destroy path. Any of those gaps is sufficient to prohibit
+reproducing the transaction.
 
 ## 4. \`MApp_MediaCodec\` is process infrastructure, not stream construction
 

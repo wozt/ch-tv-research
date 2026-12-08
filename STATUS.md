@@ -1,20 +1,39 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 8, 2026 — the MMSDK `+0x144` field is a target-proven MMAP
+> translation, not an unexplained allocation.** The `0x940`-byte MMSDK global
+> object is allocated zeroed and reference-counted by an internal initializer.
+> During media-item construction, `PT_MMAP_GetBuffer(13, global + 0x140)`
+> fills an embedded `0x38`-byte porting record. Porting ID 13 maps to the
+> exact string `E_MMAP_ID_VDPLAYER_DATA`; `PT_MMAP_Initialize` resolves that
+> string through `MMAPInfo::StrToMMAPID`/`get_mmap` and caches the result.
+> In that record, offset `+0` is the MMAP-provided physical address, `+4` is
+> `MsOS_PA2KSEG1(+0)`, and `+8` is the size. MMSDK therefore copies the CPU
+> KSEG1 pointer at `global + 0x144` to `global + 0x100` before writing the
+> large shared VDPLAYER_DATA configuration. This joins the producer and
+> consumer address domains: VDP class `0x15`, command `1` accepts the physical
+> address and independently applies `MsOS_PA2KSEG1`. The recovered code has a
+> fast exact-header check for `0x00030e20` and a bounded fallback accepting the
+> MMSDK-written `0x00030e1f`; the former mismatch is not a rejection proof.
+> This is a static-reservation bridge owned by stock MMAP/MMSDK, not an
+> application-owned allocation, lease, or safe VDEC route. No TV, VDEC, OMX,
+> MMSDK, VMBX, MMap, mapping, cache, or firmware operation was performed.
+> See `analysis/video_decoding/MIDDLEWARE.md`.
+
 > **Dec 8, 2026 — VMBX class `0x2b` is a still-image path, not the missing
 > VDP handoff.** Target `libvdplayer.so` read-only strings identify `0x15` as
 > `E_MBX_CLASS_VDPLAYER_FS`, `0x16` as `E_MBX_CLASS_VDPLAYER`, and
 > `0x2b`/`0x2c`/`0x2d` as the three `STILLIMAGE_*` classes. Its VDP worker
 > registers all five, while its class-`0x15` receiver accepts command `1`,
-> reconstructs a 32-bit value, converts it through `MsOS_PA2KSEG1`, and on the
-> recovered marker-present path requires header `0x00030e20` plus marker
-> `0x5a5aa5a5` at byte offset `+0xffc`. There is no recovered `0x2b`-to-`0x15`
+> reconstructs a 32-bit value, converts it through `MsOS_PA2KSEG1`, and has an
+> exact `0x00030e20` marker path plus a bounded fallback accepting the observed
+> `0x00030e1f` revision. There is no recovered `0x2b`-to-`0x15`
 > branch, callback relay, or payload conversion. MMSDK does build a related
-> large configuration candidate: its media constructor adopts an already
-> existing global pointer (`+0x144` to `+0x100`) and writes the marker at
-> `+0xffc`, but writes header `0x00030e1f`. That one-unit schema mismatch means
-> the candidate cannot be claimed as the VDP physical input; its allocator,
-> PA producer, ownership, cache sequence, sender, and destruction path remain
-> unknown. VMBX itself is implemented with internal queues/mutexes in
+> large VDPLAYER_DATA configuration: its media constructor adopts the MMAP
+> CPU alias (`+0x144` to `+0x100`) and writes the marker at `+0xffc` with
+> header `0x00030e1f`. The later MMAP pass identifies `+0x140` as its physical
+> counterpart, but the emitter, ownership, cache sequence, sender, and
+> destruction path remain unknown. VMBX itself is implemented with internal queues/mutexes in
 > `libvdplayer.so`, with no separate dynamic provider or named userspace broker
 > found in the retained named-library corpus. The 11-stage lifecycle has been
 > restated with confirmed/hypothesis/unknown states. No TV, VDEC, OMX, MMSDK,

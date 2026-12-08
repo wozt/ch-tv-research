@@ -7,6 +7,47 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 8 — VDPLAYER_DATA MMAP record resolves MMSDK global `+0x144`
+
+Static analysis now connects the previously unexplained MMSDK global field to
+the target MMAP stack without invoking it. An unnamed internal initializer
+allocates the MMSDK global object with `PT_MsOS_AllocateMemory(0x940)`, clears
+all `0x940` bytes, reference-counts it, and frees/clears the pointer slot on
+last finalization. Thus field `+0x144` starts as zero and is not the result of
+that allocator.
+
+The media-item constructor calls an internal helper that invokes
+`PT_MMAP_GetBuffer(13, global + 0x140)`. In the target porting library, numeric
+ID 13 resolves to `E_MMAP_ID_VDPLAYER_DATA`. `PT_MMAP_Initialize` iterates 42
+such porting IDs and, for each, obtains the named MMAP record through
+`MMAPInfo::GetInstance()`, `StrToMMAPID`, and `get_mmap`. The target
+`libMMAPInfo.so` contains the parser and the literal fallback paths
+`/config/mmap.ini` and `/config/mmaps.ini`.
+
+The destination is a private 0x38-byte porting record. The target code proves
+the following first fields, without assigning speculative C type names to the
+remaining bytes:
+
+| Record offset | Target-proven value |
+|---:|---|
+| `+0x00` | Physical address from the MMAP source record at `+0x04` |
+| `+0x04` | `MsOS_PA2KSEG1(physical address)` |
+| `+0x08` | MMAP source record value at `+0x08` (used as size by MMAP validation) |
+| `+0x0c`, `+0x10`, `+0x14` | Derived control/MIU-related values; their field names are not recovered |
+
+MMSDK field `global + 0x140` is therefore the physical VDPLAYER_DATA address,
+and `global + 0x144` is its CPU KSEG1 alias. The constructor copies the latter
+to `global + 0x100` and writes the configuration marker/header and other
+fields through that CPU pointer. This explains why VDP can receive a physical
+address on class `0x15`, command `1`, call `MsOS_PA2KSEG1`, and inspect the
+same data. It does not create an allocation for our application or establish
+cache ownership, mutual exclusion, a mailbox sender, or safe teardown.
+
+The VDP validator's `0x00030e20` path is an exact fast check; its following
+bounded fallback admits the observed MMSDK `0x00030e1f` header. The old claim
+that the one-unit difference alone proved rejection is withdrawn. No target
+action, mapping, MMap call, VMBX send, or VDEC test was performed.
+
 ## Dec 8 — VMBX class correction and shared-configuration boundary
 
 Static disassembly of the retained target `libvdplayer.so` resolves the VMBX
@@ -16,9 +57,9 @@ class names that were previously only numeric. Class `0x15` is
 `E_MBX_CLASS_STILLIMAGE_CMD_IO`, `E_MBX_CLASS_STILLIMAGE_DATA_IO_FAST`, and
 `E_MBX_CLASS_STILLIMAGE_DATA_IO`. The VDP worker registers all five. Its
 class-`0x15` poller dispatches command `1` by rebuilding a 32-bit value and
-passing it to the configuration validator, which uses `MsOS_PA2KSEG1` and
-requires header `0x00030e20` plus marker `0x5a5aa5a5` at byte offset `+0xffc`
-on the recovered marker-present branch.
+passing it to the configuration validator, which uses `MsOS_PA2KSEG1`, has a
+fast `0x00030e20` marker path, and then a bounded fallback accepting the
+observed `0x00030e1f` revision.
 
 This removes a misleading possible link: MMSDK's four-byte class-`0x2b`,
 command-`0x10` packet belongs to the still-image mailbox branch. No direct
@@ -27,13 +68,13 @@ branch, callback relay, message-table translation, or payload conversion from
 `libvdplayer.so` with internal queue/mutex state; no separate dynamic provider
 or named userspace broker was found in the retained named-library corpus.
 
-The MMSDK media constructor is now a confirmed producer of a *related
-in-memory configuration candidate*, but not of the VDP physical input. It
-calls `PT_MMAP_GetMminfo`, allocates a 0x190-byte item object, adopts a pointer
-from its global object at `+0x144` into `+0x100`, and writes through it up to
-`+0xffc`, including the shared marker. It writes header `0x00030e1f`, one less
-than the VDP validator's required `0x00030e20`. This unresolved mismatch means
-the physical allocation/backing, PA sender, cache transition, owner, and
+The MMSDK media constructor is now a confirmed producer of the stock
+VDPLAYER_DATA configuration, but not of a caller-owned VDP input. It calls
+`PT_MMAP_GetMminfo`, allocates a 0x190-byte item object, adopts the MMAP CPU
+alias from global `+0x144` into `+0x100`, and writes through it up to `+0xffc`,
+including the shared marker. The paired physical address is global `+0x140`.
+The `0x00030e1f` header is accepted by the validator's bounded fallback; it
+does not prove a schema rejection. The PA sender, cache transition, owner, and
 destruction contract are still unknown. No packet, address, service, VDEC,
 CMA, MMA, MMap, mapping, cache, or TV action was performed. The documented
 state machine remains fail-closed for any independent VDEC test.
@@ -4223,9 +4264,10 @@ not a CMA allocator and is not the VDP record itself.
 On the VDP side, target receiver `FUN_43568320` consumes VMBX class `0x15`.
 For message type 1, it reconstructs a 32-bit value and passes it to
 `FUN_4356ebcc`, which treats it as a physical address through `MsOS_PA2KSEG1`.
-That routine's recovered marker-present branch requires header `0x00030e20`
-and validates marker `0x5a5aa5a5` at word index `0x3ff` (byte offset `+0xffc`)
-before internal VDP setup.
+That routine has an exact marker-present fast path for header `0x00030e20`
+and marker `0x5a5aa5a5` at word index `0x3ff` (byte offset `+0xffc`), followed
+by a bounded fallback accepting the later-observed `0x00030e1f` revision before
+internal VDP setup.
 `FUN_4356bee0` then supplies the resulting static VDP record to
 `FUN_43588738`, which stores it at context `+0x324`. The precise mailbox
 schema, full shared-configuration layout, allocation source, cache protocol,
