@@ -3,7 +3,7 @@
 ## Scope and safety result
 
 This report records a static-only reconstruction of the stock multimedia
-middleware on December 6, 2026. The target inputs are local stock-library
+middleware, updated on December 8, 2026. The target inputs are local stock-library
 copies under \`analysis/video_decoding/mmplayer/\`; they are not published. No
 TV connection, media IPC, VDEC/CMA call, physical mapping, or service-owned
 buffer access occurred while producing this report.
@@ -14,7 +14,10 @@ CMA allocation and is not one 0x38-byte MMAP record. It is an internal VDP
 record built after a mailbox handoff of a larger, pre-existing shared
 configuration. The full message schema, ownership, cache policy, and teardown
 remain unrecovered. There is therefore no safe standalone VDEC prototype and
-no permitted active VDEC test.
+no permitted active VDEC test. The December 8 pass additionally disproves an
+earlier implied `0x2b`-to-`0x15` VMBX route: those are distinct named mailbox
+classes, and the retained static corpus contains no demonstrated translation
+between them.
 
 ## Evidence map
 
@@ -26,6 +29,52 @@ no permitted active VDEC test.
 | \`libmmsdk_mmp.so\` | \`NativeWin*\` wrappers | Bridges MMSDK to a private \`OMXVideoRenderer\` | Callback descriptor ABI, fences, buffer ownership, and release procedure |
 | \`libmmutils.so\` | \`OMXVideoRenderer\`, \`Detiler\`, \`GraphicBufferMstar\` | Implements the renderer and reaches stock XC/GOP/MVOP display dependencies | No caller-owned frame export, fence, or release contract |
 | \`tvroot/mslib/libmmp.so\` | \`android_mct::MstPlayer\` symbols | Supplies compressed-input and Android-native-window plumbing | It does not expose a documented client-owned decoded-frame API |
+
+## A. VMBX classes, dispatch, and the removed false link (Dec. 8)
+
+The VMBX implementation is exported by the target `libvdplayer.so`, not by a
+separate dynamic MBX library. Its dynamic dependencies are only `libtee_mm.so`,
+`libgcc_s.so.1`, and libc. `MDrv_VMBX_Init`, registration, enable, send,
+receive, clear, status, and deinitialization are all defined in that DSO. The
+implementation creates mutex-protected internal queues and copies bounded
+messages; `MDrv_VMBX_Init` is called by `MApp_MediaCodec_Initialize` with
+`(2, 0, 2000)`. This establishes a local queue implementation. It does **not**
+establish that every eventual transport action is confined to one process or
+that no opaque lower-level transport exists; it does establish that no separate
+dynamic VMBX provider or named userspace broker was found in the retained
+named-library corpus.
+
+The VDP worker setup at `0x43564a24` registers five class values. The adjacent
+read-only strings identify their roles exactly:
+
+| Class | Target string | VDP setup / consumption | Conclusion |
+|---:|---|---|---|
+| `0x15` | `E_MBX_CLASS_VDPLAYER_FS` | Registered by the VDP worker; polled by `0x43568320` | Its command `1` path reconstructs a 32-bit value and passes it to the shared-configuration validator. |
+| `0x16` | `E_MBX_CLASS_VDPLAYER` | Registered by the worker; callback registration depends on a runtime slot | Callback target and traffic are not recovered. |
+| `0x2b` | `E_MBX_CLASS_STILLIMAGE_CMD_IO` | Registered by the worker and by the MMSDK still-image path | This is a still-image command class, not evidence of a VDP configuration message. |
+| `0x2c` | `E_MBX_CLASS_STILLIMAGE_DATA_IO_FAST` | Registered by the worker; callback registration depends on a runtime slot | Still-image fast-data role; callback target is unknown. |
+| `0x2d` | `E_MBX_CLASS_STILLIMAGE_DATA_IO` | Registered by the worker | Still-image data role. |
+
+`libmmsdk.so` does register `0x2b`/`0x2c`/`0x2d` at queue depth 32 and sends a
+four-byte `0x2b` command `0x10` packet in the nearby still-image branch. The
+names above remove the former inference that this packet was an intermediate
+H.264 or VDP configuration transaction. No direct branch, callback-table
+entry, mailbox relay, or payload conversion from `0x2b` to class `0x15` was
+found. Class `0x15` is used elsewhere by MMSDK for numerous commands, but the
+static pass has not identified a class-`0x15`, command-`1` send whose four-byte
+payload is proven to be the physical configuration address consumed by VDP.
+
+The two private wrappers also recover an internal envelope boundary, solely
+for analysis of the target binaries:
+
+| Layer | Recovered fields | Limit |
+|---|---|---|
+| MMSDK retry sender at `0x450b0684` | A local 24-byte record has a leading internal word; class, command, and length occupy subsequent byte fields; payload is copied after them before `MDrv_VMBX_SendMsg`. | Not a public VMBX ABI. The first word and status/error semantics are not typed. |
+| VDP receive wrapper at `0x4356a7b0` | Receives a class with its internal high-bit flag, then produces a compact record where bytes `+1`, `+2`, and `+3` are class, command, and length, followed by payload. | The high bit, queue selection, and receiver-side status fields are private implementation details. |
+| VDP class-`0x15` poller at `0x43568320` | Dispatches on compact-record byte `+2`; command `1` reconstructs four payload bytes as one 32-bit input. | Endianness is visible in the reconstruction, but the producer and ownership of the resulting value remain unknown. |
+
+No packet is replayed, no address is fabricated, and these observations do not
+authorize use of the private functions.
 
 ## 0. Normalized non-secure H.264 trace (target log, Dec. 7)
 
@@ -106,34 +155,56 @@ inputs to an independent VDEC call.
 ## 2. Media-session construction reaches a mailbox, not a public VDEC ABI
 
 For media type \`2\`, \`MMSDK_CreateMediaItem\` reaches the internal
-\`videoCreateMedia\` routine (\`FUN_450cedc4\`). Its observed order is:
+construction route beginning at \`0x450cedc4\`. The direct observations in
+that route are MMAP-information collection, allocation of a 0x190-byte
+per-item object, adoption of a pre-existing global pointer, and initialization
+of fields through that pointer. They do not establish that the object itself
+is physically backed, is a VDP input, or owns any decoder range.
 
-1. obtain MMAP information and construct the framework resource set;
-2. allocate a 0x190-byte per-media configuration owned by the MMSDK media
-   item;
-3. register and enable private VMBX handling; and
-4. submit private VMBX packets through an internal retrying wrapper.
-
-The wrapper initializes a mailbox envelope locally, copies a caller-supplied
-payload into it, and retries \`MDrv_VMBX_SendMsg\` for up to two seconds. One
-video-create call sends a four-byte payload with private header values
-including \`0x2b\` and \`0x10\`. This is evidence of a protocol transaction, not
-enough evidence to assign field names or replay the packet.
-
-The target video-create implementation makes the mailbox layer more concrete
-without making it public. It registers VMBX classes \`0x2b\`, \`0x2c\`, and
-\`0x2d\` with an observed queue-depth argument of 32, calls the VMBX enable
-operation with argument 1, and constructs a four-byte private send on class
-\`0x2b\` with observed message value 4. The VDP receiver separately consumes
-class \`0x15\`. No direct transition from the \`0x2b\` packet to that receiver,
-no complete packet schema, and no ownership of its payload or resulting shared
-configuration has been recovered. These classes are process-global constructor
-infrastructure, not safe discovery probes or application message IDs.
+The generic MMSDK sender initializes a private mailbox envelope locally,
+copies a caller-supplied payload into it, and retries \`MDrv_VMBX_SendMsg\` for
+up to two seconds. This describes an internal wrapper, not a public protocol.
+In particular, the nearby branch that registers classes \`0x2b\`, \`0x2c\`, and
+\`0x2d\` with queue depth 32 and sends four bytes using class \`0x2b\`, command
+\`0x10\`, is now classified by the VDP class strings as **still-image traffic**.
+It is not a demonstrated substep of H.264 session construction and not a
+transition into the VDP class-\`0x15\` receiver. No complete packet schema,
+sender-to-receiver connection, or ownership of the resulting configuration has
+been recovered. These private classes and wrappers are not safe discovery
+probes or application message IDs.
 
 The \`MMSDK_CreateMediaItem\` path also depends on the wider MMSDK object graph,
 including initialization and media-item lifetime handling. Calling the helper
 or fabricating its input from an application would skip ownership and teardown
 that the target uses internally.
+
+### Configuration candidate built by MMSDK, not yet linked to the VDP input
+
+The media-type-2 construction route beginning at `0x450cedc4` first calls
+`PT_MMAP_GetMminfo` and allocates a separate 0x190-byte per-item object. The
+former call only copies the current `MMAPInfo::get_mminfo()` snapshot (seven
+32-bit fields and one byte in the observed target implementation); it neither
+allocates a decoder resource nor returns an ownership lease. The 0x190-byte
+allocation is likewise a normal MMSDK heap object, not the large shared
+configuration.
+
+The same route reads a pointer from its broader MMSDK global object at `+0x144`
+and stores it at `+0x100` before constructing fields through that pointer. Its
+origin is outside the recovered function. The constructor writes at least the
+following candidate-config fields:
+
+| Target write | Direct observation | What it proves | What it does not prove |
+|---|---|---|---|
+| `[candidate + 0xff4]`, `[candidate + 0xff8]` | Values are copied from global offsets `+0x6b8` and `+0x6c0`. | MMSDK propagates pre-existing resource information into this object. | Field types, reservation ownership, PA/VA meaning, or CMA/MMA backing. |
+| `[candidate + 0xffc] = 0x5a5aa5a5` | Literal store at `0x450cef8c`. | The marker is shared with the VDP validator's marker-present format. | That this exact object is sent, physically contiguous, or visible to VDP. |
+| `[candidate + 0] = 0x00030e1f` | Literal store at `0x450cef98`. | This construction branch labels or sizes its candidate with an observed value. | Compatibility with the VDP parser, which requires `0x00030e20` on its validated marker-present path. |
+
+The one-unit header mismatch is material. It could reflect a revision, a later
+write, a distinct object, or an incomplete reconstruction, but none of those
+possibilities is evidence. Therefore the strongest safe conclusion is that
+MMSDK is a **content producer for a related large configuration candidate**;
+the producer of the physical address supplied to VDP, the allocator/backing of
+that object, and the handoff transaction are still unknown.
 
 ## 3. Exact handoff into the VDP record
 
@@ -143,9 +214,10 @@ The receiving side in \`libvdplayer.so\` is now partially resolved:
    reconstructs a 32-bit value from the received bytes and passes it to
    \`FUN_4356ebcc\`.
 2. \`FUN_4356ebcc\` immediately passes that value to \`MsOS_PA2KSEG1\`; the value
-   is therefore consumed as a physical address. It validates a shared
-   configuration of size \`0x30e20\` and a marker at word offset \`0x3ff\`
-   (\`0x5a5aa5a5\`) before deriving internal state from it.
+   is therefore consumed as a physical address. On the recovered marker-present
+   validation path it requires header word \`0x00030e20\` at byte offset \`+0\`
+   and marker \`0x5a5aa5a5\` at word index \`0x3ff\` (byte offset \`+0xffc\`)
+   before deriving internal state from it.
 3. The VDP initialization paths \`FUN_4356bee0\` and \`FUN_43576708\` use the
    resulting internal static record. A direct reference trace locates that
    record at module virtual address \`0x436478b8\` in this stock-library build.
@@ -158,16 +230,19 @@ the observed bitstream, code, and frame VA/size pairs, and translates them via
 \`MsOS_VA2PA\`. This establishes the real direction of dependency:
 
 \`\`\`text
-MMAP reservations -> MMSDK media item -> private VMBX transaction
-  -> physical shared configuration (0x30e20, marker validated)
+static MMAP metadata ----> MMSDK media item and configuration candidate
+                                  | (physical-address producer unknown)
+                                  v
+VDP class 0x15, command 1 -> PA2KSEG1 -> validated VDP configuration
   -> internal VDP record -> decoder context +0x324 -> VDEC setup
 \`\`\`
 
-The following are deliberately **not** inferred: the complete \`0x30e20\`
-layout; the VMBX header, routing, or authorization fields; whether its storage
-is CMA, a boot reservation, or another framework object; CPU/VPU cache
-operations; and the reference-counted destroy path. Any of those gaps is
-sufficient to prohibit reproducing the transaction.
+The following are deliberately **not** inferred: that the MMSDK candidate is
+the physical VDP input; the complete \`0x30e20\` layout; the VMBX header,
+routing, or authorization fields; whether either object's storage is CMA, a
+boot reservation, or another framework object; CPU/VPU cache operations; and
+the reference-counted destroy path. Any of those gaps is sufficient to
+prohibit reproducing the transaction.
 
 ## 4. \`MApp_MediaCodec\` is process infrastructure, not stream construction
 
@@ -242,7 +317,7 @@ that role.
 
 | Stage | VDP (`libvdplayer.so`) | OMX (`libOMX.MStar.so`) | Retired `vdecprobe` / `v2probe` | Consequence |
 |---|---|---|---|---|
-| Global setup | private media-session/VMBX transaction produces a validated `0x30e20` configuration and an internal record | `OMX_Init` enters `MS_OSAL_MmapInit`; no VMBX import is present | manually initialised libraries or performed an ABI-only audit | neither prototype supplied a constructor-owned resource chain |
+| Global setup | VDP accepts a validated `0x30e20` configuration after a private class-`0x15` transaction; its association with the MMSDK candidate is not demonstrated | `OMX_Init` enters `MS_OSAL_MmapInit`; no VMBX import is present | manually initialised libraries or performed an ABI-only audit | neither prototype supplied a constructor-owned resource chain |
 | Stream | obtains a stream as part of constructor state | `MsVdecOpenInteral` calls `GetFreeStream`, with retry/exit logic | historical probe called `GetFreeStream` directly | stream reservation is global state, not capability discovery |
 | Memory source | VDP consumes a record installed at context `+0x324`; upstream producer remains private | `MsVdecInit` looks up existing MMap IDs and registers ranges | fixed carve-out addresses and dynamic MPool mappings | the latter fabricated neither allocation ownership nor registration authority |
 | Pre-init controls | system and private wrapper presets precede init | legacy EX controls are translated into V2 controls, including dynamic-CMA and buffer-info registration | guessed control values and structures | OpenMAX proves an order, but its reservations remain stock-owned |
@@ -258,6 +333,34 @@ pre-init controls, shared global context coexistence, and cache protocol were
 all absent or unproven in the old path. The timeout itself is still not proof
 that any single missing item caused the failure.
 
+## 7.1 Reconstructed lifecycle state machine and decision gate (Dec. 8)
+
+The following is a state machine for the stock path, not an implementation
+recipe. “Confirmed” means direct target log or disassembly evidence;
+“hypothesis” identifies a plausible connection that remains unproved; and
+“unknown” is deliberately not filled with a guessed ABI.
+
+| State | Transition / required artifact | Evidence status | Independent-session and HDMI3 consequence |
+|---|---|---|---|
+| 1. Process initialization | MMSDK global initialization, then VDP VMBX worker initialization | **Confirmed** as stock global infrastructure | It shares process-global VMBX lifecycle; no private session lease is returned. |
+| 2. Media-item creation | MSrv constructs private temporaries; MMSDK allocates a 0x190-byte item object | **Confirmed** | Outer `MediaInstance` registration and caller authorization remain private. |
+| 3. Resource reservation | Static MMAP metadata is consulted; a large candidate configuration adopts a pointer already in a global object | **Confirmed** for consultation/adoption; **unknown** for reservation/allocation owner | No application-owned control, ES, FB, or VPU reservation is shown. |
+| 4. VDP/VDEC initialization | VDP receives a class-`0x15` command-`1` 32-bit physical input, validates its configuration, and installs an internal record | **Confirmed** for the receiver; **unknown** for sender, backing, and exact MMSDK linkage | The global HVD/MVD/VPU initialization and coexistence protocol are not recoverable from this boundary. |
+| 5. H.264 submission | Constructor-specific input methods eventually feed stock decoder storage | **Confirmed** only as private MMSDK/OMX entry families; payload ownership and cache handoff are **unknown** | Do not submit ES from an application. |
+| 6. Frame-ready notification | Stock logs show first-frame-ready and the display/frame path exists | **Confirmed** for stock events | No external frame callback or application-visible descriptor is demonstrated. |
+| 7. Frame acquisition | `GetNextDispFrame` returns stock queue index/private token pairs | **Confirmed** from trace | It is not a CPU mapping, GLES import, or ownership transfer. |
+| 8. Mapping and synchronization | Stock DSOs contain PA/KSEG, MPool, and cache helpers | **Confirmed** that helpers exist; **unknown** for this configuration and output-frame sequence | No arbitrary PA conversion, mapping, or cache operation is allowed. |
+| 9. Frame release | Each retained stock acquisition is later matched by the same queue/token pair in `ReleaseFrame` | **Confirmed** for stock trace | Exact token return is required, but no client transfer/release point is known. |
+| 10. Flush and stop | Stock APIs and cleanup paths exist | **Confirmed** only as private/global paths | A stop or last-task transition can alter shared VPU state; not a harmless rollback. |
+| 11. Delete/finalize | MSrv/MMSDK delete and global VDP worker destruction paths exist | **Confirmed** as separate stock calls; ordering against every VDEC allocation is **unknown** | No independent destruction contract; concurrent TVOS/HDMI3 safety is not demonstrated. |
+
+The state machine has two hard, independent gates before any future active
+test: a demonstrably private physical-memory/control-resource provider with
+complete cache and release rules, and a coexistence contract proving that
+global VDEC/HVD/MVD/VPU teardown cannot disturb TVOS while HDMI3 is active.
+Neither gate is currently met. The existing application-owned I420-to-GLES
+renderer remains the only approved output path.
+
 ## 8. Session-management and secondary-feature audit (Dec. 7)
 
 The target exports a complete-looking MMSDK lifecycle:
@@ -271,16 +374,19 @@ The qualified static lifecycle is:
 ```text
 MMSDK_Initialize
   -> MApp_MediaCodec_Initialize (global VMBX worker/infrastructure)
-  -> MMSDK_CreateMediaItem (media type 2 video path)
-       -> MMAP metadata/resource set + 0x190 media configuration
-       -> VMBX registration/enable + private messages
-       -> VDP validates 0x30e20 shared configuration
-       -> VDP installs its internal record and enters VDEC
-  -> Play / Stop -> DeleteMediaItem
+  -> MMSDK_CreateMediaItem (media type 2 construction route)
+       -> MMAP metadata + 0x190 item object + related configuration candidate
+       -> [unknown sender/PA producer/ownership transition]
+VDP class 0x15, command 1
+  -> validates a 0x30e20 configuration
+  -> installs its internal record and enters VDEC
+Stock lifecycle also contains Play / Stop / DeleteMediaItem
   -> MApp_MediaCodec_Destroy / MMSDK_Finalize
 ```
 
-No export was found that returns a client-owned VDEC stream lease, frame
+The diagram intentionally does not draw an arrow from the MMSDK candidate to
+the VDP input: marker similarity alone is insufficient, and the recovered
+header words differ by one. No export was found that returns a client-owned VDEC stream lease, frame
 descriptor, plane mapping, fence, or release token.
 `MMSDK_DequeueVideoInputBuffer` and `MMSDK_CancelVideoInputBuffer` concern
 compressed *input* buffering, while the known data-buffer IPC returns scalar
@@ -496,3 +602,38 @@ offline typing of the MMSDK input functions and their caller/return paths;
 even a typed input API is insufficient unless it also leads to an owned output
 and release contract. There is no safe first-frame VDEC procedure to submit
 for approval yet.
+
+## 12. Reproducible offline evidence commands (Dec. 8)
+
+The following commands inspect only the locally retained, ignored target
+libraries. They do not execute a target binary, contact the TV, open a device,
+or create a media item. Addresses are load addresses from the exact copies
+identified by the SHA-256 values in the local research journal.
+
+```sh
+arm-linux-gnueabihf-objdump -s \
+  --start-address=0x4361b4e8 --stop-address=0x4361b560 \
+  analysis/video_decoding/mmplayer/libvdplayer.so
+
+arm-linux-gnueabihf-objdump -d \
+  --start-address=0x43564a24 --stop-address=0x43564b10 \
+  analysis/video_decoding/mmplayer/libvdplayer.so
+
+arm-linux-gnueabihf-objdump -d \
+  --start-address=0x43568320 --stop-address=0x43568750 \
+  analysis/video_decoding/mmplayer/libvdplayer.so
+
+arm-linux-gnueabihf-objdump -d \
+  --start-address=0x450cedc4 --stop-address=0x450cf000 \
+  analysis/video_decoding/mmplayer/libmmsdk.so
+
+readelf -d analysis/video_decoding/mmplayer/libvdplayer.so
+readelf -Ws analysis/video_decoding/mmplayer/libvdplayer.so | grep MDrv_VMBX
+```
+
+The expected observations are the five class-name strings, the worker's five
+registrations, the class-`0x15` command dispatch, MMSDK's pre-existing
+`+0x144` pointer adoption, and the marker/header stores. A change in the
+binary hash or any of these observations invalidates the address-specific
+conclusions and requires a fresh static analysis; it must not be “repaired” by
+an active VMBX experiment.

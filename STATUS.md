@@ -1,5 +1,27 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 8, 2026 — VMBX class `0x2b` is a still-image path, not the missing
+> VDP handoff.** Target `libvdplayer.so` read-only strings identify `0x15` as
+> `E_MBX_CLASS_VDPLAYER_FS`, `0x16` as `E_MBX_CLASS_VDPLAYER`, and
+> `0x2b`/`0x2c`/`0x2d` as the three `STILLIMAGE_*` classes. Its VDP worker
+> registers all five, while its class-`0x15` receiver accepts command `1`,
+> reconstructs a 32-bit value, converts it through `MsOS_PA2KSEG1`, and on the
+> recovered marker-present path requires header `0x00030e20` plus marker
+> `0x5a5aa5a5` at byte offset `+0xffc`. There is no recovered `0x2b`-to-`0x15`
+> branch, callback relay, or payload conversion. MMSDK does build a related
+> large configuration candidate: its media constructor adopts an already
+> existing global pointer (`+0x144` to `+0x100`) and writes the marker at
+> `+0xffc`, but writes header `0x00030e1f`. That one-unit schema mismatch means
+> the candidate cannot be claimed as the VDP physical input; its allocator,
+> PA producer, ownership, cache sequence, sender, and destruction path remain
+> unknown. VMBX itself is implemented with internal queues/mutexes in
+> `libvdplayer.so`, with no separate dynamic provider or named userspace broker
+> found in the retained named-library corpus. The 11-stage lifecycle has been
+> restated with confirmed/hypothesis/unknown states. No TV, VDEC, OMX, MMSDK,
+> VMBX, CMA, MMA, MMap, mapping, cache, or firmware operation was performed.
+> Independent VDEC remains fail-closed; the application-owned I420 renderer is
+> the only approved output path. See `analysis/video_decoding/MIDDLEWARE.md`.
+
 > **Dec 8, 2026 — the MMSDK constructor boundary is a multi-stage global VMBX
 > protocol, not a four-call media API.** Target disassembly now proves the
 > MSrv facade keeps ten 40-byte bookkeeping records and invokes
@@ -7,9 +29,10 @@
 > table, maximum index 15, and an output pointer. Those are private observed
 > temporary objects, not a VDEC capacity or an external ABI. The video-create
 > path registers VMBX classes `0x2b`, `0x2c`, and `0x2d` with queue-depth 32
-> and sends a four-byte class-`0x2b` packet; VDP separately receives class
-> `0x15`, leaving the inter-stage translation and physical shared-configuration
-> producer unresolved. `libmmsdk.so` imports that VMBX implementation from
+> and sends a four-byte class-`0x2b` packet; later class-name recovery identifies
+> that branch as still-image traffic, not a demonstrated VDP handoff. VDP
+> separately receives class `0x15`, leaving its physical shared-configuration
+> sender and producer unresolved. `libmmsdk.so` imports that VMBX implementation from
 > `libvdplayer.so`, whose global initialization calls VMBX init `(2, 0, 2000)`
 > and starts a 1-MiB-stack worker. Therefore MMSDK has no private messaging
 > lifetime or demonstrated independent session. No target interface, TV, VDEC,
@@ -276,9 +299,11 @@
 > See `analysis/video_decoding/STAGEFRIGHT_OMX.md`.
 
 > **Dec 6, 2026 — constructor VDP resource handoff recovered; independent
-> VDEC remains prohibited.** Static target analysis now links
-> `MMSDK_CreateMediaItem`'s video path to a private VMBX transaction and the
-> internal `libvdplayer.so` record installed at decoder-context `+0x324`.
+> VDEC remains prohibited.** Static target analysis recovered the VDP private
+> VMBX transaction and the internal `libvdplayer.so` record installed at
+> decoder-context `+0x324`. The later Dec. 8 class and header analysis narrows
+> the MMSDK association: its still-image `0x2b` path is not that transaction,
+> and the physical sender remains unrecovered.
 > The VDP receiver consumes the mailbox value as a physical address, maps it
 > with `MsOS_PA2KSEG1`, and validates a `0x30e20` shared configuration with
 > marker `0x5a5aa5a5` before deriving internal state. This proves that neither

@@ -7,6 +7,37 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 8 — VMBX class correction and shared-configuration boundary
+
+Static disassembly of the retained target `libvdplayer.so` resolves the VMBX
+class names that were previously only numeric. Class `0x15` is
+`E_MBX_CLASS_VDPLAYER_FS`, class `0x16` is `E_MBX_CLASS_VDPLAYER`, and classes
+`0x2b`, `0x2c`, and `0x2d` are respectively
+`E_MBX_CLASS_STILLIMAGE_CMD_IO`, `E_MBX_CLASS_STILLIMAGE_DATA_IO_FAST`, and
+`E_MBX_CLASS_STILLIMAGE_DATA_IO`. The VDP worker registers all five. Its
+class-`0x15` poller dispatches command `1` by rebuilding a 32-bit value and
+passing it to the configuration validator, which uses `MsOS_PA2KSEG1` and
+requires header `0x00030e20` plus marker `0x5a5aa5a5` at byte offset `+0xffc`
+on the recovered marker-present branch.
+
+This removes a misleading possible link: MMSDK's four-byte class-`0x2b`,
+command-`0x10` packet belongs to the still-image mailbox branch. No direct
+branch, callback relay, message-table translation, or payload conversion from
+`0x2b` to VDP class `0x15` was recovered. VMBX functions are implemented in
+`libvdplayer.so` with internal queue/mutex state; no separate dynamic provider
+or named userspace broker was found in the retained named-library corpus.
+
+The MMSDK media constructor is now a confirmed producer of a *related
+in-memory configuration candidate*, but not of the VDP physical input. It
+calls `PT_MMAP_GetMminfo`, allocates a 0x190-byte item object, adopts a pointer
+from its global object at `+0x144` into `+0x100`, and writes through it up to
+`+0xffc`, including the shared marker. It writes header `0x00030e1f`, one less
+than the VDP validator's required `0x00030e20`. This unresolved mismatch means
+the physical allocation/backing, PA sender, cache transition, owner, and
+destruction contract are still unknown. No packet, address, service, VDEC,
+CMA, MMA, MMap, mapping, cache, or TV action was performed. The documented
+state machine remains fail-closed for any independent VDEC test.
+
 ## Dec 8 — external multimedia source search and the constructor facade
 
 The focused external review is recorded in
@@ -50,10 +81,11 @@ objects; the resource producer and destructor remain unrecovered.
 
 The target video-create implementation registers VMBX classes `0x2b`, `0x2c`,
 and `0x2d` with queue-depth argument 32, enables the mailbox layer, and sends
-a four-byte private packet on `0x2b`. This is not the VDP receiver class
-`0x15`; no translation, payload schema, or ownership link between them is
-recovered. The message path remains constructor-private and must not be used
-as an active probe.
+a four-byte private packet on `0x2b`. Later string recovery identifies that
+branch as still-image traffic; it is not the VDP receiver class `0x15` and is
+not a demonstrated H.264 handoff. No translation, payload schema, or ownership
+link between the classes is recovered. The message path remains
+constructor-private and must not be used as an active probe.
 
 MMSDK imports those VMBX routines from `libvdplayer.so`, rather than owning an
 independent message provider. `MApp_MediaCodec_Initialize` invokes VMBX init
@@ -4191,8 +4223,9 @@ not a CMA allocator and is not the VDP record itself.
 On the VDP side, target receiver `FUN_43568320` consumes VMBX class `0x15`.
 For message type 1, it reconstructs a 32-bit value and passes it to
 `FUN_4356ebcc`, which treats it as a physical address through `MsOS_PA2KSEG1`.
-That routine validates a larger `0x30e20` shared configuration, including
-marker `0x5a5aa5a5` at word offset `0x3ff`, before internal VDP setup.
+That routine's recovered marker-present branch requires header `0x00030e20`
+and validates marker `0x5a5aa5a5` at word index `0x3ff` (byte offset `+0xffc`)
+before internal VDP setup.
 `FUN_4356bee0` then supplies the resulting static VDP record to
 `FUN_43588738`, which stores it at context `+0x324`. The precise mailbox
 schema, full shared-configuration layout, allocation source, cache protocol,

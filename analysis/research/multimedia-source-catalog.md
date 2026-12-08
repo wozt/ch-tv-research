@@ -96,12 +96,23 @@ The facade allocates ten 40-byte bookkeeping records; that limit is strictly
 an application registry capacity and cannot be interpreted as ten decoder
 instances or hardware leases.
 
-The target video-create path also registers private VMBX classes `0x2b`,
+The target video-create vicinity also registers private VMBX classes `0x2b`,
 `0x2c`, and `0x2d` with an observed queue-depth argument of 32 and sends a
-four-byte packet on class `0x2b`. The VDP receiver documented elsewhere uses
-class `0x15`; the intermediary translation and the producer of its physical
-shared configuration remain unknown. This is stronger evidence of a private
-multi-stage protocol, not an instruction to replay a packet.
+four-byte packet on class `0x2b`. A later direct string recovery corrects the
+scope of that observation: VDP names these classes
+`E_MBX_CLASS_STILLIMAGE_CMD_IO`, `E_MBX_CLASS_STILLIMAGE_DATA_IO_FAST`, and
+`E_MBX_CLASS_STILLIMAGE_DATA_IO`; its separate class `0x15` is
+`E_MBX_CLASS_VDPLAYER_FS`. No direct `0x2b`-to-`0x15` transition, callback
+relay, or payload conversion was recovered. Thus the still-image packet is
+not evidence of an H.264 configuration handoff and must not be replayed.
+
+MMSDK does nevertheless write a large related configuration candidate: the
+media constructor adopts a pointer already stored at global-object `+0x144`,
+stores it at `+0x100`, and writes `0x5a5aa5a5` at candidate offset `+0xffc`.
+It writes `0x00030e1f` at offset zero, whereas VDP's recovered marker-present
+validator requires `0x00030e20`. This prevents a claim that the candidate is
+the physical object passed to VDP; its allocation, PA producer, ownership,
+cache transition, and destruction remain target-private.
 
 MMSDK's VMBX symbols are dynamically supplied by `libvdplayer.so`. That
 provider's `MApp_MediaCodec_Initialize` calls VMBX initialization with the
