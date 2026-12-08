@@ -24,6 +24,8 @@ GitHub publication tree.
 | `analysis/sdk/amazon-mstar-t22/` | `Amazon-OSS-Kernels/android_kernel_mstar_t22` | Nearby MStar TV generation comparison |
 | `analysis/sdk/amazon-mstar-t1/` | `Amazon-OSS-Kernels/android_kernel_mstar_t1` | Older MStar TV comparison |
 | `analysis/sdk/amazon-mstar-mt9022/` | `Amazon-OSS-Kernels/android_kernel_mstar_mt9022` | Later MStar/MediaTek TV comparison |
+| `analysis/sdk/hradec-mstar6a918/` | `hradec/mstar6a918` | Historical Napoli kernel/MBoot headers; no user-space decoder client |
+| `analysis/sdk/toysoft-mstar/` | `Toysoft/mstar` | Historical Chakra player source, proprietary-labelled and analysis-only |
 
 See [SOURCE_INVENTORY.md](SOURCE_INVENTORY.md) for immutable revisions and
 [HARDWARE_SUPPORT_MATRIX.md](HARDWARE_SUPPORT_MATRIX.md) for confidence
@@ -31,6 +33,12 @@ levels. Topic reports are deliberately separated so new evidence can be
 added without turning a source match into an implementation claim.
 The recorded remote refs and which branches were actually materialised are in
 [BRANCHES.md](BRANCHES.md).
+
+The two historical trees added on December 8, 2026 are intentionally ignored
+as third-party material. Their source files carry MStar proprietary/confidential
+notices or have no declared redistribution licence; no portion is a project
+dependency or public-release input. The focused result is in
+[External Multimedia Source Catalogue](../multimedia-source-catalog.md).
 
 ## Confidence vocabulary
 

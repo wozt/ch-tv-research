@@ -7,6 +7,38 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 8 — external multimedia source search and the constructor facade
+
+The focused external review is recorded in
+[`analysis/research/multimedia-source-catalog.md`](analysis/research/multimedia-source-catalog.md).
+It checked the target identifiers `MMDK-01.125.22b856f`, `20200612`,
+`163326`, `a1ad0e57`, `LIBCODE:OMX_`, `LIBVER:01.01`, MMSDK API names, public
+MStar trees, and third-party projects. No public M7322-compatible source was
+found that implements an independent decoder with application-owned input,
+isolated hardware resources, and CPU-accessible/releasable decoded frames.
+Amazon T31, T1, and T22 remain the three lawful useful references, but they
+cover respectively headers/archive, VDEC implementation family, and allocator
+semantics rather than the missing target constructor contract.
+
+The historical Chakra3 tree at Toysoft has substantial application-layer
+`MApp_VDPlayer` sources and VMBX lifecycle logic, but the reviewed files carry
+MStar proprietary/confidential notices and the actual decoder core is linked
+as a precompiled archive. It is therefore local comparison evidence only; no
+code, data structure, or build material is copied or published. Historical
+Napoli, SigmaStar-camera, and bare-metal/bootloader projects are not M7322
+multimedia implementations.
+
+Target-only static analysis also establishes that `libmsrv_mmplayer.so` is the
+stock direct facade over the MMSDK lifecycle and compressed-input APIs. It
+globally reference-counts `MMSDK_Initialize`/`MMSDK_Finalize`, creates and
+tracks returned media items with `MediaInstance`, and translates callbacks to
+private service events. Its input dequeue wrapper requires an existing item;
+its apparent input-buffer release calls `MMSDK_CancelVideoInputBuffer`, not a
+decoded-frame release. This makes the facade a useful offline reconstruction
+target but rules out treating its exported names as a safe external VDEC API.
+No target service, media item, VDEC, OMX, allocator, mapping, or TV operation
+was invoked.
+
 ## Dec 7 — Utopia ABI is a process handle, not a VDEC lease
 
 This static-only result uses the retained target `liblinux.so` and

@@ -47,3 +47,22 @@ is claimed to have been fully audited merely because it appears below.
 - MT9022 default `9db4e2b014687566265b94af76b0324135092c74`; other tips
   `abf503c21c25cee58f8595fd92b741c57db0081b` and
   `5e9bb0c6b8a5acd1a44305652d8a4192e1711b0a`.
+
+## Historical multimedia trees (Dec. 8)
+
+The following non-Amazon trees were enumerated for the focused multimedia
+search. They were not placed on the implementation dependency path.
+
+- Toysoft/mstar: only `master`,
+  `5d447aa5b54b60ede27d5fda42d481efa4b10ff8`. The materialised local tree
+  contains proprietary/confidential-labelled Chakra player material and is
+  ignored.
+- hradec/mstar6a918: only `master`,
+  `099211277c4144601cde1bee4aa751de185e6b2b`. The materialised local tree is
+  an historical Napoli kernel/MBoot tree with proprietary-labelled headers and
+  is ignored.
+- The catalogue also recorded metadata-only exclusions rather than cloning
+  them: Yi Hack MStar `d74b11e5fb63bb7ceb6002c525122f081471b1c8`, Project
+  Macaw `3da147d213beaaea7e30cef99d99dcd8a0f4c5fe`, and Android bootable MStar
+  `25fbfedaad370ab6b8fe4e22cae1a49c43b91d21`. Their reasons and direct links
+  are in `analysis/research/multimedia-source-catalog.md`.

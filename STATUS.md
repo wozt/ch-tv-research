@@ -1,5 +1,25 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 8, 2026 — no public M7322-compatible independent decoder client was
+> found; the stock MMSDK facade adds a critical ownership boundary.** A
+> focused public-source catalogue examined exact MMDK/OMX/MMSDK identifiers,
+> Amazon family releases, historical Chakra sources, camera/bootloader
+> projects, and public code indexes. The three lawful useful references remain
+> T31 (M7322 headers/archive), T1 (VDEC implementation family), and T22
+> (allocator semantics); none provides a complete application-owned VDEC
+> session or CPU-frame export. Historical Chakra contains substantial outer
+> player code but its files are proprietary/confidential-labelled and its
+> decoder core is precompiled, so it is analysis-only. Target disassembly now
+> proves `libmsrv_mmplayer.so` is the direct MMSDK facade: it globally
+> reference-counts initialization, registers media items, mediates input
+> buffers, and dispatches callbacks through `MediaInstance`. The input
+> “release” path calls MMSDK cancellation rather than releasing a decoded
+> frame. This strengthens the conclusion that MMSDK is an owner-mediated
+> constructor path, not an external VDEC API. No target interface, TV, VDEC,
+> OMX, MMSDK, CMA, MMA, mapping, or firmware operation was performed. See
+> `analysis/research/multimedia-source-catalog.md` and
+> `analysis/video_decoding/MIDDLEWARE.md`.
+
 > **Dec 7, 2026 — Utopia is a process-bound transport to a shared VDEC
 > module, not an independent decoder-session API.** Static target analysis
 > proves the kernel-mode route from `liblinux.so` through `/proc/utopia` into

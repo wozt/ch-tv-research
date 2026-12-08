@@ -360,6 +360,44 @@ client-created item is authorized, or proves a submitted payload is owned only
 until a documented completion/cancel event. These exports remain static
 research subjects and are not integrated into `tools/pip`.
 
+### 9.2 The stock service facade adds a lifecycle boundary (Dec. 8)
+
+Further target-only disassembly identifies `libmsrv_mmplayer.so` as the local
+direct caller of the complete MMSDK lifecycle and compressed-input entry
+points. Its `MSrv_MM_PlayerInterface` facade is not a thin exported alias.
+`MM_Initialize` serializes and reference-counts process-wide initialization,
+calls `MMSDK_Initialize`, configures its debug level, and rolls back through
+`MMSDK_Finalize` if initialization fails. `MM_Finalize` decrements the same
+global lifetime and only reaches `MMSDK_Finalize` at the terminal count; it
+can clear the facade's `MediaInstance` registry. It is consequently not a
+client-scoped cleanup primitive.
+
+`MM_CreateMediaItem` builds a large private temporary configuration before
+calling `MMSDK_CreateMediaItem`, then records the resulting item through
+`MediaInstance::InitItem`. The observed wrapper copies 176 bytes from its
+opaque `ST_MEDIA_INFO` argument, but that copy does not establish a public
+structure layout. `MM_DeleteMediaItem` first resolves the same item registry,
+calls `MMSDK_DeleteMediaItem`, and invokes `MediaInstance::DeinitItem` on the
+observed failure path. This proves an additional owner and rollback layer
+above MMSDK; it does not authorize an outside process to manufacture an item.
+
+The facade also establishes the purpose of the similarly named input calls.
+`MM_DequeueInputBuffer` requires a registered item and a non-null caller
+pointer before forwarding to `MMSDK_DequeueVideoInputBuffer`.
+`MM_ReleaseInputBuffer` validates the item and buffer, but forwards to
+`MMSDK_CancelVideoInputBuffer`, not a display-frame release. The wrapper is
+therefore evidence for an owner-mediated compressed-input buffer lifecycle,
+not an output image API. Its callback handler resolves the item and maps many
+MMSDK callback kinds into the private `MSrv` event stream; I/O acknowledge
+state is stored in `MediaInstance` until it is consumed. The callback payload
+types, completion rule, and external authorization remain unknown.
+
+This client is the strongest current path for reconstructing the constructor
+contract offline, but it does not change the hardware-test decision: creating
+an item, calling MMSDK, or using the input-buffer calls would enter global
+stock infrastructure without a demonstrated private allocation or teardown
+contract.
+
 ## 10. Resource provider, control memory, and submission verdict (Dec. 7)
 
 The successful non-secure trace identifies *which ranges were consumed*, not
