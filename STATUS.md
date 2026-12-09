@@ -1,5 +1,23 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 9, 2026 — the complete 42-case MMSDK porting dispatcher is now
+> target-derived, and the direct VMBX sender search has a closed result.** A
+> static ARM-table extractor recovers every `PT_MMAP_Initialize` case from
+> target `libmmsdk_porting.so`, including ID 13 = `E_MMAP_ID_VDPLAYER_DATA`
+> and the separate VDEC CPU/framebuffer/bitstream/share-memory entries. Cases
+> retaining the initial `E_MMAP_ID_INVALID` string or no BSS record are kept
+> explicitly invalid, not guessed. A new conservative memory-map report
+> distinguishes PA, KSEG1, MIU, and Linux VA; inventories the target-static
+> VDEC ranges proven by the retained trace; and states why neither a numeric
+> overlap nor a CMA flag authorizes reuse. Separately, all 13 direct callers
+> of MMSDK's VMBX retry sender are now enumerated: class `0x15` appears only
+> with commands `0x72`, `0x64`, `0x61`, `0x62`, `0x63`, `0x73`, `0x27`, and
+> `0x74`, never command `1`. The missing command-1 producer is therefore
+> narrowed to an indirect/early/internal/unretained route, not disproved. No
+> TV, VDEC, OMX, MMSDK, VMBX, MMap, CMA, MMA, mapping, cache, or firmware
+> operation was performed. Independent VDEC remains fail-closed. See
+> `analysis/video_decoding/MEMORY_MAP.md` and `MIDDLEWARE.md`.
+
 > **Dec 8, 2026 — the MMSDK `+0x144` field is a target-proven MMAP
 > translation, not an unexplained allocation.** The `0x940`-byte MMSDK global
 > object is allocated zeroed and reference-counted by an internal initializer.

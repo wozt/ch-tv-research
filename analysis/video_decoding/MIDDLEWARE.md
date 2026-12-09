@@ -21,6 +21,30 @@ disproves an earlier implied `0x2b`-to-`0x15` VMBX route: those are distinct
 named mailbox classes, and the retained static corpus contains no demonstrated
 translation between them.
 
+## Dec. 9 update: complete porting dispatch and narrowed mailbox sender
+
+The 42-entry `PT_MMAP_Initialize` dispatch has now been extracted directly
+from the target ARM branch table at ELF VA `0x460f7320`, rather than inferred
+from a public header. It confirms the previously recovered ID 13 association
+with `E_MMAP_ID_VDPLAYER_DATA` and its `0x4610aab8` private 0x38-byte record.
+It also identifies the separate VDEC CPU, frame-buffer, bitstream, share-memory,
+XC, AVPlayer, and GPU/DIP record destinations. Cases which retain the initial
+`E_MMAP_ID_INVALID` name are explicitly represented as such; a non-null BSS
+record pointer is not treated as a valid reservation. The complete table and
+the distinction between target observations and reference configuration files
+are in `MEMORY_MAP.md`.
+
+A complete direct-call scan of the MMSDK retry sender at `0x450b0684` found
+13 call sites. Its three byte arguments are demonstrably class, command, and
+payload length before it calls `MDrv_VMBX_SendMsg`. Direct class-`0x15` callers
+use commands `0x72`, `0x64`, `0x61`, `0x62`, `0x63`, `0x73`, `0x27`, and
+`0x74`, never command `1`; the other direct calls are still-image traffic.
+The target retained dynamic-media corpus has one importer (`libmmsdk.so`) and
+one implementation (`libvdplayer.so`) of `MDrv_VMBX_SendMsg`. This narrows the
+missing class-`0x15`/command-`1` producer to an indirect, early-init, internal
+queue, or unretained-code route. It does not prove that no producer exists and
+does not authorize a synthetic send.
+
 ## Evidence map
 
 | Component | Static evidence | Established fact | Boundary that remains unknown |

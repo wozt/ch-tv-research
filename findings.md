@@ -7,6 +7,28 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 9 — full MMSDK MMAP dispatcher recovered; direct VMBX sender remains incomplete
+
+Offline extraction from target `libmmsdk_porting.so` now recovers all 42 cases
+of the ARM dispatch used by `PT_MMAP_Initialize`. This is a target-table result,
+not an enum borrowed from a reference SDK. It confirms ID 13 as
+`E_MMAP_ID_VDPLAYER_DATA`, associated with BSS record `0x4610aab8`, and recovers
+the VDEC CPU/framebuffer/bitstream/share-memory names at IDs 18–25 and 33.
+Several cases deliberately retain the initial `E_MMAP_ID_INVALID` resolver
+string or have no record pointer; they are documented as invalid rather than
+being guessed. The complete table, target video reservation inventory, address
+domain rules, and tooling details are in `analysis/video_decoding/MEMORY_MAP.md`.
+
+The generic MMSDK VMBX sender at `0x450b0684` has 13 direct static callers.
+It serializes class, command, and length as byte fields, then copies the caller
+payload and invokes `MDrv_VMBX_SendMsg`. No direct caller sends class `0x15`,
+command `1`: observed class-`0x15` commands are `0x72`, `0x64`, `0x61`, `0x62`,
+`0x63`, `0x73`, `0x27`, and `0x74`. `libmmsdk.so` is the only retained target
+media importer and `libvdplayer.so` the only implementation found by dynamic
+symbol scan. This narrows but does not close the missing-emitter search;
+indirect and early-init/internal-queue producers remain possible. No packet,
+mapping, VDEC, MMAP, CMA, MMA, or TV action occurred.
+
 ## Dec 8 — VDPLAYER_DATA MMAP record resolves MMSDK global `+0x144`
 
 Static analysis now connects the previously unexplained MMSDK global field to
