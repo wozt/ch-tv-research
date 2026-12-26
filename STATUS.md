@@ -1,5 +1,12 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 26 — Experimental hardware PiP:** OMX AVC -> I420 -> GLES with
+> separate AAC decoding works on the USB clip. At 1920x1080 opacity 204,
+> 300/300 sampled frame hashes matched, 298 displayed, 2 dropped. Video
+> lag reached 407 ms. The earlier long windowed run crashed in the probe
+> after 691 frames; not production-ready. The operator confirmed the short
+> transparent fullscreen test. See [Hardware PiP](tools/pip/HARDWARE_PLAYER.md).
+
 > **Dec 26, 2026 — local software MP4 playback in the PiP overlay is validated
 > on the real TV.** A compressed H.264/AAC MP4 is read from USB storage and
 > decoded on the TV by the static ffmpeg build; `tvmp4mux` paces the raw

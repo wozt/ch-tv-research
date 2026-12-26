@@ -158,6 +158,28 @@ mdmp does not stream decoded frames to arbitrary sinks. DEAD END:
 see DEADEND-MISTAKE.md. Known-good sinks: dfbvideosink (real frames,
 chroma/format issue -> green), appsink (2 preroll buffers only).
 
+## NOSWITCH service-display incident (2026-12-26)
+
+A controlled `dfbplay` test with `DFBVID=fakesink`, `NOSWITCH=1`, and the
+source-gate-only patch at `0x460ed084` did create playback while the logical
+input source remained HDMI3. The video appeared in the requested small corner
+rectangle, but the rest of the screen was still black. This proves that the
+black background is not caused by `setInputSource(34)` alone: the MM service
+display-path initialization itself takes over or replaces the main video
+window.
+
+The run never reached normal playback events (`Item` stayed `0`, no
+`MDMP_Play OK` / decode-first-frame sequence in the client log), the process
+did not exit at EOS, and after termination the TV rebooted. `tvos` and
+`chicken` came back normally, but this variant is unsafe and must not be
+tested again in its current form.
+
+Conclusion: true PiP cannot be achieved by merely bypassing the STORAGE input
+check. The service display path must be decoupled from the main-window/video
+path, or hardware decode must be obtained without activating that service
+display plane. Future experiments first require a complete offline state model
+of display initialization, ownership, mute, and teardown.
+
 ## tvos RAM patch set — current best (2026-12-05)
 
 All patches are 4-byte writes to `/proc/<tvos_pid>/mem` (no ptrace),

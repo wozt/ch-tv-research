@@ -252,6 +252,8 @@ static void usage(const char *argv0)
             "Mux an MP4 into the CHP1 stream consumed by pipplay.\n"
             "The default assumes the input already matches WIDTHxHEIGHT@FPS.\n"
             "  --scale            ask ffmpeg to scale/fps-convert to the declared format\n"
+            "  --video-stdin      read decoded I420 from stdin, audio from INPUT\n"
+            "  --audio-duration S limit audio for a short external video test\n"
             "  --volume-db VALUE  software PCM gain (default -5)\n"
             "  --audio-lead-ms MS audio packets may lead video by this much (default 170)\n"
             "  --matrix 601|709   YUV conversion matrix metadata (default 709)\n"
@@ -273,6 +275,7 @@ int main(int argc, char **argv)
     unsigned limited_range = 1;
     int scale = 0;
     unsigned audio_lead_ms = 170;
+    uint64_t max_late_ms = 0, max_write_ms = 0;
     int result = 1;
     struct child_stream video = {.pid = -1, .fd = -1};
     struct child_stream audio = {.pid = -1, .fd = -1};
@@ -286,6 +289,8 @@ int main(int argc, char **argv)
     char volume_text[96];
     char filter_text[128];
 
+    int video_stdin = 0;
+    char *audio_duration = NULL;
     if (argc < 5) {
         usage(argv[0]);
         return 2;
@@ -295,7 +300,11 @@ int main(int argc, char **argv)
     height_long = strtol(argv[3], NULL, 10);
     fps_long = strtol(argv[4], NULL, 10);
     for (int i = 5; i < argc; i++) {
-        if (!strcmp(argv[i], "--scale")) {
+        if (!strcmp(argv[i], "--video-stdin")) {
+            video_stdin = 1;
+        } else if (!strcmp(argv[i], "--audio-duration") && i + 1 < argc) {
+            audio_duration = argv[++i];
+        } else if (!strcmp(argv[i], "--scale")) {
             scale = 1;
         } else if (!strcmp(argv[i], "--volume-db") && i + 1 < argc) {
             volume_db = argv[++i];
@@ -373,6 +382,10 @@ int main(int argc, char **argv)
     audio_argv[ai++] = "-map";
     audio_argv[ai++] = "0:a:0?";
     audio_argv[ai++] = "-vn";
+    if (audio_duration) {
+        audio_argv[ai++] = "-t";
+        audio_argv[ai++] = audio_duration;
+    }
     audio_argv[ai++] = "-ac";
     audio_argv[ai++] = "2";
     audio_argv[ai++] = "-ar";
@@ -388,9 +401,16 @@ int main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
 
-    video.pid = spawn_output(video_argv, &video.fd);
+    if (video_stdin && scale) {
+        fprintf(stderr, "tvmp4mux: --video-stdin requires unscaled I420\n");
+        return 2;
+    }
+    if (video_stdin)
+        video.fd = STDIN_FILENO;
+    else
+        video.pid = spawn_output(video_argv, &video.fd);
     audio.pid = spawn_output(audio_argv, &audio.fd);
-    if (video.pid < 0 || audio.pid < 0) {
+    if ((!video_stdin && video.pid < 0) || audio.pid < 0) {
         fprintf(stderr, "tvmp4mux: failed to start ffmpeg: %s\n", strerror(errno));
         goto done;
     }
@@ -455,8 +475,18 @@ int main(int argc, char **argv)
 
                     if (!video_packet_ready(&video, frame_bytes) || video_pts > now)
                         break;
+                    uint64_t before = monotonic_ms();
+                    uint64_t late = before - start_clock - video_pts;
+                    if (late > max_late_ms) max_late_ms = late;
                     if (emit_packet(STREAM_TYPE_VIDEO, video_pts, stream_data(&video), (uint32_t)frame_bytes) < 0)
                         goto done;
+                    uint64_t elapsed = monotonic_ms() - before;
+                    if (elapsed > max_write_ms) max_write_ms = elapsed;
+                    if (video.units % fps == 0)
+                        fprintf(stderr, "MUX_VIDEO t_ms=%llu frame=%llu late_ms=%llu write_ms=%llu queued_frames=%zu audio_bytes=%zu\n",
+                                (unsigned long long)before, (unsigned long long)video.units,
+                                (unsigned long long)late, (unsigned long long)elapsed,
+                                video.length / frame_bytes, audio.length);
                     consume(&video, frame_bytes);
                     video.units++;
                 }
@@ -524,6 +554,9 @@ int main(int argc, char **argv)
     result = 0;
 
 done:
+    fprintf(stderr, "MUX_STATS frames=%llu audio_samples=%llu max_late_ms=%llu max_write_ms=%llu remaining_video_bytes=%zu status=%d\n",
+            (unsigned long long)video.units, (unsigned long long)audio.units,
+            (unsigned long long)max_late_ms, (unsigned long long)max_write_ms, video.length, result);
     terminate_stream(&video);
     terminate_stream(&audio);
     free_stream(&video);

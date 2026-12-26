@@ -1,5 +1,9 @@
 # CHiQ U43H7L — Mods & access methods that worked
 
+Dec. 26 PiP experiment: `omxprobe-pip`, `ffremux`, `tvmp4mux-pip`,
+`omxshim.so`, compressed test inputs, frame samples and logs are under
+`/home/chiq/pip`. The shim is scoped to the probe. No startup changes.
+
 State as of Nov 9, 2026 — after recovery via the official `nstar` update.
 Signature partitions (APP, MSLIB, KL, RFS, CONFIG, cacert, MBOOT): **never modify**.
 Free partitions: `customer`, `cusdata`, `APPCACHE`, `oad`, `certificate`, `customerbackup`, `brickbackup`, `brickreserve`, `dtb`.

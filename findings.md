@@ -7,6 +7,20 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 26 — NOSWITCH hardware playback is not true PiP and can reboot the TV
+
+The `DFBVID=fakesink` + `NOSWITCH=1` experiment demonstrated an important
+negative result. With only the STORAGE-source gate bypassed, the logical input
+source stayed HDMI3, but the MM service display-path initialization still
+replaced the main video presentation with black while showing the decoded MP4
+in a small rectangle. Thus source switching is not the primary reason HDMI
+disappears; display-path ownership is. The run had abnormal service state
+(`Item` 0, missing normal playback events, no EOS exit) and the TV rebooted
+after teardown. This exact variant is frozen as unsafe. Hardware work now
+starts with offline reverse engineering of display ownership and teardown
+before any further RAM patch is tested. Details are in
+`analysis/video_display/PIP.md`.
+
 ## Dec 26 — local software MP4 PiP validated; fullscreen remains software-limited
 
 The unified software test path now plays real compressed MP4 files locally from
@@ -4420,3 +4434,20 @@ Known remaining gaps: "Optee OS is not running" (BL31 does not complete
 the OP-TEE handoff), I2C/SWI2C and display unimplemented, CustomerKeyBank
 secure auth fails (needs real secure services). Real DRAM is 2048 MiB
 (DRAM Channel 0); emulator currently runs -m 1024M.
+
+## Dec 26 - AVC hardware overlay on HDMI3
+
+After limiting submission lead, all 691 sampled pictures matched in order
+before the windowed probe crashed in a free path. The renderer's clean EOS
+was not evidence of decoder cleanup. A subsequent no-input lifecycle test
+passed. The 300-frame fullscreen test (opacity 204, `--audio-duration 10`)
+matched 300 sampled hashes, displayed 298, dropped two and freed the OMX
+handle. The last periodic video delta was -407 ms. Unlike the previous
+software stress test, this was 30 fps, not 60. See OMX_IL.md section 10.
+The operator confirmed that the transparent fullscreen test worked on
+HDMI3. The command and validation criteria are in tools/pip/HARDWARE_PLAYER.md.
+
+Offline replay with `tools/pip/check_omx_trace.py` accepted the 300-picture
+trace and correctly rejected the truncated 691/899 trace. The instrumented
+ARM builds add monotonic stage timings and explicit decoder EOS accounting.
+They were cross-built locally, not used for those historical measurements.

@@ -1,5 +1,8 @@
 # Independent PIP Prototype
 
+See [Hardware PiP on HDMI3](HARDWARE_PLAYER.md) for the separate OMX
+probe, audio muxer and transparent fullscreen test on the U43H7L.
+
 `pip` is the safety-gated application skeleton for the independent
 VDEC-to-GPU PIP path. It is not the native MStar PIP implementation and does
 not use XC SUB, source switching, MMPlayerService, `/dev/cmapool`, VDEC,

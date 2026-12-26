@@ -220,6 +220,9 @@ int main(int argc, char **argv)
     int have_video_time = 0;
     unsigned frames_shown = 0;
     unsigned frames_dropped = 0;
+    long long min_delta = 0, max_delta = 0;
+    double draw_total = 0, draw_max = 0;
+    unsigned fallback_frames = 0;
     uint64_t audio_bytes = 0;
     double stats_start;
     int result = PIP_OK;
@@ -366,10 +369,14 @@ int main(int argc, char **argv)
             }
             if (audio)
                 clock_ms = pip_audio_clock_ms(audio);
-            if (clock_ms < 0)
+            if (clock_ms < 0) {
+                fallback_frames++;
                 clock_ms = (long long)first_video_pts +
                            (long long)((now - first_video_time) * 1000.0);
+            }
             delta_ms = (long long)header.pts_ms - clock_ms;
+            if (!(frames_shown + frames_dropped) || delta_ms < min_delta) min_delta = delta_ms;
+            if (!(frames_shown + frames_dropped) || delta_ms > max_delta) max_delta = delta_ms;
             if (delta_ms < -500) {
                 frames_dropped++;
             } else {
@@ -386,15 +393,22 @@ int main(int argc, char **argv)
                 frame.chroma_pitch = video_width / 2U;
                 frame.matrix = matrix;
                 frame.range = range;
+                double draw_start = monotonic_seconds();
                 result = pip_renderer_draw_i420(&renderer, &frame);
                 if (result != PIP_OK)
                     break;
+                double draw_ms = (monotonic_seconds() - draw_start) * 1000.0;
+                draw_total += draw_ms;
+                if (draw_ms > draw_max) draw_max = draw_ms;
                 frames_shown++;
             }
             if (monotonic_seconds() - stats_start >= 1.0) {
                 pip_logf("INFO", "PIPLAY shown=%u dropped=%u audio=%llu bytes clock=%lld ms delta=%lld ms",
                          frames_shown, frames_dropped, (unsigned long long)audio_bytes,
-                         audio ? pip_audio_clock_ms(audio) : -1LL, delta_ms);
+                         clock_ms, delta_ms);
+                pip_logf("INFO", "PIPLAY_STAGE t_ms=%.0f upload_ms=%.2f render_ms=%.2f swap_ms=%.2f",
+                         now * 1000.0, renderer.last_stats.upload_seconds * 1000.0,
+                         renderer.last_stats.render_seconds * 1000.0, renderer.last_stats.swap_seconds * 1000.0);
                 stats_start = monotonic_seconds();
             }
         } else if (header.type == STREAM_TYPE_EOS) {
@@ -424,6 +438,8 @@ done:
     if (input && input != stdin)
         fclose(input);
     pip_renderer_close(&renderer);
+    pip_logf("INFO", "PIPLAY_STATS min_delta_ms=%lld max_delta_ms=%lld fallback_frames=%u mean_draw_ms=%.2f max_draw_ms=%.2f",
+             min_delta, max_delta, fallback_frames, frames_shown ? draw_total / frames_shown : 0.0, draw_max);
     pip_logf("INFO", "PIPLAY exit shown=%u dropped=%u status=%d", frames_shown, frames_dropped, result);
     return pip_stop_requested ? PIP_OK : result;
 }

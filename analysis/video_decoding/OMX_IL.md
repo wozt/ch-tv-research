@@ -450,3 +450,161 @@ OMX is retained solely as a static reference for wire layout, preset order,
 CPU-copy logic, and frame-token handling. It must not be instantiated as a
 resource-management test before a constructor-approved stream/session lease
 proves allocation and teardown isolation.
+
+## 10. Controlled on-target probe breakthrough (Dec. 26, 2026)
+
+The earlier sections were written when only static analysis was allowed. The
+user subsequently explicitly requested a hardware-decoding prototype even if
+runtime patching became necessary. A controlled probe was therefore executed
+only in a self-spawned process. No stock process was attached, patched, or
+asked to change the input source/display path.
+
+### 10.1 Working library closure for OMX enumeration
+
+The stock OMX library cannot be loaded with only its `DT_NEEDED` closure in a
+fresh process. The following preload order resolved the missing symbols and
+allowed non-destructive enumeration, handle creation/destruction, port queries,
+and `OMX.MS.index.ThumbnailMode` configuration:
+
+```text
+/mslib/libcrypto.so
+/mslib/libstagefrighthw_dip.so
+/mslib/utopia/libMsOS.so
+/mslib/utopia/libdrvMVOP.so
+/mslib/utopia/libdrvPQ.so
+/mslib/utopia/libapiVDEC.so
+/mslib/utopia/libapiXC.so
+/mslib/utopia/libapiPNL.so
+/mslib/libmmsdk_porting.so
+```
+
+`LD_LIBRARY_PATH` also included `/mslib`, `/mslib/utopia`,
+`/mslib/gstreamer-0.10`, `/config`, `/mslib/DLNA`, `/applications/Vudu/lib`,
+and `/mslib/TLS`. `libcrypto.so` supplies `EVP_aes_128_ecb` for
+`libMStarSDK.so`; `libmmsdk_porting.so` supplies the `PT_MMAP_*`, thread, and
+configuration-entry symbols; `libstagefrighthw_dip.so` supplies
+`IsSupportDIPMFDec`.
+
+With this closure the target successfully enumerated 42 OMX components,
+created and freed `OMX.MS.AVC.Decoder`, read both port definitions, resolved
+`OMX.MS.index.ThumbnailMode` to `0x7f100000`, and accepted `SetConfig` values
+1 and 2. For the default 176x144 port, setting the mode populated stride and
+slice-height fields. No display-plane or input-source change occurred during
+these probes.
+
+### 10.2 Additional runtime preconditions found by gdb
+
+The first transition to Idle crashed in `UtopiaOpen` because its global private
+pointer was null. A gdbserver session attached only to the self-spawned probe
+showed the exact chain:
+
+```text
+UtopiaOpen
+libapiVDEC.so
+MApi_VDEC_EX_PregetCapability
+MsVdecQueryMultiDecodeVersion
+MsVdecOpenInteral
+MsVdecOpen
+MS_OMX_ComponentStateSet
+```
+
+The missing preconditions were:
+
+1. `MsOS_Init()` before using process-shared MsOS/SHM primitives;
+2. `UtopiaInit()` after `MsOS_Init()`;
+3. `libstagefrighthw_dip.so` for the lazily bound `IsSupportDIPMFDec` symbol.
+
+After adding those calls, the component completed `Loaded -> Idle` and
+`Idle -> Executing`, accepted five 1.5 MiB input buffers and four
+1280x720 I420 output buffers (1,382,400 bytes each), and accepted all four
+initial `FillThisBuffer` calls. This is the first controlled evidence that the
+OMX CPU-copy path can be instantiated without touching the scaler/display
+plane.
+
+`IsSupportDIPMFDec` calls `MApi_XC_GetChipCaps`. Without an XC instance it
+prints a stock warning and returns false; this warning alone was not the first
+crash. Initializing XC is deliberately avoided because the goal is to keep the
+decoder independent from the display pipeline.
+
+### 10.3 Current failure and resource wedge
+
+The first experimental decode run crashed after the initial output buffers
+were queued. Subsequent runs fail earlier while transitioning to Idle with
+OMX event error `0x80001000` (`OMX_ErrorInsufficientResources`). Static
+analysis of `MsVdecOpenInteral` shows that OMX already attempts the recovery
+sequence after an unsuccessful `MApi_VDEC_EX_GetFreeStream`:
+
+```text
+MApi_VDEC_EX_GetControl(stream, 0x1004/0x1005, private)
+MApi_VDEC_EX_Exit(private)
+MApi_VDEC_EX_GetFreeStream(...) retry
+```
+
+That recovery now also fails. The most plausible interpretation is that the
+crashed first decoder run left the process/global VDEC stream or VPU state
+wedged. This is not yet proven by a driver-level dump. Do not keep retrying the
+same path: each crash can make recovery less deterministic. A controlled TV
+reboot or a proven VDEC process/resource reset is required before another
+hardware decode attempt.
+
+This failure does not invalidate the CPU-copy architecture. It does establish
+a strict development rule: future prototypes must be debugger-catchable on the
+first decode attempt, must limit input to one access unit until the first
+`FillBufferDone`, and must never be killed while a VDEC stream is owned unless
+there is no other recovery option.
+
+### 10.4 Probe input format caveat
+
+The current probe input is a simple Annex-B H.264 stream generated with x264.
+The splitter supports the common one-VCL-NAL-per-frame layout. The first
+access unit groups SPS/PPS/SEI/IDR; later access units are single VCL NALs.
+Multi-slice streams and AVCC/MP4 conversion are not implemented yet. This is a
+probe limitation, not evidence about OMX capability.
+
+### 10.5 First verified AVC pixels (Dec. 26, 2026)
+
+After recovery, the self-spawned probe reached normal teardown. Three
+independent issues affected the earlier results:
+
+- Initialize MsOS, MPool, MMIO and Utopia before opening the decoder. Map
+  the ES reservation uncached (type 1). Missing ES translation previously
+  produced a null destination in the compressed-data copy.
+- Submit Annex B at `pBuffer` with offset zero. The copy at `0x44c406d4`
+  uses the original pointer and length. Adding 32 bytes of padding truncated
+  every packet. A successful input callback does not prove decoding.
+- The detiler at `0x44cd3ab0` uses `MsOS_MPool_PA2KSEG0` for both planes.
+  Mapping the framebuffer with type 1 produced full-length, all-zero
+  buffers. Type 0 produced correct pixels. A cumulative checksum had
+  disguised identical zero buffers; the probe now hashes each frame separately.
+
+First-frame I420 MD5 matched independent FFmpeg decoding for both the
+720p30 single-slice test pattern (`02bae04ba7383104d56d5686e5f20588`)
+and the USB music clip (`d6a5aac9bd2832f93aa42dd374d52bb0`). The pattern
+returned 120 distinct sampled checksums plus a separate empty EOS.
+These observations do not establish isolation from concurrent stock
+media sessions. The mappings are specific to this TV and boot layout.
+Do not use the stock display path or terminate an active decoder.
+
+Probe flag 4 writes complete I420 frames to fd 3 instead of dumping the
+first three frames. Connect it to the existing `pip --gpu-test --raw-i420 -`
+reader with `3>&1 >decoder.log 2>&1` on the producer, keeping stock library
+logs out of the pipe. Use `LD_PRELOAD` only on the decoder. The USB test
+uses a separate static FFmpeg build with the MOV demuxer, H.264 muxer and
+`h264_mp4toannexb` filter, `-map 0:v:0 -c:v copy`, and a temporary compressed
+Annex-B file. No software video decoder, audio, or MP4 timestamp tracking
+is involved in that first test. This is a fixed-rate experiment, not a general player.
+
+### 10.6 Backpressure and audio
+
+The initial video-only test showed macroblocking and stutter despite no
+OMX errors: 890 outputs for 899 pictures and only 128 sampled hashes found
+in the decoded reference. The old loop fed input as long as buffers came
+back, starving output handling. Submit at most one AU per iteration with
+at most 12 outstanding pictures, then drain output. The first 90 sampled
+hashes matched FFmpeg in order with this change. Compare against
+`-fps_mode passthrough` to avoid reference frame duplication.
+
+For the A/V test, pipe fd 3 into `tvmp4mux-pip "$mp4" 1280 720 30
+--video-stdin | ./pipplay --x 64 --y 64 --width 640 --height 360`.
+Only the audio child uses the local FFmpeg decoder. The video input is
+external so muxer teardown never sends signals to the OMX process.
