@@ -40,3 +40,22 @@ The figures are CPU-only and are not TV, VDEC, DMA-BUF, or GPU measurements.
 The optimized luma path copies tile-row fragments with `memcpy`; the chroma
 path keeps a bounded U/V deinterleave. No NEON implementation is added because
 the target 32x16 and 32x32 permutations are not yet demonstrated.
+
+## Dec. 26 software MP4 playback measurements
+
+The local TV software path was measured with the compressed MP4 read from USB,
+not with SSH raw-video streaming. Details and commands are in
+`tools/pip/SOFTWARE_PLAYER.md`.
+
+| Case | Result |
+|---|---|
+| 720p60 H.264 decode only, no scaling | 1.45x realtime |
+| Same with `-skip_loop_filter all` | 2.13x realtime |
+| Decode + default scaler to 854x480@60 | 0.90x realtime |
+| Decode + `fast_bilinear` to 854x480@60 | 1.57x realtime |
+| 854x480@60 in 640x360 PiP, 10 s | 600/600 shown, 0 dropped |
+| 854x480@60 in 640x360 PiP, 30 s clip | 1802/1802 shown, 0 dropped |
+| 720p60 output fullscreen, opacity 204, 30 s | 819/1802 shown, 983 dropped |
+
+The first OOM failure was allocator fragmentation in `pipplay`, not a decoder
+or USB bandwidth limit. Reusing one video-packet buffer fixed it.

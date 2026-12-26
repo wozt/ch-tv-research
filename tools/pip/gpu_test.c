@@ -240,6 +240,10 @@ int pip_gpu_test_run(const struct pip_config *config)
             result = PIP_OK;
         }
         read_seconds += monotonic_seconds() - read_start;
+        if (pip_stop_requested) {
+            result = PIP_OK;
+            break;
+        }
         if (result == I420_READ_EOF) {
             pip_log("INFO", "GPU_TEST reached complete raw-I420 file; releasing resources");
             result = PIP_OK;

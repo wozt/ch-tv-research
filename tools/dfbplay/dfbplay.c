@@ -431,6 +431,7 @@ int main(int argc, char **argv)
     const char *uri;
     void *elem, *loop, *vsink, *asink;
     int tries, i;
+    int service_display;
     DFBResult ret;
 
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -458,6 +459,8 @@ int main(int argc, char **argv)
         }
     }
 
+    service_display = getenv("DFBVID") && !strcmp(getenv("DFBVID"), "fakesink");
+
     /* remember the input source now; the switch to STORAGE happens only
      * once our DF window exists, so early DF failures change nothing */
     g_no_switch = getenv("NOSWITCH") != NULL;
@@ -469,28 +472,31 @@ int main(int argc, char **argv)
      * accepted while the real input stays on HDMI3 (restored on exit) */
     tvos_apply_patches();
 
-    /* DirectFB FIRST: the videosink must see our surface before it leaves
-     * NULL state, so the window/surface has to exist up front */
-    ret = DirectFBInit(&g_argc, &g_argv);
-    if (ret) { dfberr("DirectFBInit", ret); return 1; }
-    ret = DirectFBCreate(&g_dfb);
-    if (ret) { dfberr("DirectFBCreate", ret); return 1; }
+    /* DirectFB is only needed for the dfbvideosink surface-injection path.
+     * In service-display mode the video plane is owned by MMPlayerService and
+     * an unused DF window would only show an uninitialized coloured frame. */
+    if (!service_display) {
+        ret = DirectFBInit(&g_argc, &g_argv);
+        if (ret) { dfberr("DirectFBInit", ret); return 1; }
+        ret = DirectFBCreate(&g_dfb);
+        if (ret) { dfberr("DirectFBCreate", ret); return 1; }
 
-    if (g_layer_arg >= 0) {
-        if (try_layer((DFBDisplayLayerID)g_layer_arg, g_w, g_h, g_fmt) != 0) {
-            fprintf(stderr, "[dfbplay] requested layer %d failed\n", g_layer_arg);
-            return 1;
-        }
-    } else {
-        /* auto: primary first (proven visible), then the video layers */
-        static const int order[] = { 0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-        for (i = 0; i < (int)(sizeof(order)/sizeof(order[0])); i++) {
-            if (try_layer((DFBDisplayLayerID)order[i], g_w, g_h, g_fmt) == 0)
-                break;
-        }
-        if (!g_win) {
-            fprintf(stderr, "[dfbplay] no layer accepted the window\n");
-            return 1;
+        if (g_layer_arg >= 0) {
+            if (try_layer((DFBDisplayLayerID)g_layer_arg, g_w, g_h, g_fmt) != 0) {
+                fprintf(stderr, "[dfbplay] requested layer %d failed\n", g_layer_arg);
+                return 1;
+            }
+        } else {
+            /* auto: primary first (proven visible), then the video layers */
+            static const int order[] = { 0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+            for (i = 0; i < (int)(sizeof(order)/sizeof(order[0])); i++) {
+                if (try_layer((DFBDisplayLayerID)order[i], g_w, g_h, g_fmt) == 0)
+                    break;
+            }
+            if (!g_win) {
+                fprintf(stderr, "[dfbplay] no layer accepted the window\n");
+                return 1;
+            }
         }
     }
 
@@ -508,7 +514,7 @@ int main(int argc, char **argv)
     }
     /* DFBVID=fakesink: discard decoded frames in gst and let the mmplayer
      * SERVICE display path show the video at the mdmp rect instead */
-    if (getenv("DFBVID") && !strcmp(getenv("DFBVID"), "fakesink")) {
+    if (service_display) {
         vsink = gst_element_factory_make("fakesink", NULL);
         g_object_set(vsink, "sync", 0, NULL);
         g_object_set(elem, "video-sink", vsink, NULL);

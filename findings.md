@@ -7,6 +7,48 @@
 - No hardware disassembly, soldering, flashing, or persistent changes
 - The full device serial is intentionally omitted
 
+## Dec 26 — local software MP4 PiP validated; fullscreen remains software-limited
+
+The unified software test path now plays real compressed MP4 files locally from
+USB storage. Two on-TV ffmpeg processes decode H.264 video and AAC audio;
+`tvmp4mux` paces the resulting CHP1 raw stream with bounded buffering, and
+`pipplay` presents video in the DirectFB/GLES overlay while writing PCM to ALSA
+without touching the system volume. The initial audio stutter was a scheduling
+problem caused by `ffmpeg -re` plus insufficient jitter buffering, not an ALSA
+volume/mixer problem. The later OOM was allocator fragmentation in `pipplay`;
+reusing one persistent video-packet buffer fixed it.
+
+Measured on the real TV: 854x480@60 in a 640x360 PiP completes 600/600 frames
+with zero drops; a 30-second music-video clip completes 1802/1802 frames with
+zero drops. DirectFB window opacity works over HDMI3 at 128 and 204. Scaling is
+done with `fast_bilinear` because the default scaler is only about 0.90x
+realtime, while the fast path is about 1.57x realtime. Large windows remain
+GLES/DirectFB-limited: fullscreen transparent 720p60 output reaches only
+819/1802 frames shown. This is therefore a validated software PiP mode, not a
+replacement for the hardware decode/display path. Full details:
+`tools/pip/SOFTWARE_PLAYER.md`.
+
+## Dec 9 — active product configuration disables PIP and omits SUB reservations
+
+An explicitly authorised, read-only collection recovered the target's active
+`/config/mmap.ini`, product rules, multimedia settings, memory reports, and
+Device Tree. Raw captures remain private under `analysis/logs/`; no service,
+module, mapping, allocation, or firmware state was changed. The configuration
+sets `PIP_ENABLE=0` and names `XC_SUB_FB`, `VDEC_SUB_BITSTREAM`, and
+`VDEC_SUB_FRAMEBUFFER` as the resources the disabled feature would need. None
+is defined in the target MMAP file. `VDEC_BITSTREAM_SD` and
+`VDEC_FRAMEBUFFER_SD` are exact aliases of MAIN's PA and length, not additional
+buffers. The former claim that all primary VDEC ranges were adjacent is also
+corrected: there is an unlabelled numeric gap from `0x08b20000` to
+`0x08c00000`, which is not inferred free.
+
+The target retains MAIN/SUB HVD/VDEC code, while reference M7322 headers define
+two logical roles and two callback types. That establishes a generic feature
+family, not active two-H.264 coexistence on this product. The Device Tree has
+allocator-policy tags `vdec_es` and `vdec_fb`, but no SUB tag; such tags do not
+prove an allocation or ownership. The complete evidence and backend decision
+are recorded in `analysis/video_decoding/SUB_DECODE.md`.
+
 ## Dec 9 — full MMSDK MMAP dispatcher recovered; direct VMBX sender remains incomplete
 
 Offline extraction from target `libmmsdk_porting.so` now recovers all 42 cases
@@ -4348,3 +4390,33 @@ and verifies an 854x480 crop in an 864-wide tiled surface. A manually supplied
 single-tile I420 vector supplements the existing generated coordinate tests.
 32x16 and 32x32 are still deliberately unsupported until target micro-kernel
 permutations are recovered. See `tools/pip/VDEC_CONTRACT.md`.
+
+## 2026-12-09 — ch-emulator: full boot chain to U-Boot console
+
+The QEMU emulation of the M7322 boot chain now reaches the stock U-Boot
+console prompt (`<< MStar >>#`). Working end-to-end: sboot.bin (AArch32,
+SRAM 0x1fc00000) -> eMMC partition scan -> TEE loader (DRAM, decrypted) ->
+BDMA memcpy (keybank) -> RSA header auth -> AES body decrypt -> RPMB
+anti-rollback (CMD18/25 + HMAC-SHA256, verified) -> `smc` -> BL31/armfw
+(AArch64 EL3, emulated SMC->AArch64 switch) -> OP-TEE -> U-Boot.
+
+Two emulation bugs fixed this session:
+- BDMA engine (`__BDMA_MIU0Copy2MIU0`) implemented: src/dst/len regs +
+  fire bit, copies via bus addresses (PA = bus - 0x20000000). Without it
+  `_gTEEKeybank` stayed zeroed -> AUTH_ARMFW_FAIL.
+- STR/cold-boot flag: firmware's `is_str` actually reads u16 at RIU
+  0x1F001CE0 (not the SDK's 0x1F0072C8) and tests `& 0xF000 == 0xF000`.
+  Returning 0 there forces cold boot so armfw/optee bodies are loaded.
+
+CPU identification: the application cores are **Cortex-A55**
+(/proc/cpuinfo: implementer 0x41, part 0xd05, variant 0x1, rev 0;
+MIDR_EL1 ~= 0x410fd050, masked 0x4100D050 matches armfw cpu_ops table).
+The emulator runs an AArch32 CPU model (cortex-a15) for the sboot stage,
+so AArch64 ID regs (MIDR_EL1/MPIDR_EL1, S3_0_C0_C0_x) are unregistered;
+QEMU now serves MIDR_EL1=0x410fd050 and MPIDR_EL1 directly so BL31's
+cpu_ops lookup succeeds (was: ASSERT cpu_helpers.S:58, get_cpu_ops==0).
+
+Known remaining gaps: "Optee OS is not running" (BL31 does not complete
+the OP-TEE handoff), I2C/SWI2C and display unimplemented, CustomerKeyBank
+secure auth fails (needs real secure services). Real DRAM is 2048 MiB
+(DRAM Channel 0); emulator currently runs -m 1024M.

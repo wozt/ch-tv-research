@@ -48,6 +48,7 @@ struct pip_config {
     unsigned source_height;
     unsigned target_fps;
     int gpu_finish;
+    unsigned opacity;
     enum pip_yuv_matrix yuv_matrix;
     enum pip_yuv_range yuv_range;
 };

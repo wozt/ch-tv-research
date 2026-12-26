@@ -1,5 +1,31 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 26, 2026 — local software MP4 playback in the PiP overlay is validated
+> on the real TV.** A compressed H.264/AAC MP4 is read from USB storage and
+> decoded on the TV by the static ffmpeg build; `tvmp4mux` paces the raw
+> I420/PCM stream and `pipplay` renders video through GLES2/DirectFB while
+> writing PCM directly to ALSA without changing the system volume. The stable
+> 854x480@60 configuration reaches 600/600 frames with zero drops in a 640x360
+> PiP, and a 30-second music-video clip reaches 1802/1802 frames with zero
+> drops. Window opacity works over HDMI3 (128 and 204 validated). Fullscreen
+> software rendering remains render-limited (819/1802 shown in the transparent
+> 720p60 stress test), so hardware decoding/display is still the correct next
+> path. Commands, benchmarks, quality tradeoffs, and limitations are documented
+> in `tools/pip/SOFTWARE_PLAYER.md`.
+
+> **Dec 9, 2026 — the active CHiQ product configuration rules out a native
+> SUB/PIP route without boot-time reprovisioning.** An authorised read-only
+> collection recovered the real `mmap.ini`, project rule, model/MM settings,
+> memory reports, and Device Tree. `PIP_ENABLE=0`; its rule names the missing
+> `XC_SUB_FB`, `VDEC_SUB_BITSTREAM`, and `VDEC_SUB_FRAMEBUFFER` resources.
+> None exists in the actual MMAP file. The apparently secondary `*_SD`
+> bitstream/framebuffer definitions are exact aliases of MAIN, not extra
+> memory. Target VDEC code retains MAIN/SUB concepts and reference M7322
+> headers describe two logical roles, but neither establishes concurrent
+> hardware H.264 sessions on this product. No allocation, mapping, VDEC, XC,
+> Binder, VMBX, service, module, or firmware operation occurred. See
+> `analysis/video_decoding/SUB_DECODE.md`.
+
 > **Dec 9, 2026 — the complete 42-case MMSDK porting dispatcher is now
 > target-derived, and the direct VMBX sender search has a closed result.** A
 > static ARM-table extractor recovers every `PT_MMAP_Initialize` case from

@@ -49,8 +49,17 @@ int main(int argc, char **argv)
         pip_print_usage(argv[0]);
         return result;
     }
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    {
+        struct sigaction action;
+
+        memset(&action, 0, sizeof(action));
+        action.sa_handler = on_signal;
+        sigemptyset(&action.sa_mask);
+        action.sa_flags = 0;
+        sigaction(SIGINT, &action, NULL);
+        sigaction(SIGTERM, &action, NULL);
+        sigaction(SIGHUP, &action, NULL);
+    }
 
     if (config.self_test)
         return run_self_test();

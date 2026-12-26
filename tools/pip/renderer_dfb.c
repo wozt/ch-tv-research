@@ -54,7 +54,7 @@ int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *co
     result = layer->CreateWindow(layer, &description, &window);
     if (dfb_result(result, "CreateWindow"))
         goto failed;
-    result = window->SetOpacity(window, 255);
+    result = window->SetOpacity(window, (uint8_t)config->opacity);
     if (dfb_result(result, "SetOpacity"))
         goto failed;
     result = window->RaiseToTop(window);
@@ -135,6 +135,10 @@ void pip_renderer_close(struct pip_renderer *renderer)
     layer = renderer->layer;
     dfb = renderer->directfb;
     memset(renderer, 0, sizeof(*renderer));
+    if (window) {
+        window->SetOpacity(window, 0);
+        window->Destroy(window);
+    }
     if (surface) surface->Release(surface);
     if (window) window->Release(window);
     if (layer) layer->Release(layer);

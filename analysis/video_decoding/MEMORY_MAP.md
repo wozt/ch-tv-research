@@ -39,9 +39,16 @@ project to map or reuse.
 | `E_MMAP_ID_VDEC_BITSTREAM` | `0x08c00000` | `0x01000000` | `0x00100000` in target MMAP observation | H.264 ES/bitstream input | Static boot reservation; stock decoder input |
 | `E_MMAP_ID_VDEC_FRAMEBUFFER` | `0x09c00000` | `0x0ac00000` | not recovered | Stock decoded-frame backing | Static boot reservation; stock VDEC/display |
 
-These intervals are adjacent, not numerically overlapping. Their adjacency is
-not a free-space statement. The retained target configuration observation for
-the VDEC bitstream entry says MIU0 and uncached; no general PA-to-MIU bus
+The live target configuration collected read-only on December 9 corrects an
+earlier overstatement: the four primary rows are **not all adjacent**. CPU
+ends at `0x08ac0000`, share memory ends at `0x08b20000`, and the numeric gap
+`0x08b20000..0x08c00000` has no named entry in this parsed configuration. The
+gap is not free memory. Bitstream ends exactly at framebuffer start
+`0x09c00000`. The active file also defines `VDEC_BITSTREAM_SD` and
+`VDEC_FRAMEBUFFER_SD`, but both are exact aliases of their primary counterparts
+(same PA, length, MIU, cache mode, and layer-2 alternative); they are not
+second allocations. The retained target configuration observation for the
+VDEC bitstream entry says MIU0 and uncached; no general PA-to-MIU bus
 conversion is asserted here.
 
 The target `libMMAPInfo.so` parser and retained target configuration analysis

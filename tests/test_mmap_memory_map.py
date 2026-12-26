@@ -1,6 +1,7 @@
 """Offline tests for the conservative MStar MMAP parser."""
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,6 +15,11 @@ DISPATCH_MODULE = Path(__file__).parents[1] / "scripts" / "extract_mmsdk_mmap_id
 DISPATCH_SPEC = importlib.util.spec_from_file_location("extract_mmsdk_mmap_ids", DISPATCH_MODULE)
 DISPATCH = importlib.util.module_from_spec(DISPATCH_SPEC)
 DISPATCH_SPEC.loader.exec_module(DISPATCH)
+
+DT_MODULE = Path(__file__).parents[1] / "scripts" / "dt_buf_tag_inventory.py"
+DT_SPEC = importlib.util.spec_from_file_location("dt_buf_tag_inventory", DT_MODULE)
+DT = importlib.util.module_from_spec(DT_SPEC)
+DT_SPEC.loader.exec_module(DT)
 
 
 class MmapMemoryMapTests(unittest.TestCase):
@@ -59,6 +65,17 @@ class MmapMemoryMapTests(unittest.TestCase):
         self.assertEqual(DISPATCH.arm_branch_target(0x1000, 0xEA000000), 0x1008)
         with self.assertRaises(ValueError):
             DISPATCH.arm_branch_target(0x1000, 0xE1A00000)
+
+    def test_device_tree_buf_tag_inventory_keeps_metadata_separate_from_addresses(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            node = Path(temporary) / "buf_tag" / "vdec_es"
+            node.mkdir(parents=True)
+            (node / "name").write_bytes(b"vdec_es\0")
+            (node / "max_size").write_bytes((0x1000000).to_bytes(8, "big"))
+            (node / "miu").write_bytes((0).to_bytes(4, "big"))
+            rows = DT.inventory(Path(temporary))
+        self.assertEqual(rows, [{"node": "vdec_es", "name": "vdec_es",
+                                 "max_size": 0x1000000, "miu": 0}])
 
 
 if __name__ == "__main__":

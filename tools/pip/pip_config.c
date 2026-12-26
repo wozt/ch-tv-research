@@ -31,6 +31,7 @@ void pip_config_defaults(struct pip_config *config)
     config->target_fps = 30;
     config->yuv_matrix = PIP_YUV_BT601;
     config->yuv_range = PIP_YUV_FULL_RANGE;
+    config->opacity = 255;
 }
 
 void pip_print_usage(const char *argv0)

@@ -55,6 +55,7 @@ tools/phoneblock/*.sh
 tools/pip/*.c
 tools/pip/*.h
 tools/pip/*.md
+tools/pip/*.py
 tools/pip/*.sh
 tools/omxprobe/*.c
 tools/omxprobe/*.h

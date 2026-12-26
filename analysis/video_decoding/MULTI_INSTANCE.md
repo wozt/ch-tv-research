@@ -13,6 +13,19 @@ The immediate practical result is a research priority, not a prototype:
 follow the constructor middleware allocation and frame-export path. Do not
 call `GetFreeStream` as a capability probe.
 
+## Dec. 9 target configuration update: SUB is not provisioned
+
+Read-only collection of the active product configuration resolves a key
+ambiguity left by the generic VDEC symbols. `ProjectRule.ini` sets
+`PIP_ENABLE=0` and identifies `XC_SUB_FB`, `VDEC_SUB_BITSTREAM`, and
+`VDEC_SUB_FRAMEBUFFER` as the resources the disabled feature would require.
+All three are absent from the active `mmap.ini`. The present `VDEC_*_SD`
+definitions alias MAIN's PA and length exactly, so they cannot be counted as
+separate buffers. The Device Tree has `vdec_es` and `vdec_fb` policy tags but
+no SUB equivalents. This is target-product evidence that MAIN/SUB code
+presence is not an enabled independent PIP route. Full details are in
+`SUB_DECODE.md`; no VDEC capability probe was run.
+
 The first middleware result is now documented in `MIDDLEWARE.md`: the VDP
 record is installed after a private MMSDK/VMBX shared-configuration handoff,
 not constructed from a caller-owned MMAP record. This strengthens, rather than
