@@ -162,3 +162,35 @@ Replay results: `300/300` matches and complete teardown for fullscreen;
 `691/899` matches and missing EOS/cleanup for the interrupted windowed run.
 The crash dump showed a `free` path, not enough evidence to identify the
 allocation responsible. The instrumentation does not fix that crash.
+
+## Fullscreen 1080p performance investigation (Dec 26 late)
+
+Controlled measurements with `--gpu-test` and instrumented binaries:
+
+| Configuration | fps | upload ms/frame | render ms/frame |
+| --- | --- | --- | --- |
+| 1080p fullscreen, original single textures | 18 | 47.8 | 1.2 |
+| 1080p fullscreen, uploads skipped entirely | 37 | 0 | 21.0 |
+| 1080p fullscreen, ping-pong texture sets | 36 | 8.2 | 13.3 |
+| 1080p source in a small 640x360 window | 74.8 | 6.8 | low |
+
+Conclusions:
+
+- The hardware decoder is not the limit: it decoded all 1798 frames of
+  the 1080p60 clip with zero errors, spending most of the elapsed time
+  waiting on pipe backpressure.
+- The limit is the graphics-plane memory path: updating the texture the
+  GPU is still sampling serializes upload behind render completion.
+  Alternating two texture sets per frame (`texture_set` ping-pong in
+  `renderer_egl.c`) restores overlap and doubles throughput.
+- Even with zero uploads, fullscreen rendering caps near 37 fps, so
+  1080p60 cannot be presented at full rate on this path. 720p fullscreen
+  and 1080p at half rate (30 fps) fit the budget.
+- The redundant per-frame fullscreen `glClear` was removed when the
+  viewport covers the whole window; no measurable gain by itself.
+- Per-pixel-alpha window caps (`DWCAPS_ALPHACHANNEL`) are now only
+  requested when opacity is not 255; no measurable gain either.
+- `omxprobe` flag bit 0 decimates output to half rate (even frames only)
+  for clean 30 fps presentation of 60 fps content. First 30 fps test
+  produced no frames at all (fill=0 after 12 inputs) — unresolved;
+  verify VDEC state after interrupted runs before retrying.

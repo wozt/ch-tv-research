@@ -45,7 +45,9 @@ int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *co
     memset(&description, 0, sizeof(description));
     description.flags = DWDESC_CAPS | DWDESC_WIDTH | DWDESC_HEIGHT |
                         DWDESC_PIXELFORMAT | DWDESC_POSX | DWDESC_POSY;
-    description.caps = DWCAPS_ALPHACHANNEL | DWCAPS_NODECORATION | DWCAPS_NOFOCUS;
+    description.caps = DWCAPS_NODECORATION | DWCAPS_NOFOCUS;
+    if (config->opacity != 255)
+        description.caps |= DWCAPS_ALPHACHANNEL;
     description.width = config->width;
     description.height = config->height;
     description.pixelformat = DSPF_ARGB;

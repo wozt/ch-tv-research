@@ -323,7 +323,7 @@ static unsigned plane_mean(const unsigned char *p, size_t len) {
     return cnt ? (unsigned)(sum / cnt) : 0;
 }
 
-static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, unsigned height, unsigned max_frames, unsigned probe_flags) {
+static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, unsigned height, unsigned max_frames, unsigned probe_flags, unsigned disp_h) {
     FILE *f = fopen(path, "rb");
     if (!f) { perror("open input"); return 20; }
     fseek(f, 0, SEEK_END);
@@ -578,8 +578,23 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
                    checksum, (unsigned)ob->nFlags);
             if (video && len) {
                 unsigned long long before = monotonic_us();
-                if (len != ysz + 2 * csz || !thumb_mode ||
-                    fwrite(base, 1, len, video) != len || fflush(video)) {
+                int wok = 1;
+                /* flag bit 1: decimate to half rate, write only even frames */
+                if ((probe_flags & 1U) && (presented & 1U)) wok = -1;
+                if (len != ysz + 2 * csz || !thumb_mode) wok = 0;
+                if (wok == 1 && disp_h && disp_h < height) {
+                    /* Crop macroblock-alignment padding rows. The detiler writes
+                       packed planes at the coded height with stride = width. */
+                    size_t cw = width / 2, dh = disp_h / 2;
+                    wok = fwrite(base, 1, (size_t)width * disp_h, video) == (size_t)width * disp_h &&
+                          fwrite(base + ysz, 1, cw * dh, video) == cw * dh &&
+                          fwrite(base + ysz + csz, 1, cw * dh, video) == cw * dh;
+                } else if (wok == 1) {
+                    wok = fwrite(base, 1, len, video) == len;
+                }
+                if (wok == -1) {
+                    /* skipped by decimation */
+                } else if (!wok || fflush(video)) {
                     fprintf(stderr, "I420 output failed\n");
                     break;
                 }
@@ -698,7 +713,8 @@ int main(int argc, char **argv) {
         unsigned height = (argc > 5) ? (unsigned)parse_u32_dec(argv[5]) : 720;
         unsigned max_frames = (argc > 6) ? parse_u32_dec(argv[6]) : 0;
         unsigned probe_flags = (argc > 7) ? parse_u32_dec(argv[7]) : 0;
-        int drc = decode_probe(argv[2], mode, width, height, max_frames, probe_flags);
+        unsigned disp_h = (argc > 8) ? parse_u32_dec(argv[8]) : 0;
+        int drc = decode_probe(argv[2], mode, width, height, max_frames, probe_flags, disp_h);
         err = g.OMX_Deinit();
         printf("OMX_Deinit -> 0x%x\n", (unsigned)err);
         return drc;

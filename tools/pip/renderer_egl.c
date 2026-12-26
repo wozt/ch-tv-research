@@ -212,9 +212,15 @@ static void set_aspect_viewport(const struct pip_renderer *renderer,
         viewport_height = (unsigned)((uint64_t)viewport_width * frame->height / frame->width);
         y = ((unsigned)renderer->height - viewport_height) / 2;
     }
-    glViewport(0, 0, renderer->width, renderer->height);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    /* A fullscreen-covering quad overwrites every pixel: the clear is a wasted
+       full-framebuffer write (8 MB at 1080p) and measurably starves the GPU.
+       Keep it only when letterbox bars remain visible. */
+    if (x || y || viewport_width != (unsigned)renderer->width ||
+        viewport_height != (unsigned)renderer->height) {
+        glViewport(0, 0, renderer->width, renderer->height);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     glViewport((GLint)x, (GLint)y, (GLsizei)viewport_width, (GLsizei)viewport_height);
 }
 
@@ -262,10 +268,12 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
     if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, surface, surface, context)) goto failed;
     renderer->gl_program = build_program();
     if (!renderer->gl_program) goto failed;
-    glGenTextures(1, &renderer->gl_texture_y);
-    glGenTextures(1, &renderer->gl_texture_u);
-    glGenTextures(1, &renderer->gl_texture_v);
-    if (!renderer->gl_texture_y || !renderer->gl_texture_u || !renderer->gl_texture_v) goto failed;
+    glGenTextures(2, renderer->gl_texture_y);
+    glGenTextures(2, renderer->gl_texture_u);
+    glGenTextures(2, renderer->gl_texture_v);
+    if (!renderer->gl_texture_y[0] || !renderer->gl_texture_y[1] ||
+        !renderer->gl_texture_u[0] || !renderer->gl_texture_u[1] ||
+        !renderer->gl_texture_v[0] || !renderer->gl_texture_v[1]) goto failed;
     renderer->egl_display = display;
     renderer->egl_surface = surface;
     renderer->egl_context = context;
@@ -292,6 +300,7 @@ int pip_renderer_draw_i420(struct pip_renderer *renderer, const struct pip_i420_
         -1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f,
     };
     int resized;
+    int allocate;
     int result;
     double start;
 
@@ -303,20 +312,31 @@ int pip_renderer_draw_i420(struct pip_renderer *renderer, const struct pip_i420_
     memset(&renderer->last_stats, 0, sizeof(renderer->last_stats));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     resized = renderer->texture_width != frame->width || renderer->texture_height != frame->height;
+    if (resized)
+        renderer->texture_sets_valid = 0;
+    if (!resized && getenv("PIP_SKIP_UPLOAD")) {
+        start = monotonic_seconds();
+        goto draw;
+    }
     start = monotonic_seconds();
-    result = upload_plane(renderer->gl_texture_y, 0, frame->y, frame->width, frame->height,
-                          frame->y_pitch, &renderer->pack_y, &renderer->pack_y_bytes, resized);
+    renderer->texture_set ^= 1;
+    allocate = !(renderer->texture_sets_valid & (1u << renderer->texture_set));
+    result = upload_plane(renderer->gl_texture_y[renderer->texture_set], 0, frame->y, frame->width, frame->height,
+                          frame->y_pitch, &renderer->pack_y, &renderer->pack_y_bytes, allocate);
     if (result != PIP_OK) return result;
-    result = upload_plane(renderer->gl_texture_u, 1, frame->u, frame->width / 2, frame->height / 2,
-                          frame->chroma_pitch, &renderer->pack_u, &renderer->pack_u_bytes, resized);
+    result = upload_plane(renderer->gl_texture_u[renderer->texture_set], 1, frame->u, frame->width / 2, frame->height / 2,
+                          frame->chroma_pitch, &renderer->pack_u, &renderer->pack_u_bytes, allocate);
     if (result != PIP_OK) return result;
-    result = upload_plane(renderer->gl_texture_v, 2, frame->v, frame->width / 2, frame->height / 2,
-                          frame->chroma_pitch, &renderer->pack_v, &renderer->pack_v_bytes, resized);
+    result = upload_plane(renderer->gl_texture_v[renderer->texture_set], 2, frame->v, frame->width / 2, frame->height / 2,
+                          frame->chroma_pitch, &renderer->pack_v, &renderer->pack_v_bytes, allocate);
+    if (result != PIP_OK) return result;
+    renderer->texture_sets_valid |= 1u << renderer->texture_set;
     if (result != PIP_OK) return result;
     renderer->last_stats.upload_seconds = monotonic_seconds() - start;
     renderer->last_stats.staging_bytes = renderer->pack_y_bytes + renderer->pack_u_bytes + renderer->pack_v_bytes;
     renderer->texture_width = frame->width;
     renderer->texture_height = frame->height;
+draw:
     start = monotonic_seconds();
     glUseProgram(renderer->gl_program);
     set_colour_conversion(renderer, frame->matrix, frame->range);
@@ -344,9 +364,9 @@ void pip_renderer_egl_close(struct pip_renderer *renderer)
     if (renderer->egl_display) {
         display = renderer->egl_display;
         eglMakeCurrent(display, renderer->egl_surface, renderer->egl_surface, renderer->egl_context);
-        if (renderer->gl_texture_y) glDeleteTextures(1, &renderer->gl_texture_y);
-        if (renderer->gl_texture_u) glDeleteTextures(1, &renderer->gl_texture_u);
-        if (renderer->gl_texture_v) glDeleteTextures(1, &renderer->gl_texture_v);
+        glDeleteTextures(2, renderer->gl_texture_y);
+        glDeleteTextures(2, renderer->gl_texture_u);
+        glDeleteTextures(2, renderer->gl_texture_v);
         if (renderer->gl_program) glDeleteProgram(renderer->gl_program);
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         eglDestroyContext(display, renderer->egl_context);
@@ -355,7 +375,10 @@ void pip_renderer_egl_close(struct pip_renderer *renderer)
     }
     free(renderer->pack_y); free(renderer->pack_u); free(renderer->pack_v);
     renderer->egl_display = NULL; renderer->egl_surface = NULL; renderer->egl_context = NULL;
-    renderer->gl_program = 0; renderer->gl_texture_y = 0; renderer->gl_texture_u = 0; renderer->gl_texture_v = 0;
+    renderer->gl_program = 0;
+    renderer->gl_texture_y[0] = renderer->gl_texture_y[1] = 0;
+    renderer->gl_texture_u[0] = renderer->gl_texture_u[1] = 0;
+    renderer->gl_texture_v[0] = renderer->gl_texture_v[1] = 0;
     renderer->pack_y = NULL; renderer->pack_u = NULL; renderer->pack_v = NULL;
     renderer->pack_y_bytes = 0; renderer->pack_u_bytes = 0; renderer->pack_v_bytes = 0;
 }
@@ -394,7 +417,7 @@ int pip_renderer_egl_offline_self_test(void)
     renderer.egl_display = display; renderer.egl_surface = surface; renderer.egl_context = context;
     renderer.width = 4; renderer.height = 4; renderer.gl_program = build_program();
     if (!renderer.gl_program) goto done;
-    glGenTextures(1, &renderer.gl_texture_y); glGenTextures(1, &renderer.gl_texture_u); glGenTextures(1, &renderer.gl_texture_v);
+    glGenTextures(2, renderer.gl_texture_y); glGenTextures(2, renderer.gl_texture_u); glGenTextures(2, renderer.gl_texture_v);
     glUseProgram(renderer.gl_program); cache_uniforms(&renderer);
     glUniform1i(renderer.uniform_y, 0); glUniform1i(renderer.uniform_u, 1); glUniform1i(renderer.uniform_v, 2);
     memset(&frame, 0, sizeof(frame));

@@ -100,9 +100,11 @@ struct pip_renderer {
     void *egl_surface;
     void *egl_context;
     unsigned gl_program;
-    unsigned gl_texture_y;
-    unsigned gl_texture_u;
-    unsigned gl_texture_v;
+    unsigned gl_texture_y[2];
+    unsigned gl_texture_u[2];
+    unsigned gl_texture_v[2];
+    unsigned texture_set;
+    unsigned texture_sets_valid;
     int uniform_y;
     int uniform_u;
     int uniform_v;

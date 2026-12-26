@@ -1,5 +1,24 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 26 (late) — fullscreen 1080p render wall identified and doubled.**
+> The 1080p fullscreen bottleneck is NOT the hardware decoder (1798/1798
+> frames decoded, 0 errors; 40 s of 46 s was pipe backpressure) but the
+> GLES2 graphics-plane path. Isolated measurements: raw LUMINANCE 1080p
+> texture upload is fast (4.7 ms, ~420 MB/s); the cost appears only when
+> rendering fullscreen because updating the SAME texture the GPU is still
+> sampling serializes upload behind render. Ping-pong double-buffered
+> texture sets in `renderer_egl.c` doubled fullscreen throughput from 18
+> to 36 fps (upload 47 ms -> 8 ms per frame). Removing the redundant
+> per-frame fullscreen `glClear` and per-pixel-alpha window caps had no
+> measurable effect. Even with uploads skipped entirely, fullscreen
+> rendering caps near 37 fps (~14 MB/frame memory traffic on shared DDR),
+> so 1080p60 content cannot be presented at full rate through the graphics
+> plane; clean half-rate 30 fps presentation is the correct target
+> (decoder-side decimation flag bit 0 added to omxprobe, first attempt
+> failed with fill=0 — unresolved, possibly leftover VDEC state from
+> interrupted runs). 720p fullscreen 70% opacity with audio remains
+> validated end-to-end. See `tools/pip/HARDWARE_PLAYER.md`.
+
 > **Dec 26 — Experimental hardware PiP:** OMX AVC -> I420 -> GLES with
 > separate AAC decoding works on the USB clip. At 1920x1080 opacity 204,
 > 300/300 sampled frame hashes matched, 298 displayed, 2 dropped. Video
