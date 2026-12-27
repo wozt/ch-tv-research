@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 static int dfb_result(DFBResult result, const char *operation)
 {
@@ -50,7 +51,7 @@ int pip_renderer_open(struct pip_renderer *renderer, const struct pip_config *co
         description.caps |= DWCAPS_ALPHACHANNEL;
     description.width = config->width;
     description.height = config->height;
-    description.pixelformat = DSPF_ARGB;
+    description.pixelformat = getenv("PIP_RGB565") ? DSPF_RGB16 : DSPF_ARGB;
     description.posx = config->x;
     description.posy = config->y;
     result = layer->CreateWindow(layer, &description, &window);

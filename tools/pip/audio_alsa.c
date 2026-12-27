@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sound/asound.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@ struct pip_audio {
     unsigned rate;
     unsigned channels;
     unsigned period_frames;
+    unsigned periods;
     unsigned buffer_frames;
     pthread_t thread;
     pthread_mutex_t lock;
@@ -83,7 +85,7 @@ static int configure_hw(struct pip_audio *audio)
     struct snd_pcm_hw_params params;
     struct snd_pcm_sw_params sw;
     unsigned frame_bits = audio->channels * 16U;
-    unsigned buffer_frames = audio->period_frames * AUDIO_PERIODS;
+    unsigned buffer_frames = audio->period_frames * audio->periods;
     unsigned bytes_per_frame = audio->channels * 2U;
 
     params_any(&params);
@@ -97,7 +99,7 @@ static int configure_hw(struct pip_audio *audio)
     set_interval(&params, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, audio->period_frames, audio->period_frames);
     set_interval(&params, SNDRV_PCM_HW_PARAM_PERIOD_BYTES,
                  audio->period_frames * bytes_per_frame, audio->period_frames * bytes_per_frame);
-    set_interval(&params, SNDRV_PCM_HW_PARAM_PERIODS, AUDIO_PERIODS, AUDIO_PERIODS);
+    set_interval(&params, SNDRV_PCM_HW_PARAM_PERIODS, audio->periods, audio->periods);
     set_interval(&params, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, buffer_frames, buffer_frames);
     set_interval(&params, SNDRV_PCM_HW_PARAM_BUFFER_BYTES,
                  buffer_frames * bytes_per_frame, buffer_frames * bytes_per_frame);
@@ -121,6 +123,19 @@ static int configure_hw(struct pip_audio *audio)
         sw.boundary *= 2UL;
     sw.proto = 0x2000d;
     sw.tstamp_type = SNDRV_PCM_TSTAMP_TYPE_MONOTONIC;
+    /* SW_* env overrides to mimic libasound defaults during experiments. */
+    {
+        const char *e;
+        if ((e = getenv("SW_AVAIL_MIN"))) sw.avail_min = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_XFER_ALIGN"))) sw.xfer_align = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_START_TH"))) sw.start_threshold = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_STOP_TH"))) sw.stop_threshold = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_SIL_TH"))) sw.silence_threshold = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_SIL_SIZE"))) sw.silence_size = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_BOUNDARY"))) sw.boundary = (snd_pcm_uframes_t)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_PERIOD_STEP"))) sw.period_step = (unsigned)strtoul(e, NULL, 0);
+        if ((e = getenv("SW_TSTMP"))) sw.tstamp_mode = (int)strtoul(e, NULL, 0);
+    }
     if (ioctl(audio->fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) < 0) {
         perror("pip[ERROR]: SNDRV_PCM_IOCTL_SW_PARAMS");
         return PIP_ERR_STATE;
@@ -175,6 +190,16 @@ static void *audio_thread_main(void *opaque)
 {
     struct pip_audio *audio = opaque;
     int drain = 0;
+
+    /* RT priority: under full video decode+render load a normal-priority
+       writer gets starved long enough to empty the ~340 ms DSP buffer ->
+       XRUN/restart cycles that sound like slowed, broken audio. FIFO
+       keeps the DMA reader fed. PCM_AUDIO_NORT=1 opts out. */
+    if (!getenv("PCM_AUDIO_NORT")) {
+        struct sched_param sp;
+        sp.sched_priority = 45;
+        pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    }
 
     for (;;) {
         struct audio_packet packet;
@@ -250,6 +275,13 @@ int pip_audio_open(struct pip_audio **out, const char *device,
     audio->rate = rate;
     audio->channels = channels;
     audio->period_frames = AUDIO_PERIOD_FRAMES;
+    audio->periods = AUDIO_PERIODS;
+    {
+        const char *pp = getenv("PCM_PERIODS");
+        const char *pf = getenv("PCM_PERIOD");
+        if (pp) audio->periods = (unsigned)atoi(pp);
+        if (pf) audio->period_frames = (unsigned)atoi(pf);
+    }
     audio->fd = open(device, O_RDWR);
     if (audio->fd < 0) {
         perror("pip[ERROR]: open ALSA PCM");
@@ -348,6 +380,44 @@ long long pip_audio_clock_ms(struct pip_audio *audio)
     if (played < 0)
         played = 0;
     return (long long)first_pts + played * 1000LL / audio->rate;
+}
+
+/* Frames actually consumed by the hardware: accepted writes minus the
+   frames still sitting in the ALSA ring buffer. Unlike
+   pip_audio_clock_ms this ignores the software packet queue, so its
+   slope against a wall clock gives the true consumption rate. */
+uint64_t pip_audio_played_frames(struct pip_audio *audio)
+{
+    struct snd_pcm_status status;
+    uint64_t written;
+    long long delay = 0;
+
+    if (!audio)
+        return 0;
+    memset(&status, 0, sizeof(status));
+    if (ioctl(audio->fd, SNDRV_PCM_IOCTL_STATUS, &status) == 0)
+        delay = status.delay;
+    pthread_mutex_lock(&audio->lock);
+    written = audio->frames_written;
+    pthread_mutex_unlock(&audio->lock);
+    return written > (uint64_t)delay ? written - (uint64_t)delay : 0;
+}
+
+uint64_t pip_audio_written_frames(struct pip_audio *audio)
+{
+    uint64_t written;
+
+    if (!audio)
+        return 0;
+    pthread_mutex_lock(&audio->lock);
+    written = audio->frames_written;
+    pthread_mutex_unlock(&audio->lock);
+    return written;
+}
+
+unsigned pip_audio_buffer_frames(struct pip_audio *audio)
+{
+    return audio ? audio->buffer_frames : 0;
 }
 
 int pip_audio_is_finished(struct pip_audio *audio)

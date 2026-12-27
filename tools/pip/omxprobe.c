@@ -11,6 +11,13 @@
 
 #include "msomx.h"
 
+#ifdef PIP_FHD_GE
+int ge_open(int check);
+int ge_register(unsigned index, void *output);
+int ge_show(void *output);
+void ge_close(void);
+#endif
+
 typedef struct {
     void *lib;
     OMX_Init_fn OMX_Init;
@@ -83,8 +90,6 @@ static OMX_ERRORTYPE cb_event(OMX_HANDLETYPE comp, OMX_PTR app,
     (void)comp; (void)app; (void)event_data;
     pthread_mutex_lock(&g.lock);
     g.event_count++;
-    printf("event %u: type=%u data1=0x%x data2=0x%x\n", g.event_count,
-           (unsigned)event, (unsigned)data1, (unsigned)data2);
     if (event == OMX_EventCmdComplete && data1 == OMX_CommandStateSet) {
         g.state_done = data2;
         pthread_cond_broadcast(&g.cond);
@@ -104,8 +109,6 @@ static OMX_ERRORTYPE cb_empty_done(OMX_HANDLETYPE comp, OMX_PTR app,
     (void)comp; (void)app;
     pthread_mutex_lock(&g.lock);
     g.empty_count++;
-    printf("empty-done #%u len=%u flags=0x%x\n", g.empty_count,
-           (unsigned)buf->nFilledLen, (unsigned)buf->nFlags);
     qpush_infree(buf);
     pthread_cond_broadcast(&g.cond);
     pthread_mutex_unlock(&g.lock);
@@ -117,15 +120,14 @@ static OMX_ERRORTYPE cb_fill_done(OMX_HANDLETYPE comp, OMX_PTR app,
     (void)comp; (void)app;
     pthread_mutex_lock(&g.lock);
     g.fill_count++;
-    printf("fill-done #%u len=%u alloc=%u off=%u flags=0x%x ts=%lld\n",
-           g.fill_count, (unsigned)buf->nFilledLen, (unsigned)buf->nAllocLen,
-           (unsigned)buf->nOffset, (unsigned)buf->nFlags,
-           (long long)buf->nTimeStamp);
     qpush_fill(buf);
     pthread_cond_broadcast(&g.cond);
     pthread_mutex_unlock(&g.lock);
     return OMX_ErrorNone;
 }
+
+static volatile sig_atomic_t g_quit = 0;
+static void on_quit_signal(int sig) { (void)sig; g_quit = 1; }
 
 static unsigned parse_u32(const char *s) {
     unsigned v = 0;
@@ -323,30 +325,146 @@ static unsigned plane_mean(const unsigned char *p, size_t len) {
     return cnt ? (unsigned)(sum / cnt) : 0;
 }
 
-static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, unsigned height, unsigned max_frames, unsigned probe_flags, unsigned disp_h) {
-    FILE *f = fopen(path, "rb");
-    if (!f) { perror("open input"); return 20; }
-    fseek(f, 0, SEEK_END);
-    long flen = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (flen <= 0) { fclose(f); return 21; }
-    unsigned char *compressed = malloc((size_t)flen);
-    if (!compressed) { fclose(f); return 22; }
-    if (fread(compressed, 1, (size_t)flen, f) != (size_t)flen) {
-        fclose(f); free(compressed); return 23;
-    }
-    fclose(f);
 
-    au_list aus = {0};
-    if (split_simple_annexb(compressed, (size_t)flen, &aus) != 0) {
-        fprintf(stderr, "unsupported or empty Annex-B input\n");
-        free(compressed);
-        return 24;
+/* ---- streaming Annex-B input: no whole-file load, no temp files ---- */
+typedef struct {
+    unsigned char *acc;
+    size_t acc_len, acc_cap;
+    int acc_has_vcl;
+    int zeros;
+    int expect_type;
+    void (*cb)(const unsigned char *, size_t, void *);
+    void *ctx;
+} sau_t;
+
+static void sau_init(sau_t *s, void (*cb)(const unsigned char *, size_t, void *), void *ctx) {
+    memset(s, 0, sizeof(*s));
+    s->cb = cb;
+    s->ctx = ctx;
+}
+
+static void sau_emit(sau_t *s) {
+    if (s->acc_len)
+        s->cb(s->acc, s->acc_len, s->ctx);
+    s->acc_len = 0;
+    s->acc_has_vcl = 0;
+}
+
+static void sau_put(sau_t *s, unsigned char b) {
+    if (s->acc_len + 1 > s->acc_cap) {
+        s->acc_cap = s->acc_cap ? s->acc_cap * 2 : 1 << 16;
+        s->acc = realloc(s->acc, s->acc_cap);
     }
-    if (max_frames && aus.count > max_frames) {
-        aus.count = max_frames;
-        printf("annexb: truncating test to %u access-unit(s)\n", max_frames);
+    s->acc[s->acc_len++] = b;
+}
+
+static void sau_write(sau_t *s, const unsigned char *d, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = d[i];
+        if (s->expect_type) {
+            int type = b & 31;
+            if ((type == 1 || type == 5) && s->acc_has_vcl)
+                sau_emit(s);
+            if (type == 1 || type == 5)
+                s->acc_has_vcl = 1;
+            for (int z = 0; z < s->zeros; z++) sau_put(s, 0);
+            s->zeros = 0;
+            sau_put(s, 1);
+            sau_put(s, b);
+            s->expect_type = 0;
+            continue;
+        }
+        if (b == 0) { s->zeros++; continue; }
+        if (b == 1 && s->zeros >= 2) { s->expect_type = 1; continue; }
+        for (int z = 0; z < s->zeros; z++) sau_put(s, 0);
+        s->zeros = 0;
+        sau_put(s, b);
     }
+}
+
+static void sau_flush(sau_t *s) {
+    if (s->zeros) {
+        for (int z = 0; z < s->zeros; z++) sau_put(s, 0);
+        s->zeros = 0;
+    }
+    sau_emit(s);
+}
+
+/* bounded AU queue fed by the input thread */
+#define AUQ_DEPTH 8
+static au_t auq[AUQ_DEPTH];
+static int auq_head, auq_tail, auq_count;
+static int auq_eof;
+static size_t au_total = 0;
+static pthread_mutex_t auq_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t auq_cond = PTHREAD_COND_INITIALIZER;
+
+static void on_au(const unsigned char *d, size_t len, void *ctx) {
+    (void)ctx;
+    unsigned char *copy = malloc(len ? len : 1);
+    if (!copy) return;
+    memcpy(copy, d, len);
+    pthread_mutex_lock(&auq_lock);
+    while (auq_count == AUQ_DEPTH)
+        pthread_cond_wait(&auq_cond, &auq_lock);
+    auq[auq_tail].data = copy;
+    auq[auq_tail].size = len;
+    auq_tail = (auq_tail + 1) % AUQ_DEPTH;
+    auq_count++;
+    au_total++;
+    pthread_cond_broadcast(&auq_cond);
+    pthread_mutex_unlock(&auq_lock);
+}
+
+static void *au_input_thread(void *arg) {
+    int fd = (int)(size_t)arg;
+    sau_t s;
+    sau_init(&s, on_au, NULL);
+    unsigned char buf[65536];
+    ssize_t r;
+    while ((r = read(fd, buf, sizeof(buf))) > 0)
+        sau_write(&s, buf, (size_t)r);
+    sau_flush(&s);
+    pthread_mutex_lock(&auq_lock);
+    auq_eof = 1;
+    pthread_cond_broadcast(&auq_cond);
+    pthread_mutex_unlock(&auq_lock);
+    return NULL;
+}
+
+/* Keep one AU until the producer confirms EOF so the final AU gets EOS. */
+static int auq_pop(au_t *out) {
+    pthread_mutex_lock(&auq_lock);
+    if (auq_count == 1 && !auq_eof) {
+        pthread_mutex_unlock(&auq_lock);
+        return 0;
+    }
+    if (auq_count == 0) {
+        int eof = auq_eof;
+        pthread_mutex_unlock(&auq_lock);
+        return eof ? -1 : 0;
+    }
+    *out = auq[auq_head];
+    auq_head = (auq_head + 1) % AUQ_DEPTH;
+    auq_count--;
+    int last = auq_eof && auq_count == 0;
+    pthread_cond_broadcast(&auq_cond);
+    pthread_mutex_unlock(&auq_lock);
+    return last ? 2 : 1;
+}
+
+static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, unsigned height, unsigned max_frames, unsigned probe_flags, unsigned disp_h, unsigned fps_in, unsigned fps_out) {
+    int infd = 0; /* stdin by default: piped stream */
+    if (strcmp(path, "-") != 0) {
+        infd = open(path, 0 /* O_RDONLY */);
+        if (infd < 0) { perror("open input"); return 20; }
+    }
+    pthread_t aui;
+    if (pthread_create(&aui, NULL, au_input_thread, (void *)(size_t)infd) != 0) {
+        fprintf(stderr, "input thread failed\n");
+        return 22;
+    }
+
 
     int result = 26;
     OMX_ERRORTYPE err;
@@ -426,6 +544,7 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         in.format.video.nFrameWidth = width;
         in.format.video.nFrameHeight = height;
         in.format.video.eCompressionFormat = OMX_VIDEO_CodingAVC;
+        in.format.video.xFramerate = fps_in << 16;
         err = c->SetParameter(g.comp, OMX_IndexParamPortDefinition, &in);
         printf("decode SetParameter input %ux%u -> 0x%x\n", width, height, (unsigned)err);
     }
@@ -433,6 +552,7 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         out.format.video.nFrameWidth = width;
         out.format.video.nFrameHeight = height;
         out.format.video.eColorFormat = OMX_COLOR_FormatYUV420Planar;
+        out.format.video.xFramerate = fps_in << 16;
         err = c->SetParameter(g.comp, OMX_IndexParamPortDefinition, &out);
         printf("decode SetParameter output %ux%u -> 0x%x\n", width, height, (unsigned)err);
     }
@@ -467,19 +587,25 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
            waitrc, g.state_done, g.event_count, g.error_count);
     if (waitrc != 0) goto cleanup_transition;
 
+#ifdef PIP_FHD_GE
+    for (OMX_U32 i = 0; i < out.nBufferCountActual; i++) {
+        if (!outbufs[i] || ge_register(i, outbufs[i]->pBuffer)) {
+            fprintf(stderr, "GE surface allocation failed\n");
+            goto cleanup_transition;
+        }
+    }
+#endif
     err = c->SendCommand(g.comp, OMX_CommandStateSet, OMX_StateExecuting, NULL);
     printf("decode command executing -> 0x%x\n", (unsigned)err);
     waitrc = wait_state(OMX_StateExecuting, 3000);
     printf("decode wait executing -> %d state_done=%u errors=%u\n", waitrc, g.state_done, g.error_count);
     if (err != OMX_ErrorNone || waitrc != 0) goto cleanup_transition;
 
-    if (!(probe_flags & 1U)) {
+    {
         for (OMX_U32 i = 0; i < out.nBufferCountActual; i++) {
             err = c->FillThisBuffer(g.comp, outbufs[i]);
             printf("initial fill[%u] -> 0x%x\n", (unsigned)i, (unsigned)err);
         }
-    } else {
-        printf("initial fills skipped by probe flags\n");
     }
 
     FILE *video = NULL;
@@ -492,23 +618,56 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         }
     }
     size_t fed = 0, presented = 0;
+    unsigned phase = fps_in - fps_out;
+    unsigned long long last_progress_us = 0;
     unsigned long long started = monotonic_us(), last = started;
+    unsigned long long feed_start = 0;
+    int no_pace = getenv("OMX_NOPACE") != NULL;
     unsigned long long max_gap = 0, max_write = 0, write_total = 0;
     unsigned peak_pending = 0;
     int output_eos = 0;
     int eos_sent = 0, done = 0;
+    /* graceful quit: SIGTERM/SIGINT sets done via the loop, letting the
+       normal OMX teardown (Idle/Loaded/FreeHandle) run — kill -9 wedges the
+       VDEC kernel threads permanently. */
+    signal(SIGTERM, on_quit_signal);
+    signal(SIGINT, on_quit_signal);
     unsigned loop_ticks = 0;
     if (probe_flags & 2U) {
         printf("input feeding skipped by probe flags; waiting 500 ms before cleanup\n");
         usleep(500000);
         done = 1;
     }
-    while (!done && presented < aus.count + 8 && loop_ticks < 5000) {
+    while (!done && !g_quit && loop_ticks < 200000) {
         OMX_BUFFERHEADERTYPE *ib = NULL;
         /* Drain output before submitting more input. EmptyBufferDone only
            acknowledges the ES copy, not completion of decoding. */
-        if (!eos_sent && fed < presented + 12 && wait_input_free(&ib, 1) == 0) {
-            au_t *a = &aus.au[fed];
+        /* Realtime pacing: the vendor decoder is designed for broadcast-style
+           input. Never feed faster than the stream's own rate (small burst of
+           3 allowed) - bursts at startup/opening transients exposed the vendor
+           worker race. Set OMX_NOPACE=1 to disable for A/B tests. */
+        int pace_ok = 1;
+        if (!no_pace) {
+            unsigned long long now_us = monotonic_us();
+            if (!feed_start) feed_start = now_us;
+            if (fed > 2 && (now_us - feed_start) * fps_in < (fed - 2) * 1000000ULL)
+                pace_ok = 0;
+        }
+        static au_t cur;
+        static int have_cur = 0, cur_last = 0;
+        if (!eos_sent && !have_cur) {
+            int pr = auq_pop(&cur);
+            if (pr == 1 || pr == 2) {
+                have_cur = 1;
+                cur_last = (pr == 2);
+            } else if (pr == -1 && fed == 0) {
+                fprintf(stderr, "empty input stream\n");
+                done = 1;
+                break;
+            }
+        }
+        if (pace_ok && !eos_sent && have_cur && fed < presented + 12 && wait_input_free(&ib, 1) == 0) {
+            au_t *a = &cur;
             if (a->size > ib->nAllocLen) {
                 fprintf(stderr, "access unit %u too large: %u > %u\n",
                         (unsigned)fed, (unsigned)a->size, (unsigned)ib->nAllocLen);
@@ -520,15 +679,17 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             ib->nOffset = 0;
             ib->nFilledLen = a->size;
             ib->nFlags = OMX_BUFFERFLAG_ENDOFFRAME;
-            ib->nTimeStamp = (OMX_TICKS)(fed * 33333ULL);
-            if (fed + 1 == aus.count) {
+            /* Split whole seconds first to avoid 64-bit division on ARM. */
+            ib->nTimeStamp = (fed / fps_in) * 1000000ULL +
+                             (fed % fps_in) * 1000000U / fps_in;
+            if (cur_last) {
                 ib->nFlags |= OMX_BUFFERFLAG_EOS;
                 eos_sent = 1;
             }
-            printf("feed au=%u bytes=%u flags=0x%x\n", (unsigned)fed,
-                   (unsigned)a->size, (unsigned)ib->nFlags);
             err = c->EmptyThisBuffer(g.comp, ib);
-            printf("feed-result au=%u -> 0x%x\n", (unsigned)fed, (unsigned)err);
+            free(a->data);
+            a->data = NULL;
+            have_cur = 0;
             if (err != OMX_ErrorNone) {
                 printf("EmptyThisBuffer au=%u -> 0x%x\n", (unsigned)fed, (unsigned)err);
                 qpush_infree(ib);
@@ -536,8 +697,9 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
                 break;
             }
             fed++;
+            if (fed == 1) last_progress_us = monotonic_us();
             if (fed > presented + peak_pending) peak_pending = fed - presented;
-            if (fed >= aus.count) eos_sent = 1;
+            usleep(4000);
             ib = NULL;
         }
 
@@ -553,6 +715,12 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             }
             unsigned char *base = ob->pBuffer + ob->nOffset;
             size_t len = ob->nFilledLen;
+#ifdef PIP_FHD_GE
+            if (len && ge_show(base)) {
+                fprintf(stderr, "GE frame failed\n");
+                break;
+            }
+#endif
             unsigned long long received = monotonic_us();
             if (len) {
                 if (!presented)
@@ -561,26 +729,14 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
                     max_gap = received - last;
                 last = received;
             }
-            size_t scanlen = len;
-            unsigned long long checksum = 1469598103934665603ULL;
             size_t ysz = (size_t)width * height;
             size_t csz = ysz / 4;
-            unsigned nonzero = 0;
-            for (size_t z = 0; z < scanlen; z += 4096) {
-                checksum = (checksum ^ base[z]) * 1099511628211ULL;
-                if (base[z]) nonzero++;
-            }
-            printf("output-frame #%u len=%u scan=%u nonzero-samples=%u meanY=%u meanU=%u meanV=%u checksum=%llx flags=0x%x\n",
-                   (unsigned)presented, (unsigned)len, (unsigned)scanlen, nonzero,
-                   scanlen >= ysz ? plane_mean(base, ysz) : 0,
-                   scanlen >= ysz + csz ? plane_mean(base + ysz, csz) : 0,
-                   scanlen >= ysz + 2*csz ? plane_mean(base + ysz + csz, csz) : 0,
-                   checksum, (unsigned)ob->nFlags);
             if (video && len) {
                 unsigned long long before = monotonic_us();
                 int wok = 1;
-                /* flag bit 1: decimate to half rate, write only even frames */
-                if ((probe_flags & 1U) && (presented & 1U)) wok = -1;
+                phase += fps_out;
+                if (phase < fps_in) wok = -1;
+                else phase -= fps_in;
                 if (len != ysz + 2 * csz || !thumb_mode) wok = 0;
                 if (wok == 1 && disp_h && disp_h < height) {
                     /* Crop macroblock-alignment padding rows. The detiler writes
@@ -601,20 +757,8 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
                 unsigned long long elapsed = monotonic_us() - before;
                 write_total += elapsed;
                 if (elapsed > max_write) max_write = elapsed;
-                if (presented % 30 == 0 || elapsed > 50000)
-                    printf("OMX_PIPE t_us=%llu index=%u pts_us=%lld fed=%u write_us=%llu\n",
-                           received, (unsigned)presented, (long long)ob->nTimeStamp,
-                           (unsigned)fed, elapsed);
-            } else if (presented < 3 && scanlen) {
-                char oname[256];
-                snprintf(oname, sizeof(oname), "/home/chiq/pip/omx-frame-%u.i420", (unsigned)presented);
-                FILE *of = fopen(oname, "wb");
-                if (of) {
-                    fwrite(base, 1, scanlen, of);
-                    fclose(of);
-                }
             }
-            if (len) presented++;
+            if (len) { presented++; last_progress_us = monotonic_us(); }
             if (!(ob->nFlags & OMX_BUFFERFLAG_EOS)) {
                 ob->nOffset = 0;
                 ob->nFilledLen = 0;
@@ -628,8 +772,38 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             continue;
         }
 
+        /* Stall forensics: while input remains but nothing is presented,
+           dump the feed-loop state every ~250 ms. write() only: this runs
+           next to vendor threads, printf would corrupt the heap. */
+        {
+            unsigned long long diag_now = monotonic_us();
+            static unsigned long long last_diag_us;
+            if (fed > presented && last_progress_us &&
+                diag_now - last_progress_us > 200000ULL &&
+                diag_now - last_diag_us > 250000ULL) {
+                last_diag_us = diag_now;
+                pthread_mutex_lock(&auq_lock);
+                int aq = auq_count, ae = auq_eof;
+                size_t at = au_total;
+                pthread_mutex_unlock(&auq_lock);
+                unsigned inf = (g.infree_tail - g.infree_head) & 15;
+                char db[224];
+                int dl = snprintf(db, sizeof db,
+                    "STALL fed=%u pres=%u peak=%u auq=%d/%d eof=%d total=%u infree=%u pace=%d have=%d err=%u ev=%u empty=%u fill=%u\n",
+                    (unsigned)fed, (unsigned)presented, peak_pending,
+                    aq, AUQ_DEPTH, ae, (unsigned)at, inf,
+                    pace_ok, have_cur, g.error_count, g.event_count,
+                    g.empty_count, g.fill_count);
+                if (dl > 0) (void)!write(2, db, (size_t)dl);
+            }
+        }
         loop_ticks++;
-        usleep(2000);
+        usleep(4000);
+        if (!output_eos && fed > 0 && presented < fed && last_progress_us &&
+            monotonic_us() - last_progress_us > 1500000ULL) {
+            fprintf(stderr, "decode stall: frame stuck, exiting through OMX teardown\n");
+            done = 1;
+        }
         if (g.error_count) {
             printf("decode aborting after OMX error\n");
             done = 1;
@@ -640,11 +814,14 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
            (unsigned)presented, output_eos, peak_pending, max_gap, write_total,
            max_write, monotonic_us() - started);
     pthread_mutex_lock(&g.lock);
+    pthread_mutex_lock(&auq_lock);
+    size_t total = au_total;
+    pthread_mutex_unlock(&auq_lock);
     if (!g.error_count && ((probe_flags & 2U) ||
-        (output_eos && fed == aus.count && presented == aus.count))) result = 0;
-    if (loop_ticks >= 5000) printf("decode timed out in polling loop\n");
+        (output_eos && fed == total && presented == total))) result = 0;
+    if (loop_ticks >= 200000) printf("decode timed out in polling loop\n");
     printf("decode summary: fed=%u/%u empty=%u fill=%u errors=%u settings=%u\n",
-           (unsigned)fed, (unsigned)aus.count, g.empty_count, g.fill_count,
+           (unsigned)fed, (unsigned)total, g.empty_count, g.fill_count,
            g.error_count, g.settings_changed);
     pthread_mutex_unlock(&g.lock);
 
@@ -666,8 +843,7 @@ cleanup_transition:
 free_handle:
     err = g.OMX_FreeHandle(g.comp);
     printf("decode OMX_FreeHandle -> 0x%x\n", (unsigned)err);
-    free(aus.au);
-    free(compressed);
+
     return err == OMX_ErrorNone ? result : 27;
 }
 
@@ -714,7 +890,21 @@ int main(int argc, char **argv) {
         unsigned max_frames = (argc > 6) ? parse_u32_dec(argv[6]) : 0;
         unsigned probe_flags = (argc > 7) ? parse_u32_dec(argv[7]) : 0;
         unsigned disp_h = (argc > 8) ? parse_u32_dec(argv[8]) : 0;
-        int drc = decode_probe(argv[2], mode, width, height, max_frames, probe_flags, disp_h);
+        unsigned fps_in = argc > 9 ? parse_u32_dec(argv[9]) : 30;
+        unsigned fps_out = argc > 10 ? parse_u32_dec(argv[10]) : fps_in;
+        if (probe_flags & 1U) fps_out = fps_in / 2;
+        if (!fps_in || fps_in > 240 || !fps_out || fps_out > fps_in) return 64;
+#ifdef PIP_FHD_GE
+        if (mode != 2 || width != 1920 || height != 1088 || disp_h != 1080 ||
+            probe_flags || ge_open(getenv("PIP_GE_VERIFY") != NULL)) {
+            g.OMX_Deinit();
+            return 64;
+        }
+#endif
+        int drc = decode_probe(argv[2], mode, width, height, max_frames, probe_flags, disp_h, fps_in, fps_out);
+#ifdef PIP_FHD_GE
+        ge_close();
+#endif
         err = g.OMX_Deinit();
         printf("OMX_Deinit -> 0x%x\n", (unsigned)err);
         return drc;

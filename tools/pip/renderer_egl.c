@@ -238,6 +238,9 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
     EGLint attributes[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
         EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
         EGL_ALPHA_SIZE, 8, EGL_NONE };
+    EGLint attributes565[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+        EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 5, EGL_GREEN_SIZE, 6, EGL_BLUE_SIZE, 5,
+        EGL_ALPHA_SIZE, 0, EGL_NONE };
     EGLint context_attributes[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     int index;
 
@@ -256,7 +259,7 @@ int pip_renderer_egl_open(struct pip_renderer *renderer)
         }
     }
     if (display == EGL_NO_DISPLAY) return egl_error("eglGetDisplay/eglInitialize");
-    if (!eglChooseConfig(display, attributes, &config, 1, &count) || count != 1) goto failed;
+    if (!eglChooseConfig(display, getenv("PIP_RGB565") ? attributes565 : attributes, &config, 1, &count) || count != 1) goto failed;
     windows[0] = (EGLNativeWindowType)renderer->surface;
     windows[1] = (EGLNativeWindowType)renderer->window;
     windows[2] = (EGLNativeWindowType)renderer->directfb;

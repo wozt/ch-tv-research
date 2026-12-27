@@ -1,5 +1,10 @@
 # CHiQ U43H7L — Mods & access methods that worked
 
+Dec. 27: `omx-inst`, `mux-inst`, `pipplay-fast` and `pip-video.sh` in `/home/chiq/pip`
+updated for libc allocation, video EOF and input-rate pacing. Previous
+versions have the `.before-libc` suffix. `pip-test-native60.mp4` is the
+local 720p60 playback sample. No system library changes.
+
 Dec. 26 PiP experiment: `omxprobe-pip`, `ffremux`, `tvmp4mux-pip`,
 `omxshim.so`, compressed test inputs, frame samples and logs are under
 `/home/chiq/pip`. The shim is scoped to the probe. No startup changes.

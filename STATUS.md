@@ -1,5 +1,13 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 27 - PiP allocator corrected and full clips played on TV.**
+> Two USB 720p30 fullscreen passes (5503/5503 each) and one native opaque
+> 1280x720 60 fps pass (10922/10922 in 182.11 s), with audio, zero drops
+> and clean OMX shutdown. The old link selected the loader's bootstrap heap
+> instead of libc. Rebuild with `tools/pip/build_hardware_player.sh`, not
+> the old checked-in binaries. Fullscreen presentation remains capped at 30.
+> See [hardware playback](tools/pip/HARDWARE_PLAYER.md).
+
 > **Dec 26 (late) — fullscreen 1080p render wall identified and doubled.**
 > The 1080p fullscreen bottleneck is NOT the hardware decoder (1798/1798
 > frames decoded, 0 errors; 40 s of 46 s was pipe backpressure) but the

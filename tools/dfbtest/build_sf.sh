@@ -31,13 +31,15 @@ done
 # custom _start (see tvstart.c); bypasses missing soft-float crt1.o
 printf '.global _start\n_start:\n mov r0, sp\n bl tv_start\n' > /tmp/sf_start.s
 arm-linux-gnueabihf-gcc -c /tmp/sf_start.s -o /tmp/sf_start.o
+# Keep libc ahead of ld.so: glibc 2.18's loader exports weak bootstrap
+# allocators with the same symbol versions as the application allocator.
 arm-linux-gnueabihf-gcc -nostdlib -o "$OUT" "${OBJS[@]}" /tmp/sf_start.o \
   -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
   -Wl,-rpath,/mslib \
   -Wl,-rpath-link,$BENV/mslib -Wl,-rpath-link,$BENV/rfs/root/lib \
   -L$BENV/mslib -L$BENV/rfs/root/lib \
   "${LIBS[@]}" \
-  $BENV/rfs/root/lib/ld-2.18.so \
   $BENV/rfs/root/lib/libm-2.18.so \
-  $BENV/rfs/root/lib/libc-2.18.so
+  $BENV/rfs/root/lib/libc-2.18.so \
+  $BENV/rfs/root/lib/ld-2.18.so
 echo "built $OUT"

@@ -1,5 +1,68 @@
 # Hardware PiP on HDMI3 - CHiQ U43H7L
 
+## Dec 27 follow-up: allocator binding and direct MP4 playback
+
+The earlier lazy-binding explanation is superseded. The TV uses glibc
+2.18. `LD_DEBUG=bindings` on the previous probe (even with `-z now`)
+showed **malloc, calloc, realloc and free bound to /lib/ld-linux.so.3**.
+The soft-float link put the loader before libc. Its weak bootstrap
+allocator is not a general-purpose heap: realloc expects the last block.
+This can fail even without concurrent lazy resolution. Neither an 8-AU
+warm-up nor immediate binding of the executable fixed playback. The
+warm-up is no longer used.
+
+`build_sf.sh` now links libc before the loader. All four bindings were
+verified on the TV against `/lib/libc.so.6` with the usual preload,
+`LD_DEBUG=bindings` and `./omx-inst 2 /nonexistent/no-video` (intentional
+input open failure before VDEC). Never enable binding traces during playback.
+
+Build from the repo root into a fresh directory, not over tracked binaries:
+
+```sh
+out=$(mktemp -d)
+tools/pip/build_hardware_player.sh "$out"
+```
+
+Use the resulting `omx-inst`, `mux-inst`, `pipplay-fast` with the current
+`pip-video.sh`, existing `omxshim.so`, `ffremux` and audio `ffmpeg`.
+The probe alone uses `-z now`; do not export `LD_BIND_NOW`. The mux ends
+when stdin video drains, rather than playing audio under a frozen overlay.
+Confirm `OMX_STATS eos=1`, matching decoded/input counts, successful Idle,
+Loaded, FreeHandle and Deinit, `MUX_STATS`, and `PIPLAY exit` separately.
+The input rate now drives pacing and timestamps. Opaque 1280x720 windows
+with 1280x720 input allow 60 fps. Other configurations use a 30 fps cap.
+`PIP_MAX_FPS=30` or `60` overrides presentation only, not decode. Do not
+infer presentation throughput from the declared frame rate; compare shown
+frames to elapsed time and check A/V lag.
+
+Target commands (run one at a time from `/home/chiq/pip` via `tvctl.py exec`):
+
+```sh
+./pip-video.sh blackpink-hylt-720p30-24m.mp4 0 0 1920 1080 242
+./pip-video.sh /home/chiq/pip/pip-test-native60.mp4 320 180 1280 720 255
+```
+
+| Test | Decoder | Player |
+| --- | --- | --- |
+| 720p30 USB reference, fullscreen, original renderer | 5503/5503, EOS, 184.00 s | 5503 shown, 0 dropped, worst A/V delta -352 ms |
+| Same, renderer rebuilt with libc first | 5503/5503, EOS, 183.92 s | 5503 shown, 0 dropped, worst A/V delta -267 ms |
+| 720p60 excerpt, native opaque window | 1802/1802, EOS, 30.12 s | 1802 shown, 0 dropped |
+| 720p60 full clip, native opaque window | 10922/10922, EOS, 182.11 s | 10922 shown, 0 dropped, A/V delta -51 to +125 ms |
+| 720p60 excerpt, fullscreen at 30 fps | 1802/1802, EOS, 30.35 s | 901 scheduled and shown, 0 dropped, A/V delta -81 to +116 ms |
+
+All reached Loaded, FreeHandle and Deinit with zero OMX errors.
+The first run's shell audio warning was false: the last queued byte count
+was zero but 8,807,236 audio sample frames were emitted. Check cumulative
+`MUX_STATS audio_samples` instead.
+
+Do not enable DirectFB `DWOP_SCALE` to stretch a 720p surface to fullscreen:
+that experiment presented only 725 of 1802 frames at a 60 fps target.
+The raw two-frame loop benchmark measured 30.3 fps with window scaling,
+40.6 fps with ordinary GLES fullscreen and 132.5 fps at native size. These
+are application throughput measurements, not physical panel refresh rates.
+
+## Historical measurements (before the allocator fix)
+
 On December 26, 2026, the operator confirmed that the transparent
 fullscreen overlay worked on the real TV. The test ran for **10 seconds**
 with audio, without switching the main source to STORAGE. The decoder
@@ -194,3 +257,97 @@ Conclusions:
   for clean 30 fps presentation of 60 fps content. First 30 fps test
   produced no frames at all (fill=0 after 12 inputs) — unresolved;
   verify VDEC state after interrupted runs before retrying.
+
+## Vendor decoder stability: the burst-feeding race (2026-12-27)
+
+After the ping-pong milestone, long playback was unreliable: the probe
+segfaulted mid-stream with the crash inside the vendor OMX worker thread
+(`ld-2.18.so` memcpy/free, corrupted registers - heap corruption). A full
+day of bisection established:
+
+- Crash probability scales with input submission burstiness, not with the
+  stream, the fps, the bitrate or the encoding parameters (all bisected:
+  identical x264 settings crash on one file and survive on another, and
+  the same file crashes or survives depending on run conditions).
+- Every printf/scan removal made things WORSE, not better: the accidental
+  per-frame logging throttled input submission, hiding the vendor race.
+  This is a classic heisenbug - the 30 fps successes happened with the
+  slow build, not because 30 fps is inherently safe.
+- Once the decoder wedges, kernel driver tasks (`VDEC_EX_Task`,
+  `DMS_SetMVOP_Task`) stay in uninterruptible D state and every following
+  run degrades. They cannot be killed (kernel threads do not take
+  signals, even as root) and `delete_module` hangs on the wedged threads -
+  only a reboot recovers the VDEC.
+- Frame timestamps must match the real input rate: they were hardcoded
+  to 30 fps spacing (`fed * 33333`) which is wrong for any other rate.
+  `omxprobe` now takes `fps_in`/`fps_out` arguments and performs rational
+  frame decimation (accumulator pattern) when presenting high-rate
+  content at 30 fps.
+
+**Fix:** smooth the input submissions. `omxprobe.c` sleeps 2 ms after
+every `EmptyThisBuffer` so the vendor ES path never receives bursts.
+Do NOT reduce the input lookahead below ~12 frames - with B-frame
+reordering the decoder needs that depth before it starts producing
+output (lookahead 4 deadlocks: audio plays, video never starts).
+Validation: skrillex-full-720p30.mp4 played end to end, 5841/5841
+frames shown, 0 dropped, 0 OMX errors.
+
+Operational rules:
+
+- `pip-video.sh` kills leftover pipeline processes at startup and on exit
+  (crashed runs otherwise hold the GPU/ALSA/decoder), extracts Annex-B
+  into `/home/chiq/pip` (fast local storage; USB extraction slows startup
+  enough to skew the mux clock), and cleans its temp file on exit.
+- Never feed content faster than ~30 fps presentation in fullscreen:
+  the graphics plane tops out at ~33 fps and needs jitter margin.
+- If a run freezes mid-playback (probe dead), cold-boot before further
+  testing; the VDEC does not recover on its own.
+- Keep `/home/chiq/pip` small: old `.i420` test files and logs accumulated
+  to 400 MB and filled the partition once (extraction failed mid-run).
+
+## 2026-12-27 (evening) — streaming mp4 + linker race findings
+
+### Streaming mp4 playback (WORKING)
+The probe (`omx-inst`) now ingests Annex-B progressively from a fifo fed by
+ffremux — no extraction file, constant memory for any duration, near-instant
+startup. mp4 files play directly. Implementation: `sau_*` streaming AU
+splitter in omxprobe.c (byte-exact vs the old batch splitter), bounded 8-deep
+AU queue + input thread, fifo created with `mknod ... p` (busybox has no
+mkfifo). ffmpeg build on TV lacks the pipe: protocol — use fifos, not stdout.
+
+### The ld.so heap corruption (root cause candidate for OMX probe crashes)
+Crash evidence: `ld.so: realloc assertion failed` — the dynamic linker's
+internal allocator is NOT thread-safe. Lazy PLT resolution in concurrent
+threads (vendor worker + main + input thread) corrupts it. Correlates with
+bitrate: more calls/sec = more collision probability. Mitigation:
+`LD_BIND_NOW=1` — but it exposes genuinely-undefined symbols in vendor libs
+(libMStarSDK: Service*Env family, android::String8; libmmsdk_porting.so:
+many C++ mapi symbols). Stubs for the Service*/String8 families are in
+omx_shim.c. INCOMPLETE: more undefined symbols remain in libmmsdk_porting
+(40+ _Z symbols; must only stub those not resolvable from the full preload
+set — careful, wrong stubs interpose on real implementations).
+
+### Known failure of the theory
+Lazy binding cannot explain LATE crashes (frame 4000+, minutes in): each
+symbol resolves once. Either a second mechanism exists, or vendor threads
+keep hitting fresh code paths. OPEN.
+
+### Bitrate survival map (single samples, noisy)
+2.0/2.4 Mbps capped: full passes. 2.45+: mid-late death. 3.3+: early death.
+6M: instant. All deaths cluster in vendor OMX worker; wedge vs segfault.
+
+### LD_BIND_NOW bring-up progress (incomplete)
+Preload chain now: libjpeg.so, libsqlite3.so, libmsrv_common.so +
+stubs in omx_shim.c: ServiceGetEnv/SetEnv/SaveEnv/AddBootArgs/DelBootArgs/
+InitializeEnv, android::String8 ctor×2/dtor, APM_RequestToRegisterEnv.
+Remaining blockers (in order seen): MSrv_Network_Control symbols in
+libmsrv_dvb.so, likely more after. NOTE: these libs are not functionally
+needed by the probe — an alternative to endless stubs: keep lazy binding
+but do a single-threaded warm-up decode of a few frames at process start,
+resolving hot-path symbols before worker threads spawn. Untested.
+
+### NEXT: decode watchdog (frame skip on stall)
+If `presented` stalls >500ms while input remains, treat the in-flight frame
+as poisoned: stop feeding it, flush/requeue input buffers, resume at next AU.
+Cost: 1-2 skipped frames vs full freeze. Also pairs with the graceful-quit
+SIGTERM path (committed) — kill -9 wedges VDEC kernel threads permanently.

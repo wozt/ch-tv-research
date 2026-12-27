@@ -220,6 +220,12 @@ int main(int argc, char **argv)
     int have_video_time = 0;
     unsigned frames_shown = 0;
     unsigned frames_dropped = 0;
+    long drop_late_ms = 500;
+    {
+        const char *drop_env = getenv("PIP_DROP_LATE_MS");
+        if (drop_env && atoi(drop_env) > 0)
+            drop_late_ms = atoi(drop_env);
+    }
     long long min_delta = 0, max_delta = 0;
     double draw_total = 0, draw_max = 0;
     unsigned fallback_frames = 0;
@@ -244,7 +250,11 @@ int main(int argc, char **argv)
     }
 
     memset(&renderer, 0, sizeof(renderer));
+    /* Bound the Mali command queue: without glFinish the GPU falls behind at
+       high input rates and unexecuted commands pile up in kernel memory until
+       the driver wedges (observed as a D-state msleep deadlock). */
     result = pip_renderer_open(&renderer, &options.render);
+    renderer.finish_each_frame = getenv("PIP_GL_FINISH") ? 1 : 0;
     if (result == PIP_OK)
         result = pip_renderer_egl_open(&renderer);
     if (result != PIP_OK)
@@ -377,7 +387,7 @@ int main(int argc, char **argv)
             delta_ms = (long long)header.pts_ms - clock_ms;
             if (!(frames_shown + frames_dropped) || delta_ms < min_delta) min_delta = delta_ms;
             if (!(frames_shown + frames_dropped) || delta_ms > max_delta) max_delta = delta_ms;
-            if (delta_ms < -500) {
+            if (delta_ms < -drop_late_ms) {
                 frames_dropped++;
             } else {
                 size_t luma = (size_t)video_width * video_height;

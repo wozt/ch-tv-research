@@ -492,6 +492,15 @@ int main(int argc, char **argv)
                 }
             }
 
+            /* The hardware probe can die without sending a final frame.
+               Do not keep a frozen overlay up for the entire audio track. */
+            if (video_stdin && video.eof && video.length < frame_bytes) {
+                if (video.length || !video.units) {
+                    fprintf(stderr, "tvmp4mux: incomplete video input\n");
+                    goto done;
+                }
+                break;
+            }
             pending_output = video_packet_ready(&video, frame_bytes) || audio_packet_bytes(&audio);
             if ((video.eof || video.fd < 0) && (audio.eof || audio.fd < 0) && !pending_output)
                 break;

@@ -4451,3 +4451,261 @@ Offline replay with `tools/pip/check_omx_trace.py` accepted the 300-picture
 trace and correctly rejected the truncated 691/899 trace. The instrumented
 ARM builds add monotonic stage timings and explicit decoder EOS accounting.
 They were cross-built locally, not used for those historical measurements.
+
+## 2026-12-27 - PiP heap binding
+
+The short warm-up plus probe-only NOW build still crashed around frame 290.
+With no VDEC opened, `LD_DEBUG=bindings` showed all four application heap
+functions going to the loader's bootstrap allocator. Moving libc ahead of
+ld-2.18 in the soft-float link redirected all four to libc.so.6 on target.
+This explains the dl-minimal.c assertion without assuming repeated PLT
+resolution. See `tools/pip/HARDWARE_PLAYER.md` for the reproduction.
+
+## 1080p60 PiP — presentation-path investigation (2026-12-27 evening)
+
+### Measurements that decide the architecture
+
+| Experiment | Result |
+|---|---|
+| OMX decode-only 1080p60, ThumbnailMode 0 (no CPU extraction) | **60.4 fps** (300 frames in 4.97 s), clean teardown |
+| OMX + vendor CPU detile to I420, output discarded | ~41 fps ceiling — vendor conversion is the cost |
+| NEON row-major tile→YUY2 pack replacing vendor detiler (byte-exact vs FFmpeg) | 120 frames in 1.99 s ≈ 60 fps when output is cheap |
+| DirectFB window **direct ARGB full-frame CPU write + flip**, no GE | **59.2-59.4 fps** on DL0 and DL1, opacity 178 and 255 — scanout/composition CAN do 1080p fullscreen 60 fps with alpha |
+| Same + GE YUY2→ARGB blit per frame | 42 fps (both layers) — GE conversion pass is the bottleneck |
+| GE blit-only throughput | 130 fps, but flip waits for GE completion (~16 ms latency) — pipelining cannot fix without a second scanout target |
+| YUY2/NV12/NV16/UYVY/RGB565 window surfaces | rejected by window manager on both layers — ARGB only |
+| Direct-write bench **while VDEC decodes concurrently** | drops to 51-56 fps — DDR bandwidth contention is real |
+| Full pipeline (VDEC + parallel NEON CSC→ARGB direct write) | ~30 fps; flip blocks ~27 ms, CSC 5.7 ms parallelized over 3 cores |
+
+Conclusion: memory bandwidth is the wall. 1080p60 through graphics overlays
+needs ~1.5-2 GB/s sustained (VDEC tiles + CSC + ARGB write + compositor read
++ scanout) on top of decode traffic. The only correct answer is zero-copy:
+VDEC framebuffer → MVOP hardware video plane, exactly what the stock player
+does. CPU must not touch pixels.
+
+### Zero-copy facts established this session
+
+- `libdrvMVOP.so` on TV exports full `MDrv_MVOP_*_V2` API; exact-match
+  M7322 headers exist at `analysis/sdk/amazon-mstar-t22/.../M7322/include/drvMVOP.h`.
+- `MVOP_TileFormat` includes `E_MVOP_TILE_16x32` — the VDEC tiled layout.
+  MVOP reads VDEC tiles natively: no detiling needed at all.
+- `MVOP_INPUT_DRAM` (MCU control mode) lets the caller push frame buffer
+  base addresses (`MDrv_MVOP_SetBaseAdd_V2`); `MVOP_INPUT_DMS_DRAM` and a
+  persistent kernel thread `DMS_SetMVOP_Tas` exist on this firmware.
+- XC input routing table (HDMI3_RE.md): source STORAGE→port 100 MVOP,
+  STORAGE2→101 MVOP2, SCALER_OP→102 MVOP3. HDMI uses DVIx ports.
+- The scaler (XC) input mux is owned exclusively by tvos
+  (`UtopiaOpen XC` fails from a second process) — the key obstacle for
+  routing MVOP to screen ourselves.
+- Open question: whether the VDEC driver feeds MVOP by itself in
+  ThumbnailMode 0 or whether the middleware does it.
+
+### NEON CSC implementation (kept, validated)
+
+`tools/pip/fhd_csc.c`: fused detile+BT.709-limited YUV→ARGB in NEON,
+band-parallel over 3 worker threads (5.7 ms/frame at 1080p). Output matches
+FFmpeg swscale within ±1 LSB. `tools/pip/fhd_ge.c` drives a DL1 overlay
+window at 70% opacity directly (no GE pass). ~30 fps end-to-end — kept as
+the fallback path. `tools/pip/fhd-av.sh` runs it with audio via pcmplay.
+
+## 1080p60 layer-direct path — breakthrough measurement + blocking mystery (2026-12-27 late evening)
+
+### The target measurement (validated)
+
+Layer-direct scanout (no window manager): fullscreen 1920x1080 layer surface
+on DLID1, layer resized via DLSCL_ADMINISTRATIVE, `layer->GetSurface()` +
+direct ARGB writes + flip:
+
+```
+layer-direct opacity=255 write+flip fps=59.96
+layer-direct opacity=178 write+flip fps=59.96   <- 70% opacity at full rate
+layer-direct opacity=178 flip-only fps=59.96
+```
+
+Flip is vsync-locked at 60 Hz. Alpha blending is hardware-free at scanout on
+this path — the WM compositing cost disappears. THIS is the correct final
+architecture for 1080p60+opacity. Bench: `tools/pip/lbench.c` (binary lbench
+on TV). WARNING: the scanout keeps reading the framebuffer after process
+death — always clear+flip+opacity 0 before exit (`lhide` binary on TV does
+this). The "green diagonal bands" incident was the bench's own test pattern
+plus missing cleanup, not a geometry bug.
+
+### The blocking mystery (UNRESOLVED)
+
+Any omx-fhd build that uses the layer-direct path crashes with SIGFPE
+(integer div-by-zero, core dumped) seconds after decode starts, BEFORE the
+first output frame completes. Proven not-caused-by: surface usage
+(GE_SKIP_SURFACE crashes too), cooperative level (GE_DROP_SHARED crashes
+too), layer resize, layer opacity, init ordering (lazy ge_open after decode
+start crashes identically), allocator binding order (malloc/calloc/realloc
+verified bound to libc.so.6). The window-based build omx-fhdw with identical
+decode path runs clean — the delta is inside fhd_ge.c but the crash survives
+even when ge_open does almost nothing beyond DirectFBInit+GetDisplayLayer(1)
++ADMINISTRATIVE+resize+SetOpacity. Core analysis (gdb-multiarch, cores land
+in /Customer/usb/sda1/core_dump.PID.gz — pull + zcat): crash in
+libpthread-2.18 text region, r11=0xf4240 (1000000), corrupt stacks — looks
+like a timing division in vendor/display interaction. UNRESOLVED — next
+step: gdbserver live catch of the SIGFPE for a real backtrace (gdbserver
+exists at /bin/gdbserver on TV; gdb-multiarch is installed locally).
+
+### Window-path performance analysis (omx-fhdw, working but 30 fps)
+
+300 frames / 10.01 s with input paced at 70 fps: per-frame averages
+pack(CSC NEON parallel)=5.6ms, wait-for-render-thread=26ms, flip=27ms,
+lock negligible. Input pacing is NOT the limiter: backpressure means the
+flip dominates. Standalone window flip bench does 64 fps at opacity 178, so
+the in-pipeline flip inflation (15.6 -> 27 ms) is bandwidth contention plus
+the double-buffer vsync death spiral (CSC completion misses every other
+vsync and the pipeline phase-locks at 30 Hz). Fix directions, in order of
+promise: (1) solve the layer-direct SIGFPE — the layer path has no WM and
+flips at vsync exactly; (2) triple buffering or CSC/write overlap so flip
+never waits for content; (3) reduce CSC bandwidth further.
+
+### Operational notes
+
+- `lbench`/`lhide`/omx-fhdw binaries on TV in /home/chiq/pip;
+  sources: tools/pip/lbench.c, tools/pip/fhd_ge.c (instrumented layer
+  version, env switches GE_SKIP_SURFACE/GE_SKIP_RESIZE/GE_SKIP_OPA/
+  GE_DROP_SHARED + lazy open), tools/pip/fhd_ge_win.c (working window
+  version backup).
+- matrix.sh/matrix2.sh on TV run crash matrices; cleanup rule: EVERY test
+  must hide the layer (./lhide) even on failure — matrix scripts do this.
+- SSH/tvctl got very slow (>10s per exec) when the TV is busy; batch
+  commands and use long timeouts.
+
+### SIGFPE root cause narrowed (late evening, cont.)
+
+- ARM has no hardware integer-divide trap: the crash is `raise(SIGFPE)` from
+  the aeabi div-by-zero helper. Core registers prove it: r7=268 (tgkill),
+  r1=pid, r2=8 (SIGFPE), r11=1000000 — vendor code divides 1000000 by zero.
+- Prime suspect: `fps_q16=0` in the OMX port config (never set by the probe).
+  Fix attempted: `xFramerate = fps_in << 16` on both ports in omxprobe.c —
+  INEFFECTIVE, the vendor reads back 0 (ignores or overrides SetParameter).
+  Still worth pursuing: find where the vendor actually takes its timing
+  (maybe the input timestamps or a dedicated MS extension config).
+- IMPORTANT PROGRESS: with the fix build, frames DID reach the layer —
+  the user saw a static image, meaning the layer-direct scanout path
+  displayed decoded video for the first time before the crash hit. The path
+  itself is proven end-to-end; only the vendor timing division blocks.
+- The crash is probabilistic — single passing runs (omx-fhdw window test)
+  prove nothing. Any future validation needs repeated samples.
+- Next steps ordered: (1) disassemble libMStarSDK/libOMX around timing math
+  to find the division — grep for xFramerate usage or 1000000 constant
+  (0xf4240) in libOMX.MStar.so locally; (2) try OMX.MS extension configs
+  or timestamps as the timing source; (3) gdbserver live backtrace with
+  `set sysroot` preloaded libs for speed.
+
+- OPERATIONAL: a stuck DL1 layer scanout (frozen image after crashed test)
+  can NOT be cleared by switching HDMI inputs, nor by lhide once GOP is in
+  the bad state ("MApi_GOP_Init first" errors) — only a coldboot recovers.
+  Prevention is mandatory: every layer test must clear+flip+opacity-0
+  before ANY exit path, including crash handlers.
+
+### Interposition result (end of session)
+
+`__aeabi_idiv0`/`ldiv0` interposed in omxshim.so: **SIGFPE eliminated** — no
+new core dumps since, and the probe now exits cleanly through the watchdog
+path (OMX_STATS printed, clean teardown). BUT the decode now consistently
+wedges at frames=0 peak_pending=3 — zero output frames ever produced. Either
+(a) the div-by-zero return values corrupt vendor init logic downstream, or
+(b) the vendor decode genuinely stalls for another reason and the division
+was a symptom not the disease. Next session entry point: compare against
+stock-path decode in identical conditions, consider making idiv0 return a
+large number instead of 0 (a zero timing divisor often means "compute a
+rate" — returning 0 rate may wedge wait loops; huge value may not), or
+instrument which division fires by logging in the interposed helper.
+
+## 2026-12-27 (night) — 1080p60 layer-direct player WORKS end to end
+
+### Root causes found and fixed
+
+1. **The "wedge frames=0" was a SIGSEGV in disguise, not a decode stall.**
+   With DIV0 logging armed, a run fed 12 frames, produced its first output,
+   ran the lazy `ge_open`, entered `MsVdec_DetileYUV_Neon`, and died with
+   SIGSEGV inside `csc_rows` NEON stores. Core `core_dump.24658`: fault at
+   `vst1.8 [r5]!` writing the DirectFB layer surface.
+2. **DirectFB layer surfaces are only mapped while Lock()ed.** `lbench`
+   locks/writes/unlocks/flips every frame; `fhd_ge.c` kept the pointer
+   from a single init-time Lock and wrote through it forever -> the devmem
+   mapping was gone -> SIGSEGV. Earlier "probabilistic SIGFPE" runs were
+   the same class of bug surfacing through different timing; the div-by-0
+   itself was real but secondary.
+3. **libgcc div-by-zero semantics decoded** (libgcc_s.so.1 disassembly):
+   `__divsi3`/`__udivsi3`/`__aeabi_*divmod`/`__aeabi_ldivmod` preload a
+   saturation value into r0 (r0:r1 for 64-bit) and TAIL-BRANCH to
+   `__aeabi_idiv0`/`__aeabi_ldiv0` (weak aliases, one routine -> raise
+   SIGFPE). Tail call means `lr` inside the handler is the ORIGINAL
+   division call site. The old shim `return rv` therefore already
+   returned the saturation value; `omx_shim.c` now logs tag/value/lr for
+   the first 64 hits (`GE_IDIV0_RET`/`GE_LDIV0_RET` override the fallback,
+   `GE_DIV0_LOG=0` silences). No DIV0 fired in the successful run.
+4. **omxprobe.c stall forensics**: every ~250 ms without presented-frame
+   progress the loop now write()s `STALL fed= pres= peak= auq= eof= total=
+   infree= pace= have= err= ev= empty= fill=` (async-safe, no printf).
+
+### Validated result (video-only, `fhd-ge.sh bench-fhd60.mp4`)
+
+```
+OMX_STATS frames=1798 eos=1 peak_pending=12 elapsed_us=30287365
+GE frames=1798 geometry=1920,1920,1088,0,0
+cleanup wait loaded -> 0 / OMX_FreeHandle -> 0x0 / OMX_Deinit -> 0x0
+```
+
+All 1798 frames of the 30 s 1080p60 clip decoded, CSC-converted (NEON,
+3-band) and flipped on the DL1 layer surface at opacity 178 (~70%),
+~59.4 fps effective, clean OMX teardown. `max_gap_us=29562` once.
+Operator confirmed the picture on the TV.
+
+### Fix in `tools/pip/fhd_ge.c`
+
+Per-frame `Lock(DSLF_WRITE)` -> CSC -> `Unlock` -> render-thread `Flip`,
+same contract as `lbench`. Surface size/pitch validated at open
+(`surf_w>=1920`, `surf_h>=1080`, `pitch>=7680` else clean error).
+`ge_close` re-locks, memsets, unlocks, flips, then opacity 0 so the
+scanout never displays stale memory after exit.
+
+## 2026-XX fhd-av A/V sync — root causes found (audio speed + start offset)
+
+`tools/pip/fhd-av.sh` + `pcmplay` + `audio_alsa.c` + `fhd_ge.c`.
+
+### Audio "slow" was NOT a slow device
+
+- `hw_ptr` sampling in `/proc/asound/cards` during playback: mad_pcm
+  (`hw:0,1` = pcmC0D1p) consumes at ~48.3 kHz under BOTH gst/alsasink
+  and our pcmplay ioctl path. Period/buffer/sw_params variations made
+  no difference (pcmplay always ~11.1 s wall for 10 s PCM vs gst 9.94 s —
+  wall-time artifact of the 32-packet software queue + DSP drain).
+- REAL cause of slow/stuttering audio under video load: `audio_thread`
+  in `audio_alsa.c` ran at normal priority and was starved by the
+  SCHED_FIFO render threads -> constant XRUN/restart (hw_ptr jumping
+  backwards). Fix: `pthread_setschedparam(SCHED_FIFO, prio 50)` on the
+  audio thread. After fix hw_ptr is monotone ~48.5 kHz, state RUNNING.
+- ASRC/resample path in pcmplay was fully abandoned (user: no
+  distortion); `PCM_ASRC` defaults to 0.
+
+### Video vsync lock
+
+- `GE_RT=1` (now default, opt-out `GE_NORT`): render/bands/detile threads
+  at SCHED_FIFO prio 50 -> flipspan 29.97 s for 1798 frames = 59.937 fps,
+  gaps20=0. Without it ~6-8 missed vsyncs per 30 s clip.
+- Transparency: `SetOpacity` returns OK but scanout ignores global alpha;
+  per-pixel alpha in the CSC framebuffer works. `GEPIX_A` default 178
+  (~30% see-through), `GEOPA` default 255.
+
+### A/V start offset — two script bugs, both fixed
+
+1. `fhd-show.log` was never truncated: the OMX_FIRST poll loop saw the
+   PREVIOUS run's marker instantly -> gate released at script start,
+   audio ~0.5-2 s early. Fix: `: > fhd-show.log` at script top.
+2. The poll loop + `echo x >&3` ran BEFORE the omx-fhd decoder was even
+   launched: loop timed out at 15 s, gate released, THEN decoder
+   started -> audio ~0.76 s before OMX_FIRST. Fix: moved poll+echo
+   after `decoder=$!`. Now gate_read returns ~3 ms after OMX_FIRST.
+
+pcmplay gate: `PCM_GATE=<fifo>` blocks on read() until a byte arrives;
+fhd-av.sh holds the fifo `exec 3<>` (RDWR, non-blocking both ways) and
+writes `x` when OMX_FIRST appears. `PCM_START_DELAY_US` post-gate delay
+still available for fine tuning (currently 0).
+
+`fhd_ge.c` logs `flip0=` (first flipped frame, CLOCK_MONOTONIC) in the
+GE stats line for offset forensics.
