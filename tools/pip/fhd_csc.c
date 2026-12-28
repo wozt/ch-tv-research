@@ -1,10 +1,11 @@
 /* NEON BT.709 limited-range tiled-YUV to ARGB converter for the 1080p60
    DirectFB direct-write pipeline. Processes 16 pixels (one tile chunk) per
    iteration pair-of-rows, matching the verified tile geometry in fhd_ge.c. */
-#pragma GCC target("fpu=neon")
+
 #include <arm_neon.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 unsigned char g_csc_alpha = 255;
@@ -166,23 +167,17 @@ void detile_i420(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
 #define SCALE_MAX_C 2048
 static uint16_t sx0_tab[SCALE_MAX_D], sx1_tab[SCALE_MAX_D], sfx_tab[SCALE_MAX_D];
 static uint16_t scx0_tab[SCALE_MAX_C], scx1_tab[SCALE_MAX_C], scfx_tab[SCALE_MAX_C];
-/* Same taps expressed as byte offsets inside the 16x32 tiled layout:
-   luma px -> (px>>4)*512 + (px&15); chroma pair -> (idx>>3)*512 + (idx&7)*2.
-   Valid for sw <= 2048 (offsets stay < 64K). */
-static uint16_t tx0_tab[SCALE_MAX_D], tx1_tab[SCALE_MAX_D];
-static uint16_t tc0_tab[SCALE_MAX_C], tc1_tab[SCALE_MAX_C];
-/* Packed tap pairs: one 32-bit table load yields both src offsets. */
-static uint32_t ptx_tab[SCALE_MAX_D];
-static uint32_t ptc_tab[SCALE_MAX_C];
+/* Nearest-neighbor source indices for large-output geometry. */
+static uint16_t nnx_tab[SCALE_MAX_D], nncx_tab[SCALE_MAX_C];
+static int nn_ok;
 static unsigned prep_sw, prep_sh, prep_dw, prep_dh;
-static int prep_tiled_ok;
 
 void scale_prep(unsigned sw, unsigned sh, unsigned dw, unsigned dh)
 {
     if (prep_sw == sw && prep_sh == sh && prep_dw == dw && prep_dh == dh)
         return;
     prep_sw = sw; prep_sh = sh; prep_dw = dw; prep_dh = dh;
-    prep_tiled_ok = 0;
+    nn_ok = 0;
     if (dw > SCALE_MAX_D || dw / 2U > SCALE_MAX_C) return;
     const unsigned step_x = (sw << 16) / dw;
     unsigned pos = 0;
@@ -192,9 +187,6 @@ void scale_prep(unsigned sw, unsigned sh, unsigned dw, unsigned dh)
         sx0_tab[x] = (uint16_t)x0;
         sx1_tab[x] = (uint16_t)x1;
         sfx_tab[x] = (uint16_t)(pos & 0xFFFFU);
-        tx0_tab[x] = (uint16_t)(((x0 >> 4) << 9) + (x0 & 15U));
-        tx1_tab[x] = (uint16_t)(((x1 >> 4) << 9) + (x1 & 15U));
-        ptx_tab[x] = (uint32_t)tx0_tab[x] | ((uint32_t)tx1_tab[x] << 16);
         pos += step_x;
     }
     const unsigned cw = dw / 2U, scw = sw / 2U;
@@ -206,23 +198,40 @@ void scale_prep(unsigned sw, unsigned sh, unsigned dw, unsigned dh)
         scx0_tab[x] = (uint16_t)x0;
         scx1_tab[x] = (uint16_t)x1;
         scfx_tab[x] = (uint16_t)(cpos & 0xFFFFU);
-        tc0_tab[x] = (uint16_t)(((x0 >> 3) << 9) + (x0 & 7U) * 2U);
-        tc1_tab[x] = (uint16_t)(((x1 >> 3) << 9) + (x1 & 7U) * 2U);
-        ptc_tab[x] = (uint32_t)tc0_tab[x] | ((uint32_t)tc1_tab[x] << 16);
         cpos += cstep;
     }
-    prep_tiled_ok = sw <= 2048;
+    /* Nearest-neighbor is the default scaler at every output size: it
+       holds the panel's 59.94 Hz even at fullscreen on the Cortex-A5
+       and is visually acceptable per user validation. The bilinear
+       path (scale_rows_neon) stays reachable via GE_BILINEAR=1 for
+       quality comparisons. */
+    nn_ok = dw && dh && !getenv("GE_BILINEAR");
+    if (nn_ok) {
+        for (unsigned x = 0; x < dw; x++)
+            nnx_tab[x] = (uint16_t)(((uint64_t)x * sw) / dw);
+        for (unsigned x = 0; x < cw; x++)
+            nncx_tab[x] = (uint16_t)(((uint64_t)x * (sw / 2U)) / cw);
+    }
 }
+int scale_prep_nn_ok(void) { return nn_ok; }
 
-/* Scale detiled planes (sw x sh visible, uv interleaved sw bytes/row) into
-   box-sized planes (dw x dh) for destination rows [row0, row1). dy/duv are
-   the FULL box buffers; rows outside the range are left untouched so
-   parallel band workers can own disjoint slices. row0/row1 must be even.
-   scale_prep() must have been called for this geometry. */
-void scale_rows(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
-                uint8_t *dy, uint8_t *duv, unsigned dw, unsigned dh,
-                unsigned row0, unsigned row1)
+/* Bilinear scale on LINEAR (detiled) planes: the source rows are contiguous, so the two
+   horizontal taps of each output pixel are adjacent bytes: one u16 load
+   yields both luma taps, one u32 load both chroma UV pairs. Rows outside
+   [row0,row1) are left untouched for parallel band workers. Requires
+   scale_prep() for this geometry; the last ~16 outputs stay scalar
+   because paired loads are only valid while the second tap is the
+   adjacent byte (fails only at the last source pixel / row edge). */
+void scale_rows_neon(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
+                     uint8_t *dy, uint8_t *duv, unsigned dw, unsigned dh,
+                     unsigned row0, unsigned row1)
 {
+    const uint16_t *restrict sx0 = sx0_tab;
+    const uint16_t *restrict sx1 = sx1_tab;
+    const uint16_t *restrict sfx = sfx_tab;
+    const uint16_t *restrict scx0 = scx0_tab;
+    const uint16_t *restrict scx1 = scx1_tab;
+    const uint16_t *restrict scfx = scfx_tab;
     if (row1 > dh) row1 = dh;
     if (row0 >= row1) return;
     if (dw > SCALE_MAX_D || dw / 2U > SCALE_MAX_C ||
@@ -231,7 +240,8 @@ void scale_rows(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
     const unsigned step_y = (sh << 16) / dh;
     const unsigned step_cy = ((sh / 2U) << 16) / (dh / 2U);
     const unsigned cw = dw / 2U;
-    uint8_t t0[SCALE_MAX_D], t1[SCALE_MAX_D];
+    const unsigned xn = dw >= 24 ? (dw - 16) & ~7U : 0;
+    const unsigned cn = cw >= 24 ? (cw - 8) & ~7U : 0;
     for (unsigned y = row0; y < row1; y++) {
         unsigned pos_y = (unsigned)(((uint64_t)y * step_y));
         unsigned sy0 = pos_y >> 16;
@@ -239,25 +249,63 @@ void scale_rows(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
         unsigned sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
         const uint8_t *r0 = sy + (size_t)sy0 * sw;
         const uint8_t *r1 = sy + (size_t)sy1 * sw;
-        uint8_t *dr = dy + (size_t)y * dw;
+        /* dst rows are indexed relative to row0: callers may pass a small
+           per-band window holding only the rows they will consume next. */
+        uint8_t *dr = dy + (size_t)(y - row0) * dw;
         if (fy == 0 || sy0 == sy1) {
-            for (unsigned x = 0; x < dw; x++) {
-                unsigned x0 = sx0_tab[x], x1 = sx1_tab[x];
-                int f = sfx_tab[x];
-                int a = r0[x0];
-                dr[x] = (uint8_t)(a + (((int)r0[x1] - a) * f >> 16));
+            unsigned x = 0;
+            for (; x + 8 <= xn; x += 8) {
+                /* u16 paired loads: lo byte = x0 tap, hi byte = x1 tap.
+                   vmovn narrows both taps in one NEON op each. */
+                uint16_t w[8];
+                for (int i = 0; i < 8; i++)
+                    memcpy(&w[i], r0 + sx0[x + i], 2);
+                uint16x8_t vw = vld1q_u16(w);
+                uint16x8_t fv = vld1q_u16(sfx + x);
+                int16x8_t f16 = vreinterpretq_s16_u16(vshrq_n_u16(fv, 1));
+                int16x8_t va = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(vw)));
+                int16x8_t vb = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(vshrq_n_u16(vw, 8))));
+                int16x8_t h = vaddq_s16(va, vqdmulhq_s16(vsubq_s16(vb, va), f16));
+                vst1_u8(dr + x, vqmovun_s16(h));
+            }
+            for (; x < dw; x++) {
+                int f = sfx[x];
+                int a = r0[sx0[x]];
+                int b = sx1[x] == sx0[x] ? a : r0[sx1[x]];
+                dr[x] = (uint8_t)(a + (((b - a) * f) >> 16));
             }
         } else {
-            for (unsigned x = 0; x < dw; x++) {
-                unsigned x0 = sx0_tab[x], x1 = sx1_tab[x];
-                int f = sfx_tab[x];
-                int a0 = r0[x0], b0 = r0[x1];
-                int a1 = r1[x0], b1 = r1[x1];
-                t0[x] = (uint8_t)(a0 + (((b0 - a0) * f) >> 16));
-                t1[x] = (uint8_t)(a1 + (((b1 - a1) * f) >> 16));
+            unsigned x = 0;
+            for (; x + 8 <= xn; x += 8) {
+                uint16_t w0[8], w1[8];
+                for (int i = 0; i < 8; i++) {
+                    memcpy(&w0[i], r0 + sx0[x + i], 2);
+                    memcpy(&w1[i], r1 + sx0[x + i], 2);
+                }
+                uint16x8_t v0 = vld1q_u16(w0), v1 = vld1q_u16(w1);
+                uint16x8_t fv = vld1q_u16(sfx + x);
+                int16x8_t f16 = vreinterpretq_s16_u16(vshrq_n_u16(fv, 1));
+                int16x8_t va0 = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(v0)));
+                int16x8_t vb0 = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(vshrq_n_u16(v0, 8))));
+                int16x8_t va1 = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(v1)));
+                int16x8_t vb1 = vreinterpretq_s16_u16(vmovl_u8(vmovn_u16(vshrq_n_u16(v1, 8))));
+                int16x8_t h0 = vaddq_s16(va0, vqdmulhq_s16(vsubq_s16(vb0, va0), f16));
+                int16x8_t h1 = vaddq_s16(va1, vqdmulhq_s16(vsubq_s16(vb1, va1), f16));
+                int16x8_t fyv = vdupq_n_s16((int16_t)(fy >> 1));
+                int16x8_t out = vaddq_s16(h0, vqdmulhq_s16(vsubq_s16(h1, h0), fyv));
+                vst1_u8(dr + x, vqmovun_s16(out));
             }
-            for (unsigned x = 0; x < dw; x++)
-                dr[x] = (uint8_t)(t0[x] + (((int)t1[x] - t0[x]) * (int)fy >> 16));
+            uint8_t t0[SCALE_MAX_D], t1[SCALE_MAX_D];
+            unsigned xs = xn;
+            for (; xs < dw; xs++) {
+                int f = sfx[xs];
+                int a0 = r0[sx0[xs]], b0 = sx1[xs] == sx0[xs] ? a0 : r0[sx1[xs]];
+                int a1 = r1[sx0[xs]], b1 = sx1[xs] == sx0[xs] ? a1 : r1[sx1[xs]];
+                t0[xs] = (uint8_t)(a0 + (((b0 - a0) * f) >> 16));
+                t1[xs] = (uint8_t)(a1 + (((b1 - a1) * f) >> 16));
+            }
+            for (xs = xn; xs < dw; xs++)
+                dr[xs] = (uint8_t)(t0[xs] + (((int)t1[xs] - (int)t0[xs]) * (int)fy >> 16));
         }
         /* chroma: one output row per 2 luma rows */
         if (!(y & 1U)) {
@@ -268,154 +316,22 @@ void scale_rows(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
             unsigned cy1 = cy0 + 1 < sh / 2U ? cy0 + 1 : cy0;
             const uint8_t *c0 = suv + (size_t)cy0 * sw;
             const uint8_t *c1 = suv + (size_t)cy1 * sw;
-            uint8_t *dc = duv + (size_t)cy * dw;
-            int vert = cy0 != cy1;
-            for (unsigned x = 0; x < cw; x++) {
-                unsigned x0 = scx0_tab[x] * 2U, x1 = scx1_tab[x] * 2U;
-                int f = scfx_tab[x];
-                const uint8_t *p0 = c0 + x0, *p1 = c0 + x1;
-                const uint8_t *q0 = c1 + x0, *q1 = c1 + x1;
-                for (unsigned k = 0; k < 2; k++) {
-                    int va = p0[k] + (((int)p1[k] - p0[k]) * f >> 16);
-                    if (vert) {
-                        int vb = q0[k] + (((int)q1[k] - q0[k]) * f >> 16);
-                        va += (((vb - va) * (int)fcy) >> 16);
-                    }
-                    dc[x * 2 + k] = (uint8_t)va;
-                }
-            }
-        }
-    }
-}
-
-/* Same bilinear scale as scale_rows() but reading the source DIRECTLY in
-   the 16x32 tiled layout: no detile pass, no intermediate planes. Row
-   bases are computed per output row; per-pixel taps use the precomputed
-   tiled byte offsets. Requires prep_tiled_ok (sw <= 2048). */
-static inline const uint8_t *tile_row(const uint8_t *plane, unsigned pitch,
-                                      unsigned p)
-{
-    return plane + (size_t)(p / 32U) * pitch * 32U + (size_t)(p % 32U) * 16U;
-}
-
-/* Gather 8 luma taps for dst pixels [x, x+8): two src rows, two x taps.
-   ptx packs both tile offsets in one u32. */
-static inline void gather8(const uint8_t *r, const uint32_t *t,
-                           uint8_t *o0, uint8_t *o1)
-{
-    for (int i = 0; i < 8; i++) {
-        uint32_t p = t[i];
-        o0[i] = r[p & 0xFFFFU];
-        o1[i] = r[p >> 16];
-    }
-}
-
-void scale_rows_tiled(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
-                      unsigned sw, unsigned sh,
-                      uint8_t *restrict dy, uint8_t *restrict duv,
-                      unsigned dw, unsigned dh,
-                      unsigned row0, unsigned row1)
-{
-    const uint32_t *restrict ptx = ptx_tab;
-    const uint32_t *restrict ptc = ptc_tab;
-    const uint16_t *restrict sfx = sfx_tab;
-    const uint16_t *restrict scfx = scfx_tab;
-    if (row1 > dh) row1 = dh;
-    if (row0 >= row1) return;
-    if (!prep_tiled_ok ||
-        prep_sw != sw || prep_sh != sh || prep_dw != dw || prep_dh != dh)
-        return;
-    const unsigned step_y = (sh << 16) / dh;
-    const unsigned step_cy = ((sh / 2U) << 16) / (dh / 2U);
-    const unsigned cw = dw / 2U;
-    uint8_t t0[SCALE_MAX_D], t1[SCALE_MAX_D];
-    for (unsigned y = row0; y < row1; y++) {
-        unsigned pos_y = (unsigned)(((uint64_t)y * step_y));
-        unsigned sy0 = pos_y >> 16;
-        unsigned fy = pos_y & 0xFFFFU;
-        unsigned sy1 = sy0 + 1 < sh ? sy0 + 1 : sy0;
-        const uint8_t *r0 = tile_row(yl, pitch, sy0);
-        const uint8_t *r1 = tile_row(yl, pitch, sy1);
-        uint8_t *dr = dy + (size_t)y * dw;
-        if (fy == 0 || sy0 == sy1) {
-            unsigned x = 0;
-            for (; x + 8 <= dw; x += 8) {
-                uint8_t a[8], b[8];
-                gather8(r0, ptx + x, a, b);
-                uint16x8_t fv = vld1q_u16(sfx + x);
-                int16x8_t f16 = vreinterpretq_s16_u16(vshrq_n_u16(fv, 1));
-                int16x8_t va = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a)));
-                int16x8_t vb = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(b)));
-                int16x8_t h = vaddq_s16(va, vqdmulhq_s16(vsubq_s16(vb, va), f16));
-                vst1_u8(dr + x, vqmovun_s16(h));
-            }
-            for (; x < dw; x++) {
-                int f = sfx[x];
-                int a = r0[tx0_tab[x]];
-                dr[x] = (uint8_t)(a + (((int)r0[tx1_tab[x]] - a) * f >> 16));
-            }
-        } else {
-            unsigned x = 0;
-            int16x8_t fyv = vdupq_n_s16((int16_t)(fy >> 1));
-            for (; x + 8 <= dw; x += 8) {
-                /* One packed-table load per pixel feeds both src rows. */
-                uint8_t a0[8], b0[8], a1[8], b1[8];
-                for (int i = 0; i < 8; i++) {
-                    uint32_t p = ptx[x + i];
-                    unsigned o0 = p & 0xFFFFU, o1 = p >> 16;
-                    a0[i] = r0[o0]; b0[i] = r0[o1];
-                    a1[i] = r1[o0]; b1[i] = r1[o1];
-                }
-                uint16x8_t fv = vld1q_u16(sfx + x);
-                int16x8_t f16 = vreinterpretq_s16_u16(vshrq_n_u16(fv, 1));
-                int16x8_t va0 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a0)));
-                int16x8_t vb0 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(b0)));
-                int16x8_t va1 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a1)));
-                int16x8_t vb1 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(b1)));
-                int16x8_t h0 = vaddq_s16(va0, vqdmulhq_s16(vsubq_s16(vb0, va0), f16));
-                int16x8_t h1 = vaddq_s16(va1, vqdmulhq_s16(vsubq_s16(vb1, va1), f16));
-                int16x8_t out = vaddq_s16(h0, vqdmulhq_s16(vsubq_s16(h1, h0), fyv));
-                vst1_u8(dr + x, vqmovun_s16(out));
-            }
-            unsigned tail = dw & ~7U;
-            for (; x < dw; x++) {
-                int f = sfx[x];
-                int a0 = r0[tx0_tab[x]], b0 = r0[tx1_tab[x]];
-                int a1 = r1[tx0_tab[x]], b1 = r1[tx1_tab[x]];
-                t0[x] = (uint8_t)(a0 + (((b0 - a0) * f) >> 16));
-                t1[x] = (uint8_t)(a1 + (((b1 - a1) * f) >> 16));
-            }
-            for (x = tail; x < dw; x++)
-                dr[x] = (uint8_t)(t0[x] + (((int)t1[x] - t0[x]) * (int)fy >> 16));
-        }
-        /* chroma: one output row per 2 luma rows */
-        if (!(y & 1U)) {
-            unsigned cy = y / 2U;
-            unsigned pos_cy = (unsigned)(((uint64_t)cy * step_cy));
-            unsigned cy0 = pos_cy >> 16;
-            unsigned fcy = pos_cy & 0xFFFFU;
-            unsigned cy1 = cy0 + 1 < sh / 2U ? cy0 + 1 : cy0;
-            const uint8_t *c0 = tile_row(uvl, pitch, cy0);
-            const uint8_t *c1 = tile_row(uvl, pitch, cy1);
-            uint8_t *dc = duv + (size_t)cy * dw;
-            /* Vertical chroma interp only matters when fcy != 0; when
-               cy0 == cy1 the second row equals the first anyway. */
+            uint8_t *dc = duv + (size_t)(cy - row0 / 2U) * dw;
             int vert = fcy != 0;
             const uint16x8_t maskff = vdupq_n_u16(0xFF);
             const int16x8_t fcyv = vdupq_n_s16((int16_t)(fcy >> 1));
             unsigned x = 0;
-            for (; x + 8 <= cw; x += 8) {
-                /* Each u16 gather yields one UV pair (U=low, V=high). */
+            for (; x + 8 <= cn; x += 8) {
                 uint16_t g00[8], g01[8], g10[8], g11[8];
                 for (int i = 0; i < 8; i++) {
-                    uint32_t p = ptc[x + i];
-                    unsigned o0 = p & 0xFFFFU, o1 = p >> 16;
-                    memcpy(&g00[i], c0 + o0, 2);
-                    memcpy(&g01[i], c0 + o1, 2);
-                    if (vert) {
-                        memcpy(&g10[i], c1 + o0, 2);
-                        memcpy(&g11[i], c1 + o1, 2);
-                    }
+                    unsigned o = (unsigned)scx0[x + i] * 2U;
+                    uint32_t w0, w1;
+                    memcpy(&w0, c0 + o, 4);
+                    memcpy(&w1, c1 + o, 4);
+                    g00[i] = (uint16_t)w0;
+                    g01[i] = (uint16_t)(w0 >> 16);
+                    g10[i] = (uint16_t)w1;
+                    g11[i] = (uint16_t)(w1 >> 16);
                 }
                 int16x8_t f16 = vreinterpretq_s16_u16(
                     vshrq_n_u16(vld1q_u16(scfx + x), 1));
@@ -435,7 +351,6 @@ void scale_rows_tiled(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
             } while (0)
                 int16x8_t ou, ov;
                 CHROMA_COMP(g00, g01, g10, g11, ou);
-                /* V component: same gathers, high byte */
 #undef CHROMA_COMP
 #define CHROMA_COMPV(gA, gB, gC, gD, OUT) do { \
                 uint16x8_t wA = vld1q_u16(gA), wB = vld1q_u16(gB); \
@@ -460,8 +375,9 @@ void scale_rows_tiled(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
             }
             for (; x < cw; x++) {
                 int f = scfx[x];
-                const uint8_t *p0 = c0 + tc0_tab[x], *p1 = c0 + tc1_tab[x];
-                const uint8_t *q0 = c1 + tc0_tab[x], *q1 = c1 + tc1_tab[x];
+                unsigned o0 = (unsigned)scx0[x] * 2U, o1 = (unsigned)scx1[x] * 2U;
+                const uint8_t *p0 = c0 + o0, *p1 = c0 + o1;
+                const uint8_t *q0 = c1 + o0, *q1 = c1 + o1;
                 for (unsigned k = 0; k < 2; k++) {
                     int va = p0[k] + (((int)p1[k] - p0[k]) * f >> 16);
                     if (vert) {
@@ -509,5 +425,55 @@ void csc_rows_lin(uint8_t *dst0, uint8_t *dst1,
                 if (b1 < 0) b1 = 0; if (b1 > 255) b1 = 255;
                 d1[0] = (uint8_t)b1; d1[1] = (uint8_t)g1; d1[2] = (uint8_t)r1; d1[3] = g_csc_alpha;
             }
+    }
+}
+
+/* Nearest-neighbor scale for near-identity geometry (scale_prep_nn_ok):
+   one source row per output row, one source tap per output pixel — half
+   the gathers of the bilinear path and half the source rows read.
+   Same dst-relative-to-row0 window convention as scale_rows_neon. */
+void scale_rows_nn(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
+                   uint8_t *dy, uint8_t *duv, unsigned dw, unsigned dh,
+                   unsigned row0, unsigned row1)
+{
+    const uint16_t *restrict nnx = nnx_tab;
+    const uint16_t *restrict nncx = nncx_tab;
+    if (row1 > dh) row1 = dh;
+    if (row0 >= row1 || !nn_ok) return;
+    if (dw > SCALE_MAX_D || dw / 2U > SCALE_MAX_C ||
+        prep_sw != sw || prep_sh != sh || prep_dw != dw || prep_dh != dh)
+        return;
+    const unsigned cw = dw / 2U;
+    for (unsigned y = row0; y < row1; y++) {
+        unsigned syy = (unsigned)(((uint64_t)y * sh) / dh);
+        if (syy >= sh) syy = sh - 1U;
+        const uint8_t *r0 = sy + (size_t)syy * sw;
+        uint8_t *dr = dy + (size_t)(y - row0) * dw;
+        unsigned x = 0;
+        for (; x + 16 <= dw; x += 16) {
+            uint8_t a[16];
+            for (int i = 0; i < 16; i++) a[i] = r0[nnx[x + i]];
+            vst1q_u8(dr + x, vld1q_u8(a));
+        }
+        for (; x < dw; x++) dr[x] = r0[nnx[x]];
+        if (!(y & 1U)) {
+            unsigned cy = y / 2U;
+            unsigned cys = (unsigned)(((uint64_t)cy * (sh / 2U)) / (dh / 2U));
+            if (cys >= sh / 2U) cys = sh / 2U - 1U;
+            const uint8_t *c0 = suv + (size_t)cys * sw;
+            uint8_t *dc = duv + (size_t)(cy - row0 / 2U) * dw;
+            uint16_t *d16 = (uint16_t *)dc;
+            x = 0;
+            for (; x + 8 <= cw; x += 8) {
+                uint16_t c[8];
+                for (int i = 0; i < 8; i++)
+                    memcpy(&c[i], c0 + (size_t)nncx[x + i] * 2U, 2);
+                /* 128-bit load/store: the 64-bit vld1_u16/vst1_u16 pair is
+                   miscompiled by this GCC (writes only half the pairs). */
+                vst1q_u16(d16 + x, vld1q_u16(c));
+            }
+            for (; x < cw; x++)
+                memcpy(dc + (size_t)x * 2U, c0 + (size_t)nncx[x] * 2U, 2);
+        }
     }
 }

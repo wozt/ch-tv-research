@@ -1,5 +1,32 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 28 (night) — NN is now THE scaler, everywhere, by default.**
+> User validated nearest-neighbor visually at all sizes; the bilinear
+> path (`scale_rows_neon`) is only reachable via `GE_BILINEAR=1`.
+> `fhd_ge.c` slimmed 1363 -> 720 lines: async ring, deep/priv
+> pipeline, hw-stretch staging, copy-thread pool, split-flip thread
+> and verify mode all deleted; single band pipeline remains
+> (detile slice -> scale NN/bilinear -> CSC -> surface). `fhd_csc.c`
+> lost the scalar scaler, tiled scaler and all debug envs
+> (GE_NODETILE/GE_NOWIN/GE_SCALAR/GE_SEQ/GE_NONN/GE_NN/GE_LATEFILL).
+> 14-geometry sweep on Blackpink 1080p60 (1000 frames each):
+> 60.02-60.07 fps EVERYWHERE incl. fullscreen 1920x1080 (60.05),
+> portrait 500x800, strips 1720x60/300x700, 4:3 800x600.
+> `gcov_compat.c` deleted (PGO abandoned: no soft-float libgcov).
+> Logging stripped to the minimum: /tmp/fp-omx.log gets exactly two
+> lines per run (OMX_STATS + GE flipspan); crumb/GE_DEBUG/GE_DUMP,
+> per-band timing and FP_DEBUG log files all removed.
+
+> **Dec 28 (late) — near-fullscreen 1919x1079 at 60 fps.** NN fast path
+> (`scale_rows_nn`, <2% geometry delta) + two bug fixes: GCC 14
+> miscompiled a 64-bit `vld1_u16`/`vst1_u16` pair on a local array
+> (half the chroma pairs never written -> green bands; fixed with
+> `vld1q_u16`/`vst1q_u16`), and a memory-visibility race on uncached
+> scanout writes (single `__sync_synchronize()` after band join).
+> Build now defaults to `-flto -ffunction-sections -fdata-sections
+> -funroll-loops` + `-Wl,--gc-sections -Wl,-O1` (+3% on the
+> compute-bound bilinear path). See findings.md 2026-12-28 (suite).
+
 > **Dec 28 — Unified FHD player `fhd-play.sh`: any H.264 MP4, box or
 > fullscreen, per-pixel transparency, auto fps.** New general-geometry
 > render path in `fhd_ge.c`/`fhd_csc.c` (detile -> bilinear scale -> NEON

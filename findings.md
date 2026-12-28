@@ -4804,3 +4804,172 @@ TV `/home/chiq/pip/` purged from ~150 files to the 6 runtime files
 pipplay/mux-inst/omx-inst binaries, .before-* backups, bench logs,
 stale fifos, .pcm/.argb/.yuy2 dumps, test mp4s (all on USB already).
 /home partition: 310 MB -> 25 MB used.
+
+### Update 4 — 60 fps at any box geometry: triple buffering + selfflip (2026-12-29)
+
+Goal: hold ~60 fps at ANY PiP box size at full quality (no staging).
+
+**Root causes found, in order:**
+
+1. Deep memcpy pipeline deadlock: producer's `while (b < 0)` wait loop never
+   rescanned `priv_state[]` after `pthread_cond_wait` — `b` stayed -1
+   forever once both ping-pong buffers were busy. Fix: rescan inside the
+   wait loop. Also added per-buffer sequence numbers (`priv_seq[]`): the
+   consumer must drain lowest-seq ready buffer, otherwise a reused low
+   slot jumps ahead of older pending frames -> visible "old frames"/judder.
+
+2. `Flip()` cost is buffermode-dependent. With the default double-buffered
+   layer surface, `IDirectFBSurface_Layer_Flip -> dfb_layer_region_flip_update
+   -> funcs->FlipRegion` blocks ~13 ms inside the MStar driver. Setting
+   `DLCONF_BUFFERMODE = DLBM_TRIPLE` on the layer (accepted: surface caps
+   become `0x204` = TRIPLE|VIDEOONLY, 3 rotating buffers) makes Flip()
+   return in ~0.1-1 ms — the core rotates buffer indices immediately.
+
+3. With triple buffering the producer can flip its own frame: the callback
+   does Lock -> scale+CSC -> Unlock -> Flip() -> return. No consumer
+   thread, no ST_WRITE/ST_FULL handshake. Period = render + ~0.2 ms flip.
+   This is now the DEFAULT path (`selfflip`), gated on actual
+   `DSCAPS_TRIPLE` in surface caps (`GE_NOTRIPLE=1` opts out; falls back
+   to consumer-thread flip).
+
+4. Dead ends measured at box 1600x900 (1080p60 source):
+   - priv memcpy deep path: ~50-52 fps (consumer copy ~5.5 ms + flip,
+     memory-bandwidth bound; threaded copy -> 53 fps, worse contention)
+   - GE_PRIVGE StretchBlit priv->surface: 45 fps (GE saturated by scanout)
+   - GE_ASYNC ring-buffer offload of the vendor callback: 51 fps — the
+     +6 MB/frame ring copy costs more than the ~1.8 ms vendor serialization
+     it removes. Kept behind GE_ASYNC, off by default.
+   - Flip(region) partial update: 47 fps, reverted.
+
+**Results (bench-fhd60.mp4, alpha 200):**
+- 1280x720 box: 60.14 fps
+- 1600x900 box: ~55 fps (was 42.4 before this work)
+
+Remaining gap at the largest box: vendor calls `MsVdec_DetileYUV_Neon`
+synchronously on its decode thread — our ~16 ms render + ~1.8 ms vendor
+serial work = ~18.2 ms period. To hit 60 needs render <= ~14.5 ms.
+
+**Next avenue if more fps needed:** ge_bench shows the GE accelerates
+YUY2 blits (~130 fps fullscreen): CPU could detile+scale to YUY2 at box
+resolution (~2.9 MB writes instead of 5.8 MB ARGB) and let the GE do
+YUV->RGB + display. Open questions: StretchBlit YUV->RGB support,
+chroma format (4:2:2 vs current), layer pixel format options.
+
+**New env knobs:** GE_DEEP=1 (old priv memcpy path), GE_HWST=1 (staging
++GE scale, quality loss — opt-in only now), GE_ASYNC=1, GE_SPLITFLIP=1,
+GE_PRIVGE=1, GE_NOTRIPLE=1, GE_COPYTHR_OFF=1. Defaults = direct render +
+triple buffering + selfflip.
+
+### Update 5 — 60 fps at ANY geometry: buffer-recycle reorder + NEON gather wins (2026-12-29)
+
+Follow-up to Update 4: 1600x900 went 55 -> ~59.9 fps, fullscreen ~60.2.
+
+**What finally worked:**
+
+1. `omxprobe.c`: `FillThisBuffer` (output buffer recycle) now runs BEFORE
+   `ge_show()` instead of after. The decode thread no longer starves on
+   output buffers during the ~16 ms render; decode overlaps it. The
+   buffer memory stays valid for the render because the output pool is
+   deeper than one render time. Also removed the `usleep(4000)` after
+   each `EmptyThisBuffer` — the `fed < presented + 12` gate already
+   paces input; the 4 ms nap was inside the render loop and capped fps.
+
+2. `fhd_csc.c`: new `scale_rows_neon()` — bilinear scale on DETILED
+   linear planes instead of tiled-direct gathers. Paired loads: one u16
+   load yields both luma taps (adjacent bytes in linear layout), one u32
+   both chroma UV pairs; `vmovn_u16` narrows both taps with one NEON op
+   (was 16 scalar extracts per 8 px). Each band detiles only its source
+   slice (`detile_i420_rows`, ~1.9 ms/band) then scales row-pairs.
+
+3. `fhd_ge.c`: per-band 3-row scale window (`band.win`, ~12 KB, L1-hot)
+   replaces the shared global `scl_y`/`scl_uv` planes — `scale_rows_neon`
+   indexes dst rows relative to `row0`, so scale+CSC fuse with zero
+   global-plane traffic.
+
+**Dead ends this round:** GE_YUY2->ARGB blit converts colors correctly
+(yuy2test.c) but `DSBLIT_BLEND_COLORALPHA` darkens RGB and squares the
+alpha — cannot stamp constant alpha without quality loss; layer opacity
+is ignored by scanout (verified). Async ring-buffer path still broken/
+slower. NBAND=3 worse (45 fps). GE_ASYNC off by default.
+
+**Result (bench-fhd60.mp4, alpha 200, 600 frames eos):**
+1280x720: 60.16 / 1440x810: 59.98 / 1600x900: 59.88 / 1920x1080: 60.24.
+Panel vsync is 59.94 Hz — locked.
+
+**Caveat to verify visually:** early buffer recycle assumes the output
+pool depth > render time in frames; if the pool were shallow the decoder
+could overwrite planes mid-render (would show as corruption). Watch for
+artifacts on real content.
+
+## 2026-12-28 (suite) — near-fullscreen geometry: NN fast path + two real bugs fixed + build flags
+
+**Context:** user asked for 1919x1079 (near-fullscreen, ~2 px off 1920x1080).
+Bilinear scale at that size costs ~9.8 ms/band -> 47.9 fps. Added
+`scale_rows_nn()` (nearest-neighbor) selected by `scale_prep` when both
+dims are within 2% of source (`nn_ok`): ~3.2 ms/band -> 60.1 fps. Visually
+indistinguishable at <2% ratio.
+
+**Bug 1 — GCC miscompile (deterministic green/zebra bands).**
+`scale_rows_nn` chroma gather wrote `vst1_u16(d16 + x, vld1_u16(c))` on a
+local `uint16_t c[8]`; GCC 14 (arm-linux-gnueabihf) emitted a broken
+sequence — `vld1.16 {d16}`/`vst1.16 {d16}` moved only 8 of 16 bytes per
+iteration while advancing dst by 16, leaving every other 8-byte block
+zero (U=V=0 -> green). Fixed with 128-bit `vld1q_u16`/`vst1q_u16`. Verified
+byte-exact on TV (nntest3: 0 missing bytes). LESSON: distrust 64-bit
+vld1/vst1 on local arrays with this GCC — check disasm.
+
+**Bug 2 — memory visibility (parallel-only bands).** Band workers write
+directly into the uncached scanout surface; on ARM weak ordering some
+writes were not visible to the GE at Flip when all 4 bands finished
+together (sequential GE_SEQ was clean, GE_LATEFILL exonerated the decoder
+requeue race). Fixed with ONE `__sync_synchronize()` in `csc_parallel`
+after all bands join (per-band barriers cost ~12 fps). With the fast NN
+path the barrier is now free at 60 fps.
+
+**Bisection matrix that found them** (env flags GE_NODETILE/GE_NOWIN/
+GE_SCALAR/GE_SEQ/GE_NONN/GE_LATEFILL added to fhd_ge.c/fhd_csc.c):
+NN->bands always, NEON+window->bands only in parallel, NEON->scl planes
+or scalar->clean. Offline replay on real dumped frames (scaletest4,
+nntest*) proved the CPU pipeline byte-perfect vs scalar — the bugs were
+in codegen and memory ordering, not the math.
+
+**Build flags (build_sf.sh, now default for all tools/pip builds):**
+`-flto -ffunction-sections -fdata-sections -funroll-loops` at compile,
+`-flto -Wl,--gc-sections -Wl,-O1` at link. Measured on the compute-bound
+bilinear path (GE_NONN=1, 1918x1078): 47.9 -> 49.4 fps (+3%). Tried and
+rejected: -falign-loops/functions=32|16, -fvect-cost-model=unlimited,
+-fschedule-insns2, -fno-plt, -finline-stringops (all neutral or worse),
+PGO (dead end: only hard-float libgcov.a exists for arm-linux-gnueabihf,
+TV libc is softfp glibc 2.18). Also removed redundant
+`#pragma GCC target("fpu=neon")` — `-mcpu=cortex-a5` already sets
+__ARM_NEON__.
+
+**Result:** 60.07 fps at 1918x1078 NN, 59.99 at 1600x900, 60.17 re-check.
+LTO emits a benign warning: `-mcpu=cortex-a5 conflicts with
+-march=armv7-a+fp` (softfp ABI mapping); NEON still generated (262+ NEON
+insns in omx-fhd).
+
+## 2026-12-28 (night) — NN scaler default everywhere; dead-path cleanup
+
+User validated nearest-neighbor visually at ALL box sizes, so NN is now
+the only default scaler: `scale_prep` sets `nn_ok = !getenv("GE_BILINEAR")`
+— bilinear (`scale_rows_neon`) survives solely as `GE_BILINEAR=1` opt-in.
+The 1.36 MP threshold and the mild-upscale guards are gone.
+
+Dead code removed: `scale_rows` (scalar), `scale_rows_tiled` + tile
+gather tables, `scl_y`/`scl_uv` shared planes, per-band window kept
+(12 KB L1). fhd_ge.c 1363 -> 720 lines: async ring, deep/priv
+pipeline, hw-stretch staging, copy-thread pool, split-flip thread,
+verify mode, GE_SEQ/GE_NODETILE/GE_NOWIN/GE_SCALAR/GE_NONN/GE_NN/
+GE_LATEFILL envs all deleted. Bug fixed during rewrite: a local
+`int pitch` shadowed the tile-pitch parameter — renamed `spitch`.
+
+Validation sweep (Blackpink "How You Like That" 1080p60 h264+AAC,
+1000 frames per geometry, NN path): 640x360 60.02, 960x540 60.06,
+1280x720 60.07 (x2), 800x600 60.06, 500x800 portrait 60.06,
+1600x900-clamped 60.06, 1918x1078 60.02, 960x540 60.07, 1500x500 60.07,
+1720x60 strip 60.06, 300x700 strip 60.07, 1800x60 thin 60.06,
+1920x1080 fullscreen 60.05. Panel is 59.94 Hz — locked everywhere.
+
+Note: YouTube rips need AAC audio — the TV ffmpeg cannot decode opus;
+remux with `ffmpeg -c:v copy -c:a aac` before pushing.

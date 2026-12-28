@@ -1,5 +1,12 @@
 # CHiQ U43H7L — Mods & access methods that worked
 
+Dec. 28: `/home/chiq/pip/omx-fhd` rebuilt from `tools/pip` (LTO build,
+NN-only scaler by default — bilinear via `GE_BILINEAR=1`, dead paths
+removed) — `fhd-play.sh` plays any H.264 MP4 in a positioned box or
+fullscreen at up to 60 fps at every geometry (14-box sweep on
+1080p60 source: 60.02-60.07 fps everywhere incl. fullscreen).
+`/home/chiq/pip/bp-hylt-1080p60-aac.mp4` = Blackpink 1080p60 test clip.
+
 Dec. 27: `omx-inst`, `mux-inst`, `pipplay-fast` and `pip-video.sh` in `/home/chiq/pip`
 updated for libc allocation, video EOF and input-rate pacing. Previous
 versions have the `.before-libc` suffix. `pip-test-native60.mp4` is the

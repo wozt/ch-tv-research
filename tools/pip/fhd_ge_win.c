@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#pragma GCC target("fpu=neon")
+
 #include <arm_neon.h>
 
 #include "pip.h"

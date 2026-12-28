@@ -699,7 +699,8 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             fed++;
             if (fed == 1) last_progress_us = monotonic_us();
             if (fed > presented + peak_pending) peak_pending = fed - presented;
-            usleep(4000);
+            /* No sleep here: the fed<presented+12 gate already paces input,
+               and a 4 ms nap inside the render loop directly caps fps. */
             ib = NULL;
         }
 
@@ -715,6 +716,19 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             }
             unsigned char *base = ob->pBuffer + ob->nOffset;
             size_t len = ob->nFilledLen;
+            /* Recycle the output buffer BEFORE the ~16 ms GE render: the
+               decoder must not starve on output buffers while we render.
+               The pool is deeper than one render time, so this buffer is
+               only rewritten several frames later — the planes stay valid
+               for ge_show(). */
+            int ob_eos = (ob->nFlags & OMX_BUFFERFLAG_EOS) != 0;
+            if (!ob_eos) {
+                ob->nOffset = 0;
+                ob->nFilledLen = 0;
+                ob->nFlags = 0;
+                err = c->FillThisBuffer(g.comp, ob);
+                if (err != OMX_ErrorNone) printf("requeue fill -> 0x%x\n", (unsigned)err);
+            }
 #ifdef PIP_FHD_GE
             if (len && ge_show(base)) {
                 fprintf(stderr, "GE frame failed\n");
@@ -759,13 +773,7 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
                 if (elapsed > max_write) max_write = elapsed;
             }
             if (len) { presented++; last_progress_us = monotonic_us(); }
-            if (!(ob->nFlags & OMX_BUFFERFLAG_EOS)) {
-                ob->nOffset = 0;
-                ob->nFilledLen = 0;
-                ob->nFlags = 0;
-                err = c->FillThisBuffer(g.comp, ob);
-                if (err != OMX_ErrorNone) printf("requeue fill -> 0x%x\n", (unsigned)err);
-            } else {
+            if (ob_eos) {
                 output_eos = 1;
                 done = 1;
             }
@@ -799,8 +807,18 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         }
         loop_ticks++;
         usleep(4000);
+        static unsigned long long stall_us = (unsigned long long)-1;
+        if (stall_us == (unsigned long long)-1) {
+            const char *sv = getenv("OMX_STALL_MS");
+            stall_us = 1500000ULL;
+            if (sv) {
+                unsigned long long v = 0;
+                while (*sv >= '0' && *sv <= '9') v = v * 10 + (unsigned)(*sv++ - '0');
+                if (v) stall_us = v * 1000ULL;
+            }
+        }
         if (!output_eos && fed > 0 && presented < fed && last_progress_us &&
-            monotonic_us() - last_progress_us > 1500000ULL) {
+            monotonic_us() - last_progress_us > stall_us) {
             fprintf(stderr, "decode stall: frame stuck, exiting through OMX teardown\n");
             done = 1;
         }
@@ -902,7 +920,7 @@ int main(int argc, char **argv) {
         /* GE mode accepts any coded geometry; fhd_ge.c validates per-frame
            (native 1920x1088 fullscreen fast path, or detile/scale general). */
         if (mode != 2 || !width || !height || probe_flags ||
-            ge_open(getenv("PIP_GE_VERIFY") != NULL)) {
+            ge_open(0)) {
             g.OMX_Deinit();
             return 64;
         }

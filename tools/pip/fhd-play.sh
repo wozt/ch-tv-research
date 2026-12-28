@@ -22,16 +22,12 @@ export PATH=$PIPDIR:/usr/bin:/bin:/sbin:/usr/sbin
 export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
 PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:$PIPDIR/omxshim.so
 
-# No log files: decoder stderr is consumed live through a fifo by the
-# stats filter below (gate release + one-line summary). FP_DEBUG=1 tees
-# everything to /tmp/fp-*.log for troubleshooting; otherwise all process
-# output is discarded.
-if [ -n "${FP_DEBUG:-}" ]; then
-    OMXLOG=/tmp/fp-omx.log; AUDIOLOG=/tmp/fp-audio.log; DEMUXLOG=/tmp/fp-demux.log
-    : > "$OMXLOG"; : > "$AUDIOLOG"; : > "$DEMUXLOG"
-else
-    OMXLOG=; AUDIOLOG=/dev/null; DEMUXLOG=/dev/null
-fi
+# Minimal logging: /tmp/fp-omx.log gets exactly two lines per run
+# (OMX_STATS + GE flipspan) via the stats filter below; all other
+# process output is discarded.
+OMXLOG=/tmp/fp-omx.log
+AUDIOLOG=/dev/null; DEMUXLOG=/dev/null
+: > "$OMXLOG"
 
 decoder=0; audioplay=0; vprod=0; aprod=0; scons=0
 VFIFO=; AFIFO=; GFIFO=; SFIFO=
@@ -48,6 +44,12 @@ fpstop() {
 
 cleanup() {
     fpstop
+    # The layer scanout keeps the last flipped frame after omx-fhd dies:
+    # always clear+hide the layer or the TV shows a frozen image.
+    if [ -x "$PIPDIR/lhide" ]; then
+        LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS \
+            "$PIPDIR/lhide" >/dev/null 2>&1
+    fi
     rm -f "$VFIFO" "$AFIFO" "$GFIFO" "$SFIFO" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
@@ -170,11 +172,10 @@ export GE_RT="${GE_RT:-1}"
 (
     first=0; flip=""; stats=""
     while IFS= read -r line; do
-        [ -n "$OMXLOG" ] && echo "$line" >>"$OMXLOG"
         case "$line" in
             OMX_FIRST*) [ "$first" = 0 ] && { first=1; echo x >&3; } ;;
-            "GE flipspan"*) flip="$line" ;;
-            OMX_STATS*) stats="$line" ;;
+            "GE flipspan"*) flip="$line"; echo "$line" >>"$OMXLOG" ;;
+            OMX_STATS*) stats="$line"; echo "$line" >>"$OMXLOG" ;;
             GE\ general*|GE\ caps*|GE\ pack*|GE\ frames*) ;;
             \[*|iniparser:*|\(\*\)*|STALL*) ;;
             *) echo "$line" >&2 ;;

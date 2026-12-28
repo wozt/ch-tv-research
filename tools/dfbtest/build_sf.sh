@@ -18,6 +18,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BENV="${CHIQ_BUILD_ENV:-$ROOT/.buildenv}"
 SOFTINC=$BENV/armel-cross/usr/arm-linux-gnueabi/include
 CFLAGS="-O3 -mcpu=cortex-a5 -mfloat-abi=softfp -D_TIME_BITS=32 -fno-stack-protector \
+  -flto -ffunction-sections -fdata-sections -funroll-loops \
+  ${EXTRA_CFLAGS:-} \
   -nostdinc -I$SOFTINC -I/usr/arm-linux-gnueabihf/include \
   -I/usr/lib/gcc-cross/arm-linux-gnueabihf/14/include \
   -I$BENV/DirectFB-1.4.3/include -I$BENV/DirectFB-1.4.3/lib -I. \
@@ -34,6 +36,7 @@ arm-linux-gnueabihf-gcc -c /tmp/sf_start.s -o /tmp/sf_start.o
 # Keep libc ahead of ld.so: glibc 2.18's loader exports weak bootstrap
 # allocators with the same symbol versions as the application allocator.
 arm-linux-gnueabihf-gcc -nostdlib -o "$OUT" "${OBJS[@]}" /tmp/sf_start.o \
+  -flto -Wl,--gc-sections -Wl,-O1 ${EXTRA_LDFLAGS:-} \
   -Wl,--dynamic-linker=/lib/ld-linux.so.3 \
   -Wl,-rpath,/mslib \
   -Wl,-rpath-link,$BENV/mslib -Wl,-rpath-link,$BENV/rfs/root/lib \
