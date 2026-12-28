@@ -145,6 +145,7 @@ else
     exec 3<>"$GFIFO"
 fi
 
+export OMX_QUIET=1
 export GE_BOX="$X,$Y,$WW,$HH"
 export GE_SRCW=$VW
 export GE_SRCH=$VH
@@ -177,7 +178,7 @@ fpstop
 wait "$vprod" 2>/dev/null
 [ "$audioplay" != 0 ] && wait "$audioplay" 2>/dev/null
 
-grep -aE 'OMX_STATS|OMX_FIRST|decode summary|cleanup wait|FreeHandle|OMX_Deinit|GE (pack|frames|general)' "$OMXLOG" | tail -12
+grep -aE 'OMX_STATS|OMX_FIRST|GE (pack|frames|flipspan|general)' "$OMXLOG" | tail -12
 echo "--- audio ---"
 tail -3 "$AUDIOLOG" 2>/dev/null
 tail -3 "$DEMUXLOG" 2>/dev/null

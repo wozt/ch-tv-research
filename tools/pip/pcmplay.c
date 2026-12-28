@@ -208,18 +208,19 @@ int main(int argc, char **argv)
     /* PCM_GATE=path: block on a fifo byte after ALSA open so the caller
        can align playback start with the video first frame. */
     const char *gate = getenv("PCM_GATE");
-    fprintf(stderr, "PCMDBG gate_open t=%llu path=%s\n", mono_us(), gate ? gate : "-");
+    int dbg = getenv("PCM_DEBUG") != NULL;
+    if (dbg) fprintf(stderr, "PCMDBG gate_open t=%llu path=%s\n", mono_us(), gate ? gate : "-");
     if (gate) {
         int g = open(gate, O_RDONLY);
-        fprintf(stderr, "PCMDBG gate_fd=%d t=%llu\n", g, mono_us());
+        if (dbg) fprintf(stderr, "PCMDBG gate_fd=%d t=%llu\n", g, mono_us());
         if (g >= 0) {
             char b;
             ssize_t rr = read(g, &b, 1);
-            fprintf(stderr, "PCMDBG gate_read ret=%zd t=%llu\n", rr, mono_us());
+            if (dbg) fprintf(stderr, "PCMDBG gate_read ret=%zd t=%llu\n", rr, mono_us());
             close(g);
         }
     }
-    fprintf(stderr, "PCMDBG gate_passed t=%llu\n", mono_us());
+    if (dbg) fprintf(stderr, "PCMDBG gate_passed t=%llu\n", mono_us());
     /* PCM_START_DELAY_US: extra delay after the gate before feeding PCM.
        The video first frame is displayed ~1-3 vsyncs after OMX_FIRST and
        the audio path has its own buffer-fill latency; this trims the

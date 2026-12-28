@@ -4789,3 +4789,18 @@ Real-world "60 fps" content is almost always 60000/1001 = 59.94 fps and
 locks perfectly. Files encoded at exactly 60/1 (rare) play at panel rate
 -> ~67 ms/min A/V drift, only visible on long videos. omxprobe fps_in/
 fps_out are integers; rational 59.94 would need fixed-point rework.
+
+### Update 3 — player cleanup: OMX_QUIET + TV dir purge
+
+`omx-fhd` ran ~100 diagnostic printf per launch (init steps, per-buffer
+allocs, port dumps, cleanup). `OMX_QUIET=1` (set by fhd-play.sh) now
+freopens stdout to /dev/null; `OMX_FIRST` and `OMX_STATS` moved to
+stderr so the script's gate and stats display still work. pcmplay's
+PCMDBG gate traces are behind `PCM_DEBUG`. GE stats (pack/flipspan/
+frames) unchanged — once per run, still shown at exit.
+
+TV `/home/chiq/pip/` purged from ~150 files to the 6 runtime files
+(ffmpeg, ffremux, omx-fhd, pcmplay, omxshim.so, fhd-play.sh): old
+pipplay/mux-inst/omx-inst binaries, .before-* backups, bench logs,
+stale fifos, .pcm/.argb/.yuy2 dumps, test mp4s (all on USB already).
+/home partition: 310 MB -> 25 MB used.

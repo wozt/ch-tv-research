@@ -5,10 +5,12 @@
 > render path in `fhd_ge.c`/`fhd_csc.c` (detile -> bilinear scale -> NEON
 > CSC into a sub-rect of the fullscreen DLID1 surface, alpha=0 border).
 > 1080p60 fullscreen still on the untouched fast path (59.94 fps).
-> Quad Cortex-A5 budget: ~60 fps up to ~720p-900p sources in box mode;
-> 1080x1920@60 vertical reaches ~53 fps (scalar bilinear scale is the
-> wall, decoder proven not to be). `-O3 -mcpu=cortex-a5` in build_sf.sh.
-> See findings.md 2026-12-28 entry.
+> Quad Cortex-A5 budget: ~60 fps even at 1080x1920@60 vertical in a box
+> (scale reads the tiled layout directly, NEON luma+chroma, packed tap
+> tables) and 1080p60->1280x720 box at 59.96 fps. `-O3 -mcpu=cortex-a5`
+> in build_sf.sh. OMX_QUIET mode: omx-fhd is silent except OMX_FIRST/
+> OMX_STATS/GE stats. TV `/home/chiq/pip/` cleaned to the 6 runtime
+> files only. See findings.md 2026-12-28 entry.
 
 > **Dec 27 - PiP allocator corrected and full clips played on TV.**
 > Two USB 720p30 fullscreen passes (5503/5503 each) and one native opaque

@@ -724,7 +724,7 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
             unsigned long long received = monotonic_us();
             if (len) {
                 if (!presented)
-                    printf("OMX_FIRST t_us=%llu startup_us=%llu\n", received, received - started);
+                    fprintf(stderr, "OMX_FIRST t_us=%llu startup_us=%llu\n", received, received - started);
                 else if (received - last > max_gap)
                     max_gap = received - last;
                 last = received;
@@ -810,7 +810,7 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         }
     }
     if (video) fclose(video);
-    printf("OMX_STATS frames=%u eos=%d peak_pending=%u max_gap_us=%llu write_total_us=%llu max_write_us=%llu elapsed_us=%llu\n",
+    fprintf(stderr, "OMX_STATS frames=%u eos=%d peak_pending=%u max_gap_us=%llu write_total_us=%llu max_write_us=%llu elapsed_us=%llu\n",
            (unsigned)presented, output_eos, peak_pending, max_gap, write_total,
            max_write, monotonic_us() - started);
     pthread_mutex_lock(&g.lock);
@@ -848,6 +848,10 @@ free_handle:
 }
 
 int main(int argc, char **argv) {
+    /* OMX_QUIET=1: silence all stdout diagnostics (player mode); the two
+       lines the orchestrating script needs, OMX_FIRST and OMX_STATS, go
+       to stderr so they survive. */
+    if (getenv("OMX_QUIET")) freopen("/dev/null", "w", stdout);
     if (argc > 7 && (parse_u32_dec(argv[7]) & 4U) && fcntl(3, F_GETFL) < 0) {
         fprintf(stderr, "Flag 4 requires fd 3 for raw I420 output\n");
         return 64;

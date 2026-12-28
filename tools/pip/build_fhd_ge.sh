@@ -11,3 +11,7 @@ libs=(-Wl,-rpath,/mslib/utopia -Wl,-rpath-link,"$root/analysis/video_decoding/vd
     ../pip/renderer_dfb.c ../pip/renderer_egl.c ../pip/diagnostics.c \
     -Wl,--export-dynamic-symbol=MsVdec_DetileYUV_Neon -Wl,-z,now \
     -Wl,--no-as-needed -lgcc_s -Wl,--as-needed -lEGL -lGLESv2 "${libs[@]}"
+# pcmplay: raw s16le stdin -> ALSA via audio_alsa.c (deployed next to omx-fhd).
+./build_sf.sh "$out/pcmplay" ../pip/pcmplay.c ../pip/audio_alsa.c \
+    ../pip/diagnostics.c -Wl,--no-as-needed -lgcc_s -Wl,--as-needed \
+    -lpthread -lm
