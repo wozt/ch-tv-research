@@ -1,0 +1,184 @@
+#!/bin/sh
+# fhd-play.sh -- unified hardware player: any mp4, box or fullscreen,
+# transparent or opaque, up to 1080p60+.
+#
+# Usage: fhd-play.sh FILE.mp4 [X Y WIDTH HEIGHT ALPHA] [MAX_FRAMES]
+#
+# - FILE may be an absolute path or a bare name looked up on the USB stick
+#   (/Customer/usb/sda1/chiq-pip/).
+# - Geometry is a rectangle inside the 1920x1080 overlay surface; the video
+#   is stretched to it. Default: fullscreen 0,0,1920,1080.
+# - ALPHA is the per-pixel opacity 0..255 (default 178 ~70%). Pixels outside
+#   the box are fully transparent, so the HDMI background shows through.
+# - Video: H.264 only (OMX hardware decoder). Audio: any codec ffmpeg
+#   decodes, resampled to s16le 48 kHz stereo. Video-only files play muted.
+#
+# Requires in /home/chiq/pip: ffmpeg, omx-fhd, pcmplay, omxshim.so.
+
+set -u
+
+PIPDIR=/home/chiq/pip
+export PATH=$PIPDIR:/usr/bin:/bin:/sbin:/usr/sbin
+export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
+PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:$PIPDIR/omxshim.so
+
+OMXLOG=$PIPDIR/fp-omx.log
+AUDIOLOG=$PIPDIR/fp-audio.log
+DEMUXLOG=$PIPDIR/fp-demux.log
+
+players="omx-fhd pcmplay ffmpeg ffremux"
+
+decoder=0; audioplay=0; vprod=0; aprod=0
+VFIFO=; AFIFO=; GFIFO=
+fpstop() {
+    pids=""
+    for p in $decoder $audioplay $vprod $aprod; do
+        [ "$p" != 0 ] && pids="$pids $p"
+    done
+    [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
+    sleep 1
+    [ -n "$pids" ] && kill -9 $pids 2>/dev/null
+    ! pidof omx-fhd >/dev/null 2>&1
+}
+
+cleanup() {
+    fpstop
+    rm -f "$VFIFO" "$AFIFO" "$GFIFO" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+if pidof omx-fhd pcmplay pipplay-fast mux-inst omx-inst >/dev/null 2>&1; then
+    echo "fhd-play: another player is running" >&2
+    exit 1
+fi
+fpstop 2>/dev/null
+
+fail() { echo "fhd-play: ERROR: $*" >&2; exit 1; }
+
+[ $# -ge 1 ] || fail "usage: fhd-play.sh FILE.mp4 [X Y WIDTH HEIGHT ALPHA] [MAX_FRAMES]"
+FILE=$1
+
+# Resolve bare names against the USB stick.
+if [ ! -f "$FILE" ]; then
+    for u in sda1 sdb1 sdc1; do
+        if [ -f "/Customer/usb/$u/chiq-pip/$FILE" ]; then
+            FILE="/Customer/usb/$u/chiq-pip/$FILE"
+            break
+        fi
+    done
+fi
+[ -f "$FILE" ] || fail "input file not found: $1"
+
+X=${2:-0}; Y=${3:-0}; WW=${4:-1920}; HH=${5:-1080}; ALPHA=${6:-178}
+MAXF=${7:-2147483647}
+
+# --- Probe container -------------------------------------------------------
+INFO=$(ffremux -nostdin -hide_banner -i "$FILE" 2>&1 </dev/null | head -40)
+[ -n "$INFO" ] || fail "ffmpeg cannot read $FILE"
+VLINE=$(echo "$INFO" | grep -m1 'Stream .*Video:')
+[ -n "$VLINE" ] || fail "no video stream in $FILE"
+ALINE=$(echo "$INFO" | grep -m1 'Stream .*Audio:')
+
+WH=$(echo "$VLINE" | grep -o '[0-9]\{2,\}x[0-9]\{2,\}' | head -1)
+VW=${WH%x*}; VH=${WH#*x}
+case $VW in ''|*[!0-9]*) fail "cannot parse video dimensions: $VLINE";; esac
+case $VH in ''|*[!0-9]*) fail "cannot parse video dimensions: $VLINE";; esac
+
+FPSRAW=$(echo "$VLINE" | grep -o '[0-9.]* fps' | head -1 | awk '{print $1}')
+[ -n "$FPSRAW" ] || FPSRAW=30
+FPS=$(awk "BEGIN{printf \"%d\", ($FPSRAW)+0.5}")
+[ "$FPS" -gt 0 ] 2>/dev/null || fail "cannot parse fps: $VLINE"
+[ "$FPS" -gt 240 ] && FPS=240
+
+CODEC=$(echo "$VLINE" | grep -o 'Video: [a-z0-9_]*' | head -1 | awk '{print $2}')
+[ "$CODEC" = "h264" ] || fail "unsupported video codec '$CODEC' (H.264 only)"
+
+# Coded geometry: macroblock-aligned like the old pipeline.
+CW=$(( (VW + 15) / 16 * 16 ))
+CH=$(( (VH + 15) / 16 * 16 ))
+
+# Clamp box into the 1920x1080 surface, keep even dims.
+[ "$WW" -gt 1920 ] && WW=1920
+[ "$HH" -gt 1080 ] && HH=1080
+[ $((X + WW)) -gt 1920 ] && WW=$((1920 - X))
+[ $((Y + HH)) -gt 1080 ] && HH=$((1080 - Y))
+WW=$((WW / 2 * 2)); HH=$((HH / 2 * 2))
+[ "$WW" -ge 2 ] && [ "$HH" -ge 2 ] || fail "box too small"
+
+echo "fhd-play: $FILE"
+echo "fhd-play: ${VW}x${VH} (coded ${CW}x${CH}) @ $FPSRAW fps -> box ${WW}x${HH}+${X}+${Y} alpha $ALPHA"
+[ -n "$ALINE" ] || echo "fhd-play: no audio stream -- video only"
+
+VFIFO=$PIPDIR/fp-v-$$.fifo
+AFIFO=$PIPDIR/fp-a-$$.fifo
+GFIFO=$PIPDIR/fp-g-$$.fifo
+rm -f "$VFIFO" "$AFIFO" "$GFIFO"
+mknod "$VFIFO" p
+mknod "$AFIFO" p
+mknod "$GFIFO" p
+
+# Video: annexb stream copy via ffremux (this ffmpeg build lacks the h264
+# muxer). Audio: s16le 48k stereo via ffmpeg when present.
+ffremux -nostdin -y -v error -i "$FILE" -frames:v "$MAXF" \
+    -map 0:v:0 -c:v copy -bsf:v h264_mp4toannexb -f h264 "$VFIFO" \
+    2>>"$DEMUXLOG" &
+vprod=$!
+if [ -n "$ALINE" ]; then
+    ffmpeg -nostdin -y -v error -i "$FILE" \
+        -map 0:a:0 -ac 2 -ar 48000 -f s16le "$AFIFO" \
+        2>>"$DEMUXLOG" &
+    aprod=$!
+fi
+
+# Audio player: opens ALSA now, blocks on the gate fifo until the decoder
+# reports its first frame (OMX_FIRST), then plays in sync.
+audioplay=0
+if [ -n "$ALINE" ]; then
+    exec 3<>"$GFIFO"
+    (
+        export PCM_GATE="$GFIFO"
+        export PCM_START_DELAY_US="${PCM_START_DELAY_US:-0}"
+        exec ./pcmplay /dev/snd/pcmC0D1p 48000 2 <"$AFIFO" >"$AUDIOLOG" 2>&1
+    ) &
+    audioplay=$!
+else
+    exec 3<>"$GFIFO"
+fi
+
+export GE_BOX="$X,$Y,$WW,$HH"
+export GE_SRCW=$VW
+export GE_SRCH=$VH
+export GEPIX_A=$ALPHA
+export GE_RT="${GE_RT:-1}"
+# Optional toggles: export ONLY when actually set — an empty-but-present
+# env var still counts as "set" for getenv() and would disable pacing/RT.
+[ -n "${GE_NORT:-}" ] && export GE_NORT
+[ -n "${OMX_NOPACE:-}" ] && export OMX_NOPACE
+[ -n "${PCM_START_DELAY_US:-}" ] && export PCM_START_DELAY_US
+
+: > "$OMXLOG"
+LD_PRELOAD=$PRELOAD ./omx-fhd 2 "$VFIFO" 2 "$CW" "$CH" 0 0 "$VH" "$FPS" "$FPS" \
+    >"$OMXLOG" 2>&1 &
+decoder=$!
+
+# Release the audio gate on the first decoded frame.
+i=0
+while [ $i -lt 300 ]; do
+    grep -aq OMX_FIRST "$OMXLOG" 2>/dev/null && break
+    kill -0 "$decoder" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+echo x >&3 2>/dev/null || :
+
+rc=0
+wait "$decoder" || rc=$?
+fpstop
+wait "$vprod" 2>/dev/null
+[ "$audioplay" != 0 ] && wait "$audioplay" 2>/dev/null
+
+grep -aE 'OMX_STATS|OMX_FIRST|decode summary|cleanup wait|FreeHandle|OMX_Deinit|GE (pack|frames|general)' "$OMXLOG" | tail -12
+echo "--- audio ---"
+tail -3 "$AUDIOLOG" 2>/dev/null
+tail -3 "$DEMUXLOG" 2>/dev/null
+exit "$rc"

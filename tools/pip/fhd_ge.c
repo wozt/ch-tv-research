@@ -18,6 +18,22 @@
 
 void csc_rows(uint8_t *dst, unsigned stride, const uint8_t *y, const uint8_t *uv,
               unsigned width, unsigned pitch, unsigned row0, unsigned row1);
+void detile_i420(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
+                 unsigned vw, unsigned vh, uint8_t *y, uint8_t *uv);
+void detile_i420_rows(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
+                      unsigned vw, unsigned vh, uint8_t *y, uint8_t *uv,
+                      unsigned py0, unsigned py1);
+void scale_rows(const uint8_t *sy, const uint8_t *suv, unsigned sw, unsigned sh,
+                uint8_t *dy, uint8_t *duv, unsigned dw, unsigned dh,
+                unsigned row0, unsigned row1);
+void scale_prep(unsigned sw, unsigned sh, unsigned dw, unsigned dh);
+void scale_rows_tiled(const uint8_t *yl, const uint8_t *uvl, unsigned pitch,
+                      unsigned sw, unsigned sh,
+                      uint8_t *dy, uint8_t *duv, unsigned dw, unsigned dh,
+                      unsigned row0, unsigned row1);
+void csc_rows_lin(uint8_t *dst0, uint8_t *dst1,
+                  const uint8_t *y0, const uint8_t *y1, const uint8_t *uv,
+                  unsigned width);
 extern unsigned char g_csc_alpha;
 static int ge_open_real(int check);
 static int ge_lazy_done, ge_lazy_failed;
@@ -49,6 +65,16 @@ static uint8_t *win_pixels;
 static int win_stride;
 static int surf_w, surf_h;
 static int state = ST_WRITE;
+
+/* General-geometry rendering: the decoded frame is detiled to linear
+   planes, bilinear-scaled into a destination box and CSC'd to ARGB. The
+   box lives inside the fullscreen layer surface; pixels outside it keep
+   alpha 0 so the HDMI background shows through (per-pixel blend). */
+static int box_x, box_y, box_w, box_h;          /* GE_BOX=x,y,w,h */
+static unsigned vis_w = W, vis_h = H;           /* GE_SRCW/GE_SRCH visible src */
+static int general_mode;                        /* resolved per frame */
+static uint8_t *det_y, *det_uv;                 /* detiled visible planes */
+static uint8_t *scl_y, *scl_uv;                 /* scaled box planes */
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static pthread_t render_thread;
@@ -69,14 +95,14 @@ volatile sig_atomic_t pip_stop_requested;
 
 /* Parallel CSC: three persistent workers each convert a horizontal band.
    Tile geometry requires band boundaries aligned to 32 rows. */
-enum { NBAND = 3 };
+enum { NBAND = 4 };
 static struct band {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     const uint8_t *y, *uv;
     unsigned pitch, row0, row1;
-    int go, done;
+    int go, done, idx;
 } bands[NBAND];
 static int bands_started;
 
@@ -90,7 +116,59 @@ static void *band_loop(void *arg)
             pthread_cond_wait(&b->cond, &b->mutex);
         b->go = 0;
         pthread_mutex_unlock(&b->mutex);
-        csc_rows(win_pixels, win_stride, b->y, b->uv, W, b->pitch, b->row0, b->row1);
+        if (!general_mode) {
+            csc_rows(win_pixels, win_stride, b->y, b->uv, W, b->pitch,
+                     b->row0, b->row1);
+        } else {
+            /* Fast path: scale straight out of the tiled source — no detile
+               pass at all. Falls back to detile+scale for sw > 2048. */
+            if (vis_w <= 2048) {
+                /* Scale+CSC fused per row pair: the scaled rows stay hot in
+                   L1/L2 instead of being evicted during a whole-band scale. */
+                for (unsigned dy = b->row0; dy + 1 < b->row1; dy += 2) {
+                    scale_rows_tiled(b->y, b->uv, b->pitch, vis_w, vis_h,
+                                     scl_y, scl_uv, (unsigned)box_w,
+                                     (unsigned)box_h, dy, dy + 2);
+                    uint8_t *d0 = win_pixels +
+                        (size_t)(box_y + (int)dy) * win_stride +
+                        (size_t)box_x * 4;
+                    csc_rows_lin(d0, d0 + win_stride,
+                                 scl_y + (size_t)dy * box_w,
+                                 scl_y + (size_t)(dy + 1) * box_w,
+                                 scl_uv + (size_t)(dy / 2U) * box_w,
+                                 (unsigned)box_w);
+                }
+            } else {
+                /* Each band owns a private detile buffer so overlapping
+                   source margins between bands can never race. */
+                const unsigned step_y = ((unsigned)vis_h << 16) / (unsigned)box_h;
+                unsigned smin = (unsigned)(((uint64_t)b->row0 * step_y) >> 16);
+                unsigned smax = (unsigned)(((uint64_t)(b->row1 - 1U) * step_y) >> 16) + 2U;
+                if (smax > vis_h) smax = vis_h;
+                unsigned py0 = smin > 2 ? (smin - 2U) & ~1U : 0;
+                unsigned py1 = smax + 1U;
+                py1 &= ~1U;
+                if (py1 > vis_h) py1 = vis_h;
+                if (py1 <= py0) { py0 = 0; py1 = vis_h; }
+                uint8_t *my_y = det_y + (size_t)b->idx * vis_w * vis_h;
+                uint8_t *my_uv = det_uv + (size_t)b->idx * vis_w * vis_h / 2U;
+                detile_i420_rows(b->y, b->uv, b->pitch, vis_w, vis_h,
+                                 my_y, my_uv, py0, py1);
+                scale_rows(my_y, my_uv, vis_w, vis_h,
+                           scl_y, scl_uv, (unsigned)box_w, (unsigned)box_h,
+                           b->row0, b->row1);
+                for (unsigned dy = b->row0; dy + 1 < b->row1; dy += 2) {
+                    uint8_t *d0 = win_pixels +
+                        (size_t)(box_y + (int)dy) * win_stride +
+                        (size_t)box_x * 4;
+                    csc_rows_lin(d0, d0 + win_stride,
+                                 scl_y + (size_t)dy * box_w,
+                                 scl_y + (size_t)(dy + 1) * box_w,
+                                 scl_uv + (size_t)(dy / 2U) * box_w,
+                                 (unsigned)box_w);
+                }
+            }
+        }
         pthread_mutex_lock(&b->mutex);
         b->done = 1;
         pthread_cond_broadcast(&b->cond);
@@ -101,10 +179,21 @@ static void *band_loop(void *arg)
 
 static void bands_start(void)
 {
-    /* 1080 = 34 tile rows of 32: split 12+12+10 tiles = 384+384+312 rows */
-    static const unsigned cuts[NBAND + 1] = {0, 384, 768, 1080};
+    /* Fast path keeps the tile-aligned 32-row cuts; the general path splits
+       the destination box height into three even slices. */
+    unsigned cuts[NBAND + 1];
+    if (box_w == W && box_h == H) {
+        cuts[0] = 0; cuts[1] = 384; cuts[2] = 768; cuts[3] = H;
+    } else {
+        for (int i = 0; i <= NBAND; i++)
+            cuts[i] = (unsigned)box_h * (unsigned)i / (unsigned)NBAND & ~1U;
+        cuts[NBAND] = (unsigned)box_h;
+        for (int i = 1; i < NBAND; i++)
+            if (cuts[i] <= cuts[i - 1]) cuts[i] = cuts[i - 1];
+    }
     for (int i = 0; i < NBAND; i++) {
         struct band *b = bands + i;
+        b->idx = i;
         b->row0 = cuts[i];
         b->row1 = cuts[i + 1];
         pthread_mutex_init(&b->mutex, NULL);
@@ -160,13 +249,38 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
     geometry[3] = offset;
     geometry[4] = yv12;
     geometry[5] = 1;
-    if (!y || !uv || width != W || height != CODED || pitch != W || offset || yv12) {
+    /* Fast path: native 1920x1088 coded -> fullscreen. Anything else goes
+       through the detile/scale/CSC general path. */
+    general_mode = !(width == W && pitch == W && height == CODED &&
+                     box_x == 0 && box_y == 0 && box_w == W && box_h == H &&
+                     vis_w == W && vis_h == H);
+    int geom_ok;
+    if (!general_mode) {
+        geom_ok = !offset && !yv12;
+    } else {
+        geom_ok = y && uv && !(width & 15U) && !(pitch & 15U) && pitch >= width &&
+                  !(height & 1U) && vis_w && vis_h && !(vis_w & 1U) &&
+                  !(vis_h & 1U) && vis_w <= width && vis_h <= height &&
+                  !offset && !yv12;
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "GE general mode: coded %ux%u pitch=%u vis %ux%u box %d,%d %dx%d\n",
+                    width, height, pitch, vis_w, vis_h, box_x, box_y, box_w, box_h);
+        }
+    }
+    if (!y || !uv || !geom_ok) {
         if (geometry[5] == 1) crumb("[dt] geometry mismatch\n");
         return;
     }
-    if (geometry[5] == 1) crumb("[dt] first call enter\n");
+    static int dt_entered;
+    if (!dt_entered) {
+        dt_entered = 1;
+        crumb("[dt] first call enter\n");
+    }
     unsigned long long start = now_us();
     unsigned long long t_wait = 0;
+    const unsigned tile_pitch = pitch;  /* Lock() shadows `pitch` below */
     if (!verify) {
         pthread_mutex_lock(&mutex);
         while (state != ST_WRITE && !render_error)
@@ -188,6 +302,37 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
         win_stride = pitch;
         lock_us += now_us() - t_wait;
         wait_us += t_wait - start;
+        if (general_mode) {
+            /* Box mode: pixels outside the box must stay transparent. The
+               border never changes within a run, so clear each back buffer
+               only the first time we see it instead of every frame. */
+            if (box_x || box_y || box_w != W || box_h != H) {
+                static void *cleared[8];
+                static int ncleared;
+                int seen = 0;
+                for (int i = 0; i < ncleared; i++)
+                    if (cleared[i] == p) { seen = 1; break; }
+                if (!seen) {
+                    memset(win_pixels, 0,
+                           (size_t)win_stride * (surf_h > 0 ? surf_h : H));
+                    if (ncleared < 8) cleared[ncleared++] = p;
+                }
+            }
+            if (!det_y) {
+                /* NBAND private detile slices: each band worker detiles only
+                   the source rows its destination slice needs. */
+                det_y = malloc((size_t)NBAND * vis_w * vis_h);
+                det_uv = malloc((size_t)NBAND * vis_w * vis_h / 2U);
+                scl_y = malloc((size_t)box_w * box_h);
+                scl_uv = malloc((size_t)box_w * box_h / 2U);
+            }
+            if (!det_y || !det_uv || !scl_y || !scl_uv) {
+                crumb("[dt] staging alloc failed\n");
+                render_error = 1;
+                return;
+            }
+            scale_prep(vis_w, vis_h, (unsigned)box_w, (unsigned)box_h);
+        }
     }
     start = now_us();
     if (verify) {
@@ -205,13 +350,31 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
             }
         }
     } else {
-        if (bands_started == NBAND)
+        if (bands_started == NBAND) {
             csc_parallel(y, uv, pitch);
-        else
+        } else if (!general_mode) {
             csc_rows(win_pixels, win_stride, y, uv, W, pitch, 0, H);
+        } else {
+            detile_i420(y, uv, tile_pitch, vis_w, vis_h, det_y, det_uv);
+            scale_rows(det_y, det_uv, vis_w, vis_h, scl_y, scl_uv,
+                       (unsigned)box_w, (unsigned)box_h, 0, (unsigned)box_h);
+            for (unsigned dy = 0; dy + 1 < (unsigned)box_h; dy += 2) {
+                uint8_t *d0 = win_pixels + (size_t)(box_y + (int)dy) * win_stride +
+                              (size_t)box_x * 4;
+                csc_rows_lin(d0, d0 + win_stride,
+                             scl_y + (size_t)dy * box_w,
+                             scl_y + (size_t)(dy + 1) * box_w,
+                             scl_uv + (size_t)(dy / 2U) * box_w,
+                             (unsigned)box_w);
+            }
+        }
     }
     pack_us += now_us() - start;
-    if (geometry[5] == 1) crumb("[dt] first csc done\n");
+    static int dt_csc_done;
+    if (!dt_csc_done) {
+        dt_csc_done = 1;
+        crumb("[dt] first csc done\n");
+    }
     if (!verify) {
         win_surface->Unlock(win_surface);
         win_pixels = NULL;
@@ -328,6 +491,28 @@ static int ge_open_real(int check)
        hardware blend uses the per-pixel alpha written by the CSC. Default
        178 (~70% opaque); GEPIX_A overrides, GEOPA=0/GE_SKIP_OPA unused. */
     g_csc_alpha = (unsigned char)(getenv("GEPIX_A") ? atoi(getenv("GEPIX_A")) : 178);
+    /* Destination box inside the fullscreen surface + visible source size.
+       GE_BOX=x,y,w,h (default fullscreen); GE_SRCW/GE_SRCH = visible
+       coded-frame crop (default 1920x1080). */
+    box_x = box_y = 0; box_w = W; box_h = H;
+    const char *gb = getenv("GE_BOX");
+    if (gb)
+        sscanf(gb, "%d,%d,%d,%d", &box_x, &box_y, &box_w, &box_h);
+    if (box_w < 16) box_w = 16;
+    if (box_h < 16) box_h = 16;
+    box_w &= ~1; box_h &= ~1;
+    if (box_x < 0) box_x = 0;
+    if (box_y < 0) box_y = 0;
+    if (box_x + box_w > W) box_w = W - box_x;
+    if (box_y + box_h > H) box_h = H - box_y;
+    box_w &= ~1; box_h &= ~1;
+    if (box_w < 2 || box_h < 2) { box_x = 0; box_y = 0; box_w = W; box_h = H; }
+    const char *sw = getenv("GE_SRCW");
+    const char *sh = getenv("GE_SRCH");
+    if (sw) vis_w = (unsigned)atoi(sw);
+    if (sh) vis_h = (unsigned)atoi(sh);
+    vis_w &= ~1U; vis_h &= ~1U;
+    if (!vis_w || vis_w > 4096 || !vis_h || vis_h > 4096) { vis_w = W; vis_h = H; }
     if (getenv("GE_DROP_SHARED"))
         layer->SetCooperativeLevel(layer, DLSCL_SHARED);
     if (getenv("GE_SKIP_SURFACE")) {

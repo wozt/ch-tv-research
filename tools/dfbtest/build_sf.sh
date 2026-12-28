@@ -17,7 +17,7 @@ done
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BENV="${CHIQ_BUILD_ENV:-$ROOT/.buildenv}"
 SOFTINC=$BENV/armel-cross/usr/arm-linux-gnueabi/include
-CFLAGS="-O2 -mfloat-abi=softfp -D_TIME_BITS=32 -fno-stack-protector \
+CFLAGS="-O3 -mcpu=cortex-a5 -mfloat-abi=softfp -D_TIME_BITS=32 -fno-stack-protector \
   -nostdinc -I$SOFTINC -I/usr/arm-linux-gnueabihf/include \
   -I/usr/lib/gcc-cross/arm-linux-gnueabihf/14/include \
   -I$BENV/DirectFB-1.4.3/include -I$BENV/DirectFB-1.4.3/lib -I. \

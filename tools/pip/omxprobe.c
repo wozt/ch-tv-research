@@ -895,8 +895,10 @@ int main(int argc, char **argv) {
         if (probe_flags & 1U) fps_out = fps_in / 2;
         if (!fps_in || fps_in > 240 || !fps_out || fps_out > fps_in) return 64;
 #ifdef PIP_FHD_GE
-        if (mode != 2 || width != 1920 || height != 1088 || disp_h != 1080 ||
-            probe_flags || ge_open(getenv("PIP_GE_VERIFY") != NULL)) {
+        /* GE mode accepts any coded geometry; fhd_ge.c validates per-frame
+           (native 1920x1088 fullscreen fast path, or detile/scale general). */
+        if (mode != 2 || !width || !height || probe_flags ||
+            ge_open(getenv("PIP_GE_VERIFY") != NULL)) {
             g.OMX_Deinit();
             return 64;
         }

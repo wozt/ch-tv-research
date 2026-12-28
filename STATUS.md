@@ -1,5 +1,15 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 28 — Unified FHD player `fhd-play.sh`: any H.264 MP4, box or
+> fullscreen, per-pixel transparency, auto fps.** New general-geometry
+> render path in `fhd_ge.c`/`fhd_csc.c` (detile -> bilinear scale -> NEON
+> CSC into a sub-rect of the fullscreen DLID1 surface, alpha=0 border).
+> 1080p60 fullscreen still on the untouched fast path (59.94 fps).
+> Quad Cortex-A5 budget: ~60 fps up to ~720p-900p sources in box mode;
+> 1080x1920@60 vertical reaches ~53 fps (scalar bilinear scale is the
+> wall, decoder proven not to be). `-O3 -mcpu=cortex-a5` in build_sf.sh.
+> See findings.md 2026-12-28 entry.
+
 > **Dec 27 - PiP allocator corrected and full clips played on TV.**
 > Two USB 720p30 fullscreen passes (5503/5503 each) and one native opaque
 > 1280x720 60 fps pass (10922/10922 in 182.11 s), with audio, zero drops

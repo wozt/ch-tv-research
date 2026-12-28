@@ -4709,3 +4709,83 @@ still available for fine tuning (currently 0).
 
 `fhd_ge.c` logs `flip0=` (first flipped frame, CLOCK_MONOTONIC) in the
 GE stats line for offset forensics.
+
+## 2026-12-28 — Unified player `fhd-play.sh` + general-geometry render path
+
+`fhd-play.sh FILE.mp4 [X Y W H ALPHA] [MAX_FRAMES]` replaces the old
+pipplay chain for the FHD pipeline: USB lookup (`/Customer/usb/*/chiq-pip/`),
+ffprobe parse (vis W×H, coded macroblock-aligned H, fps), ffremux for video
++ ffmpeg s16le for audio, omx-fhd with `GE_BOX`/`GE_ALPHA`, pcmplay gated
+on OMX_FIRST. Works for any H.264 MP4, fullscreen or arbitrary box,
+per-pixel alpha outside the box.
+
+### General render path (non-1920x1088 sources)
+
+- `fhd_csc.c`: `detile_i420[_rows]` (tiled 16x32 YUV -> linear I420),
+  `scale_prep`/`scale_rows` (bilinear I420 scale, dst->src x-mapping tables
+  precomputed once per geometry), `csc_rows_lin` (linear I420 -> ARGB NEON).
+- `fhd_ge.c`: DLID1 surface stays fullscreen; the "box" is a sub-rect
+  written with alpha=0 border. Per-band private detile buffers (NBAND=4),
+  each band detiles only the source rows its dst slice needs.
+- Border clear is once-per-back-buffer (pointer cache), not per frame —
+  saves an 8 MB memset/frame in box mode.
+- `omxprobe.c` constraint relaxed: arbitrary coded geometry allowed when
+  PIP_FHD_GE is set.
+
+### Env-var trap (cost a debugging cycle)
+
+`export FOO="${FOO:-}"` exports an EMPTY-but-set variable -> `getenv()`
+returns non-NULL -> feature toggles like `OMX_NOPACE`/`GE_NORT` get
+INVERTED (pacing disabled -> 30 fps file free-runs at ~59 fps). Rule:
+never export env vars with empty defaults; export conditionally.
+
+### Throughput on quad Cortex-A5 (m7322, ARMv7)
+
+Decoder is NOT the limit: 1088x1920@60 hits 60 fps even with a 64x64 box.
+The scalar bilinear scale is. Measured on 1080x1920->606x1080 box @60:
+
+- baseline general path: ~30 fps (half speed)
+- + per-band parallel detile + clear-once: 41.6 fps
+- + NBAND=4 + scale tables: 45.4 fps
+- + `-O3 -mcpu=cortex-a5` (build_sf.sh): **~53 fps** (pack ~11.6 ms/frame)
+
+Fused single-pass luma scale REGRESSED (48.5 fps) — too many live values
+for in-order A5; kept the two-pass t0/t1 version. 60 fps at 2 Mpx source
+would need a NEON gather scaler (ARMv7 has no gather) — not worth it.
+Budget: ~60 fps holds up to roughly 720p-900p sources in box mode;
+1080p60 fullscreen uses the untouched fast path (59.94 fps, 0 gaps).
+
+### Update — tiled-direct scale: 60 fps reached at 1088x1920@60
+
+`scale_rows_tiled()` reads the source straight from the 16x32 tiled
+layout using per-pixel precomputed tile byte offsets (tx*/tc* tables in
+scale_prep) — the whole detile pass is gone from the hot path (detile
+only remains as fallback for sw > 2048). Same bilinear math, identical
+output. pack 11.6 -> 8.9 ms/frame; 1080x1920->606x1080 box @60 now runs
+at 59.95 fps (3249 frames / 54.19 s, gaps20=95 minor jitter). 720p30 box
+unchanged at ~30.6 fps. The earlier two-pass t0/t1 luma loop beats the
+fused variant on in-order Cortex-A5 (48.5 vs 53 fps) — keep two-pass.
+
+### Update 2 — NEON scale + packed tables: solid 60 fps
+
+`scale_rows_tiled()` gained NEON paths: luma bilinear via scalar gathers
+(4 taps/px, unavoidable on ARMv7 — no gather instruction) feeding
+`vqdmulhq_s16` for the (b-a)*f>>16 math; chroma exploits U/V adjacency —
+one u16 load per tap yields both components, deinterleaved with
+vand/vshrq and recombined via vzip. Packed u32 tap tables (ptx/ptc) cut
+table loads in half; the luma gather loop loads the packed offset once
+for both src rows. Chroma vertical interp is skipped when fcy==0.
+`restrict` on dst/table pointers removes aliasing reloads.
+
+Results on quad Cortex-A5, 1920x1080->1280x720 box @60: 55.8 -> 59.96 fps
+(pack ~8.9 ms/frame, ~53% of the 16.6 ms budget). Vertical 1080x1920@60
+holds ~59.8 fps. NBAND=4 beats 3 (decoder still gets ~7 ms/frame of
+vsync slack). Two-pass t0/t1 luma beats fused scalar (in-order A5).
+
+### Known limit — exact-60 fps content vs 59.94 Hz panel
+
+The DLID1 panel vsync is 59.94 Hz (flipspan 29.97 s / 1798 frames).
+Real-world "60 fps" content is almost always 60000/1001 = 59.94 fps and
+locks perfectly. Files encoded at exactly 60/1 (rare) play at panel rate
+-> ~67 ms/min A/V drift, only visible on long videos. omxprobe fps_in/
+fps_out are integers; rational 59.94 would need fixed-point rework.
