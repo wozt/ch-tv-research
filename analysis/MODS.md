@@ -6,6 +6,35 @@ removed) — `fhd-play.sh` plays any H.264 MP4 in a positioned box or
 fullscreen at up to 60 fps at every geometry (14-box sweep on
 1080p60 source: 60.02-60.07 fps everywhere incl. fullscreen).
 `/home/chiq/pip/bp-hylt-1080p60-aac.mp4` = Blackpink 1080p60 test clip.
+New this session: live box resize via `/tmp/ge-box` (`x,y,w,h`,
+polled per frame; off-screen boxes are clipped), `GE_CIRCLE=1`
+inscribed-circle alpha mask, `GE_RIPPLE=amp,lobes,speed` wavy-edge
+mask (implies circle; amp ping-pongs 0->amp->0 over ~10 s, speed rad/frame).
+All mask math avoids the TV's shared libm (`sinf/cosf/sqrtf` return
+wrong results there) via `fast_sincosf`/`fsqrtf`/`fast_atan2f`.
+`soap-bubble.sh [video] [seconds]` = one-command launch of the
+wavy-circle bubble with slow DVD-style bounce
+(env: SOAP_W/H/AMP/LOBES/SPIN).
+`bouncy-ball.sh [video] [seconds]` = basketball physics animation:
+`GE_BOUNCE=1` in `fhd_ge.c` implies GE_CIRCLE; physics runs in-engine
+at 60 fps in real SI units (panel ~1.2x0.68 m, ball r=12 cm, ~1.6 px/mm).
+basketball-on-concrete model: e=0.85 restitution, g=9.81, quadratic
+air drag (Cd~0.5), spin b_w with slip->rolling coupling (I~0.5mr^2),
+rolling resistance ~0.15 m/s^2, tangential scrub x0.98 on real impacts
+only, squash&stretch ellipse mask (rx/ry clamped to box halves so
+wall squash never clips top/bottom). Spawn: random x on top edge,
+random direction vector angle in [0,pi] (never upward), 1.8-3.5 m/s
+~6.5-12.6 km/h, random initial spin. Settles -> rests ~0.75 s ->
+hides ~0.5 s -> respawns. 8 physics substeps/frame.
+Video content rotates in-plane with the ball: `b_angle` accumulates
+`b_w*dt` and `rotate_disc()` NN-rotates the inscribed disc inside the
+surface before masking. Snapshot+rotation are parallelized across the
+4 CSC band threads (per-band mode pass) — holds 60.00 fps. Rotation
+runs every visible frame (rest included; `GE_NOROT=1` disables).
+Optional `GE_MCLIP=1` chord-clips the CSC to the mask shape (off by
+default: rim artifacts on dark frames). `b_angle` persists across
+respawns; rest->hide parks the box off-screen the same frame to avoid
+a one-frame upright snap.
 
 Dec. 27: `omx-inst`, `mux-inst`, `pipplay-fast` and `pip-video.sh` in `/home/chiq/pip`
 updated for libc allocation, video EOF and input-rate pacing. Previous

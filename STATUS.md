@@ -1,5 +1,46 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 29 — bouncy-ball video now spins with the ball, 60 fps.**
+> The inscribed disc is rotated in-plane by the accumulated spin angle
+> (`b_angle += b_w*dt`, NN sampling). Rotation + disc snapshot run
+> inside the 4 CSC band threads (per-band `mode=1` pass right after
+> each band's CSC, while its rows are still hot) — 36.9 -> 60.00 fps.
+> Rotation runs on EVERY visible frame (skipping at rest made the
+> ball snap upright). Optional mask chord clip (`GE_MCLIP=1`, off by
+> default — it produced gray rim squares on dark frames); `GE_NOROT=1`
+> disables rotation. Fixed a one-frame "snap upright" at the
+> rest->hide transition: the box now parks off-screen in the same
+> frame `b_state` flips, so no visible frame skips rotation.
+
+> **Dec 28 (late night, bis) — "bouncy-ball" animation option.**
+> `tools/pip/bouncy-ball.sh [video] [seconds]` plays video as a
+> basketball bouncing around the screen. `GE_BOUNCE=1` in `fhd_ge.c`
+> runs the physics in-engine per frame in SI units (panel ~1.2x0.68 m,
+> ball r=12 cm at ~1.6 px/mm): e=0.85, g=9.81, quadratic drag, spin +
+> slip->rolling coupling, rolling resistance 0.15 m/s^2, squash mask
+> clamped to box halves (wall squash was clipping top/bottom).
+> Random throw 1.8-3.5 m/s, never upward; settle->rest->hide->respawn.
+
+> **Dec 28 (late night) — "soap-bubble" animation option shipped.**
+> `tools/pip/soap-bubble.sh [video] [seconds]` plays video in a
+> wavy-edged circle bouncing slowly (DVD-style) around the screen.
+> Ripple mask (`GE_RIPPLE=amp,lobes,speed`, implies GE_CIRCLE):
+> per-pixel alpha, r_eff = r + A·sin(n·θ−phase), amplitude
+> ping-pongs 0->amp->0 over ~10 s. Root cause of earlier mask
+> failures: the TV's SHARED libm returns wrong results for some
+> sinf/cosf/sqrtf calls (sinf crashes, sqrtf(16900)->16900) — all
+> mask math now uses in-tree fast_sincosf/fsqrtf/fast_atan2f.
+> Off-screen boxes clip correctly; pend-clear covers box moves.
+
+> **Dec 28 (night, bis) — live box resize works, flicker fixed.**
+> `/tmp/ge-box` ("x,y,w,h") hot-swaps the render box mid-playback.
+> Root cause of the stale-pixel flicker: the GE layer flips PHYSICAL
+> pages behind one fixed CPU mapping — `Lock` always returns the same
+> virtual address, so per-pointer clear tracking never reached the
+> other scan pages. Fix: memset the old-box rect every frame for 8
+> frames after each resize (pend_frames window, rects unioned on
+> rapid resizes). User-validated flicker-free.
+
 > **Dec 28 (night) — NN is now THE scaler, everywhere, by default.**
 > User validated nearest-neighbor visually at all sizes; the bilinear
 > path (`scale_rows_neon`) is only reachable via `GE_BILINEAR=1`.

@@ -4973,3 +4973,27 @@ Validation sweep (Blackpink "How You Like That" 1080p60 h264+AAC,
 
 Note: YouTube rips need AAC audio — the TV ffmpeg cannot decode opus;
 remux with `ffmpeg -c:v copy -c:a aac` before pushing.
+
+## Live box resize + GE physical page-flip discovery (2026-12-28, night)
+
+`/tmp/ge-box` ("x,y,w,h") is polled once per frame by `poll_box()` and
+takes effect on the next frame — live geometry changes during playback
+work: bands re-cut (`gen_cuts`), scale tables re-prepped per frame,
+`apply_box()` arms a pending clear of the previous box rect.
+
+Flicker/stale-pixel bug root cause: the GE layer surface presents a
+SINGLE fixed CPU virtual address (`Lock` always returned
+0x9fcee000-style pointer) while physically cycling ~3 scan pages.
+Pointer-based "clear once per back buffer" tracking (the same scheme
+as `border_done`) can therefore never reach the other physical pages —
+2 of 3 pages kept the old box pixels forever, producing a permanent
+ghost that alternated clean/dirty/dirty on screen.
+
+Fix: `pend_frames` window — the old-box rect is memset EVERY frame for
+8 frames after each box->box resize (~133 ms, enough for all physical
+pages to cycle through the fixed mapping). Rapid successive resizes
+union the pending rect so no intermediate box leaves stale pixels.
+Fullscreen<->box transitions still use the full `border_clear_once`
+path. Verified: 64/64 probe pixels clean across the whole window,
+user confirmed no flicker. Debug probe (`/tmp/ge-debug` pixel
+sampling) removed after verification.
