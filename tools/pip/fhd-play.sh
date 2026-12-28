@@ -22,11 +22,10 @@ export PATH=$PIPDIR:/usr/bin:/bin:/sbin:/usr/sbin
 export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
 PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:$PIPDIR/omxshim.so
 
-OMXLOG=$PIPDIR/fp-omx.log
-AUDIOLOG=$PIPDIR/fp-audio.log
-DEMUXLOG=$PIPDIR/fp-demux.log
-
-players="omx-fhd pcmplay ffmpeg ffremux"
+# Logs live in /tmp (tmpfs): wiped on reboot, never grow on eMMC.
+OMXLOG=/tmp/fp-omx.log
+AUDIOLOG=/tmp/fp-audio.log
+DEMUXLOG=/tmp/fp-demux.log
 
 decoder=0; audioplay=0; vprod=0; aprod=0
 VFIFO=; AFIFO=; GFIFO=
@@ -105,9 +104,9 @@ CH=$(( (VH + 15) / 16 * 16 ))
 WW=$((WW / 2 * 2)); HH=$((HH / 2 * 2))
 [ "$WW" -ge 2 ] && [ "$HH" -ge 2 ] || fail "box too small"
 
-echo "fhd-play: $FILE"
-echo "fhd-play: ${VW}x${VH} (coded ${CW}x${CH}) @ $FPSRAW fps -> box ${WW}x${HH}+${X}+${Y} alpha $ALPHA"
-[ -n "$ALINE" ] || echo "fhd-play: no audio stream -- video only"
+AUDIO_TAG=""
+[ -n "$ALINE" ] || AUDIO_TAG=" [no audio]"
+echo "play $FILE : ${VW}x${VH} (coded ${CW}x${CH}) @ ${FPSRAW} fps -> box ${WW}x${HH}+${X}+${Y} alpha ${ALPHA}${AUDIO_TAG}"
 
 VFIFO=$PIPDIR/fp-v-$$.fifo
 AFIFO=$PIPDIR/fp-a-$$.fifo
@@ -178,8 +177,17 @@ fpstop
 wait "$vprod" 2>/dev/null
 [ "$audioplay" != 0 ] && wait "$audioplay" 2>/dev/null
 
-grep -aE 'OMX_STATS|OMX_FIRST|GE (pack|frames|flipspan|general)' "$OMXLOG" | tail -12
-echo "--- audio ---"
-tail -3 "$AUDIOLOG" 2>/dev/null
-tail -3 "$DEMUXLOG" 2>/dev/null
+# One-line summary computed from the decoder stats in /tmp/fp-omx.log.
+STATS=$(grep -a 'OMX_STATS' "$OMXLOG" | tail -1)
+FLIP=$(grep -a 'GE flipspan' "$OMXLOG" | tail -1)
+NF=$(echo "$STATS" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+EOS=$(echo "$STATS" | sed -n 's/.*eos=\([0-9]*\).*/\1/p')
+SF=$(echo "$FLIP" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+SU=$(echo "$FLIP" | sed -n 's/.*flipspan=\([0-9]*\).*/\1/p')
+if [ -n "$SF" ] && [ -n "$SU" ] && [ "$SU" -gt 0 ] 2>/dev/null; then
+    awk -v n="$SF" -v us="$SU" -v eos="${EOS:-0}" \
+        'BEGIN{printf "done: %d frames in %.2fs = %.2f fps (%s)\n", n, us/1e6, n*1e6/us, (eos?"eos":"partial")}'
+else
+    echo "done: decoder exited rc=$rc (no stats)"
+fi
 exit "$rc"
