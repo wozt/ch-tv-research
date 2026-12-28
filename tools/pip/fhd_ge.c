@@ -42,7 +42,10 @@ enum { W = 1920, H = 1080, CODED = 1088 };
 
 static void crumb(const char *s)
 {
-    write(2, s, strlen(s));
+    /* Debug breadcrumbs: off unless GE_DEBUG is set (player runs silent). */
+    static int on = -1;
+    if (on < 0) on = getenv("GE_DEBUG") != NULL;
+    if (on) write(2, s, strlen(s));
 }
 
 /* Frame-critical threads run under SCHED_FIFO by default: without it the

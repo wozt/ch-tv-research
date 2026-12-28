@@ -22,13 +22,19 @@ export PATH=$PIPDIR:/usr/bin:/bin:/sbin:/usr/sbin
 export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
 PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:$PIPDIR/omxshim.so
 
-# Logs live in /tmp (tmpfs): wiped on reboot, never grow on eMMC.
-OMXLOG=/tmp/fp-omx.log
-AUDIOLOG=/tmp/fp-audio.log
-DEMUXLOG=/tmp/fp-demux.log
+# No log files: decoder stderr is consumed live through a fifo by the
+# stats filter below (gate release + one-line summary). FP_DEBUG=1 tees
+# everything to /tmp/fp-*.log for troubleshooting; otherwise all process
+# output is discarded.
+if [ -n "${FP_DEBUG:-}" ]; then
+    OMXLOG=/tmp/fp-omx.log; AUDIOLOG=/tmp/fp-audio.log; DEMUXLOG=/tmp/fp-demux.log
+    : > "$OMXLOG"; : > "$AUDIOLOG"; : > "$DEMUXLOG"
+else
+    OMXLOG=; AUDIOLOG=/dev/null; DEMUXLOG=/dev/null
+fi
 
-decoder=0; audioplay=0; vprod=0; aprod=0
-VFIFO=; AFIFO=; GFIFO=
+decoder=0; audioplay=0; vprod=0; aprod=0; scons=0
+VFIFO=; AFIFO=; GFIFO=; SFIFO=
 fpstop() {
     pids=""
     for p in $decoder $audioplay $vprod $aprod; do
@@ -42,7 +48,7 @@ fpstop() {
 
 cleanup() {
     fpstop
-    rm -f "$VFIFO" "$AFIFO" "$GFIFO" 2>/dev/null
+    rm -f "$VFIFO" "$AFIFO" "$GFIFO" "$SFIFO" 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 
@@ -111,10 +117,12 @@ echo "play $FILE : ${VW}x${VH} (coded ${CW}x${CH}) @ ${FPSRAW} fps -> box ${WW}x
 VFIFO=$PIPDIR/fp-v-$$.fifo
 AFIFO=$PIPDIR/fp-a-$$.fifo
 GFIFO=$PIPDIR/fp-g-$$.fifo
-rm -f "$VFIFO" "$AFIFO" "$GFIFO"
+SFIFO=/tmp/fp-s-$$.fifo
+rm -f "$VFIFO" "$AFIFO" "$GFIFO" "$SFIFO"
 mknod "$VFIFO" p
 mknod "$AFIFO" p
 mknod "$GFIFO" p
+mknod "$SFIFO" p
 
 # Video: annexb stream copy via ffremux (this ffmpeg build lacks the h264
 # muxer). Audio: s16le 48k stereo via ffmpeg when present.
@@ -156,38 +164,43 @@ export GE_RT="${GE_RT:-1}"
 [ -n "${OMX_NOPACE:-}" ] && export OMX_NOPACE
 [ -n "${PCM_START_DELAY_US:-}" ] && export PCM_START_DELAY_US
 
-: > "$OMXLOG"
-LD_PRELOAD=$PRELOAD ./omx-fhd 2 "$VFIFO" 2 "$CW" "$CH" 0 0 "$VH" "$FPS" "$FPS" \
-    >"$OMXLOG" 2>&1 &
-decoder=$!
+# Stats/gate consumer: reads omx-fhd stderr live through SFIFO. Releases
+# the audio gate on OMX_FIRST (no polling), prints the one-line summary
+# at decoder EOF, and passes through any unexpected line (real errors).
+(
+    first=0; flip=""; stats=""
+    while IFS= read -r line; do
+        [ -n "$OMXLOG" ] && echo "$line" >>"$OMXLOG"
+        case "$line" in
+            OMX_FIRST*) [ "$first" = 0 ] && { first=1; echo x >&3; } ;;
+            "GE flipspan"*) flip="$line" ;;
+            OMX_STATS*) stats="$line" ;;
+            GE\ general*|GE\ caps*|GE\ pack*|GE\ frames*) ;;
+            \[*|iniparser:*|\(\*\)*|STALL*) ;;
+            *) echo "$line" >&2 ;;
+        esac
+    done <"$SFIFO"
+    SU=$(echo "$flip" | sed -n 's/.*flipspan=\([0-9]*\).*/\1/p')
+    SF=$(echo "$flip" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
+    EOS=$(echo "$stats" | sed -n 's/.*eos=\([0-9]*\).*/\1/p')
+    if [ -n "$SF" ] && [ -n "$SU" ] && [ "$SU" -gt 0 ] 2>/dev/null; then
+        awk -v n="$SF" -v us="$SU" -v eos="${EOS:-0}" \
+            'BEGIN{printf "done: %d frames in %.2fs = %.2f fps (%s)\n", n, us/1e6, n*1e6/us, (eos?"eos":"partial")}'
+    else
+        echo "done: decoder exited without frame stats"
+    fi
+) &
+scons=$!
 
-# Release the audio gate on the first decoded frame.
-i=0
-while [ $i -lt 300 ]; do
-    grep -aq OMX_FIRST "$OMXLOG" 2>/dev/null && break
-    kill -0 "$decoder" 2>/dev/null || break
-    sleep 0.1
-    i=$((i + 1))
-done
-echo x >&3 2>/dev/null || :
+LD_PRELOAD=$PRELOAD ./omx-fhd 2 "$VFIFO" 2 "$CW" "$CH" 0 0 "$VH" "$FPS" "$FPS" \
+    >/dev/null 2>"$SFIFO" &
+decoder=$!
 
 rc=0
 wait "$decoder" || rc=$?
 fpstop
 wait "$vprod" 2>/dev/null
 [ "$audioplay" != 0 ] && wait "$audioplay" 2>/dev/null
+[ "$scons" != 0 ] && wait "$scons" 2>/dev/null
 
-# One-line summary computed from the decoder stats in /tmp/fp-omx.log.
-STATS=$(grep -a 'OMX_STATS' "$OMXLOG" | tail -1)
-FLIP=$(grep -a 'GE flipspan' "$OMXLOG" | tail -1)
-NF=$(echo "$STATS" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
-EOS=$(echo "$STATS" | sed -n 's/.*eos=\([0-9]*\).*/\1/p')
-SF=$(echo "$FLIP" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
-SU=$(echo "$FLIP" | sed -n 's/.*flipspan=\([0-9]*\).*/\1/p')
-if [ -n "$SF" ] && [ -n "$SU" ] && [ "$SU" -gt 0 ] 2>/dev/null; then
-    awk -v n="$SF" -v us="$SU" -v eos="${EOS:-0}" \
-        'BEGIN{printf "done: %d frames in %.2fs = %.2f fps (%s)\n", n, us/1e6, n*1e6/us, (eos?"eos":"partial")}'
-else
-    echo "done: decoder exited rc=$rc (no stats)"
-fi
 exit "$rc"
