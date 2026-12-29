@@ -1,5 +1,20 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 29 (milestone) — MILESTONE: PIP + PSO MENU FULLY FUNCTIONAL.**
+> Remote control fully repaired via irserv **sniff mode** (commit
+> `02dbd64b8`): irserv observes event0 without EVIOCGRAB, stock input
+> path stays 100% native, grab is taken only while a bound program or
+> PSO session runs. Root cause of the dead SOURCE/SETTINGS keys was
+> DFB's broken keymap translation for the uinput proxy device —
+> bypassed entirely, no uinput/keymap/directfbrc dependency anymore.
+> Validated after cold boot: full remote (source/settings/apps) works.
+> Sequential resource handoff re-validated 6x: bouncy-ball 10 s
+> (~60 fps EOS) -> pso-menu ~10 s (transparent + CRT fx, clean TERM
+> teardown) -> repeat, ending with zero leftover processes and
+> dlidhold re-locked. eMMC fully backed up to
+> `backup_29_12_2026_0733/` (verified 3,909,091,328-byte mmcblk0
+> image + boot0/1 + 21 partition extracts); older backups purged.
+
 > **Dec 29 (later) — lifecycle cleanup pass + working CRT effect;
 > full cycle re-validated.** Applied the resource/lifecycle audit:
 > omxprobe signal handlers now install before `OMX_Init`,
