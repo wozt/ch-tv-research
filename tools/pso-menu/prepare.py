@@ -26,7 +26,9 @@ static bool tv_settings_save(const Launcher *s);
 static const char *launcher_open(Launcher *s, int index);
 """)
 ui = ui.replace('pso_toggle(p,(SDL_Rect){530,610,860,58},tv_tr("CRT / Sweet Spot FX"),&s->crt);',
-                'pso_key_value(p,(SDL_Rect){530,610,860,58},"CRT","Unavailable on this display");')
+                'pso_key_value(p,(SDL_Rect){530,610,860,58},"CRT","Unavailable on this display");\n'
+                '   pso_slider(p,(SDL_Rect){530,680,860,44},tv_tr("Bloom"),&s->bloom,0,100);')
+ui = ui.replace('int popup, slots[3]', 'int popup, bloom, slots[3]')
 ui = ui.replace('if(package_managed(s->context_app))package_record("launcher-info",apps[s->context_app].id,&package_draft);', '')
 (dest / "launcher.inc").write_text(ui)
 

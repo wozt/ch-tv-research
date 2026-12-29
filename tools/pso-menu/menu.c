@@ -73,6 +73,7 @@ static bool tv_settings_save(const Launcher *s) {
     SAVE(grid,s->grid);
     SAVE(glyphs,s->glyphs);
     SAVE(alpha,s->cyber_alpha);
+    SAVE(bloom,s->bloom);
     SAVE(keyboard,s->keyboard_mode);
 #undef SAVE
     int selection=app_at(s->grid_page*TV_CELLS+s->apps.selected+1);
@@ -105,6 +106,7 @@ static bool restore(Launcher *s,bool navigation) {
     s->grid=bounded(obj,"grid",0,1,1);
     s->glyphs=bounded(obj,"glyphs",0,1,1);
     s->cyber_alpha=bounded(obj,"alpha",0,100,25);
+    s->bloom=bounded(obj,"bloom",0,100,s->bloom);
     s->keyboard_mode=bounded(obj,"keyboard",0,2,0);
     for (int i=0;i<3;i++) {
         const char *id=json_string_value(json_array_get(json_object_get(obj,"favorites"),i));
@@ -206,7 +208,9 @@ int main(int argc,char **argv) {
     Launcher s={.theme=session.theme,.language=session.language,.opacity=session.opacity,
         .rate=session.rate==60?2:session.rate==30?1:0,.grid=true,.glyphs=true,
         .previous_app=-1,.slots={-1,-1,-1},.context_slot=-1,.cyber_on=session.cyber,
-        .alpha_available=session.transparent,.opacity_ratio=20,.cyber_alpha=25,.bindings=&input.bindings};
+        .alpha_available=session.transparent,.opacity_ratio=20,.cyber_alpha=25,
+        .bloom=(int)lroundf(fminf(fmaxf(session.crt_bloom,0.f),1.f)*100.f),
+        .bindings=&input.bindings};
     lap("config+registry");
     if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)) goto done;
     SDL_ClearError();
@@ -222,6 +226,7 @@ int main(int argc,char **argv) {
     if (session.crt_lines>1.f)  lines=session.crt_lines;
     if (session.crt_curve>0.f)  curve=session.crt_curve;
     if (session.crt_fringe>0.f) fringe=session.crt_fringe;
+    float bloom=session.crt_bloom;
     const char *scan_env=getenv("PSO_SCAN");
     if (scan_env) scan=strtof(scan_env,NULL);
     if (scan<0.f||scan>1.f||!isfinite(scan)) scan=0.f;
@@ -229,7 +234,8 @@ int main(int argc,char **argv) {
     if (lines<1.f||lines>4096.f||!isfinite(lines)) lines=1.f;
     if (curve<0.f||curve>2.f||!isfinite(curve)) curve=0.f;
     if (fringe<0.f||fringe>0.2f||!isfinite(fringe)) fringe=0.f;
-    display_effects(scan,vig,lines,curve,fringe);
+    if (bloom<0.f||bloom>1.f||!isfinite(bloom)) bloom=0.f;
+    display_effects(scan,vig,lines,curve,fringe,bloom);
     signal(SIGTERM,stop_menu);
 #ifdef PSO_TV
     renderer=pso_gl_renderer_create(W,H);
@@ -323,6 +329,11 @@ int main(int argc,char **argv) {
         Uint64 draw1=SDL_GetPerformanceCounter();
         SDL_RenderPresent(renderer);
         Uint64 present1=SDL_GetPerformanceCounter();
+        static int bloom_shown=-1;
+        if (s.bloom!=bloom_shown) {
+            bloom_shown=s.bloom;
+            display_set_bloom(s.bloom/100.f);
+        }
 #ifdef PSO_TV
         if (!display_frame_gl(pso_gl_canvas_texture(renderer))) goto done;
 #else
