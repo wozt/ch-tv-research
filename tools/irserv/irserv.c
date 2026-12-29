@@ -40,6 +40,10 @@
 #include <linux/input.h>
 #include "../uartlog/uartlog.h"
 #include <linux/uinput.h>
+#ifdef PSO_SESSION
+#include "../pso-menu/config.h"
+#include <sys/socket.h>
+#endif
 
 extern char **environ;
 
@@ -158,6 +162,81 @@ static int find_binding(int code){
     for(int i=0;i<nbinds;i++)if(binds[i].code==code)return i;
     return -1;
 }
+
+#ifdef PSO_SESSION
+static pid_t session_pid=-1;
+static int remote_fd=-1;
+static int shortcut=104;
+static int session_enabled;
+
+/* Never touch the input devices or wait for a graphics child here. */
+static void refresh_session(void){
+    static struct stat last;
+    struct stat st;
+    if(lstat(PSO_CONFIG,&st)){
+        session_enabled=0;
+        last.st_ino=0;
+        return;
+    }
+    if(last.st_ino==st.st_ino && last.st_mtim.tv_sec==st.st_mtim.tv_sec &&
+       last.st_mtim.tv_nsec==st.st_mtim.tv_nsec)return;
+    last=st;
+    Session cfg;
+    if(!read_config(&cfg,PSO_CONFIG)){
+        session_enabled=-1;
+        return;
+    }
+    shortcut=cfg.shortcut;
+    session_enabled=cfg.enabled;
+    json_decref(cfg.root);
+}
+
+static void start_session(void){
+    Session cfg;
+    if(!read_config(&cfg,PSO_CONFIG))return;
+    int pair[2];
+    if(cfg.enabled && cfg.shortcut==shortcut && trusted_binary(cfg.binary) &&
+       socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair)==0){
+        session_pid=fork();
+        if(session_pid==0){
+            close(pair[0]);
+            close(irfd);close(uifd);
+            if(ul_fd>=0)close(ul_fd);
+            char fd[24];snprintf(fd,sizeof fd,"%d",pair[1]);
+            if(fcntl(pair[1],F_SETFD,0))_exit(126);
+            char *args[]={(char *)cfg.binary,PSO_CONFIG,fd,NULL};
+            char *env[]={NULL};
+            execve(cfg.binary,args,env);
+            _exit(127);
+        }
+        close(pair[1]);
+        if(session_pid>0)remote_fd=pair[0];
+        else close(pair[0]);
+    }
+    json_decref(cfg.root);
+}
+
+static int route_session(const struct input_event *ev){
+    if(session_pid>0){
+        if(ev->type==EV_KEY && remote_fd>=0){
+            char msg[40];
+            int n=snprintf(msg,sizeof msg,"%u %d",ev->code,ev->value);
+            if(send(remote_fd,msg,n,MSG_DONTWAIT|MSG_NOSIGNAL)!=n){
+                close(remote_fd);remote_fd=-1;
+            }
+        }
+        return 1;
+    }
+    if(ev->type!=EV_KEY || dry_run)return 0;
+    if(ev->value==1)refresh_session();
+    if(session_enabled && ev->code==shortcut){
+        if(ev->value==1 && session_enabled>0 && !mire_active)start_session();
+        return 1;
+    }
+    int slot=find_binding(ev->code);
+    return mire_active && slot>=0 && binds[slot].pid<=0;
+}
+#endif
 
 /* toggle the program bound to keycode: SIGTERM if running, else spawn.
    Child gets LD_LIBRARY_PATH and its own /tmp/irserv_<code>.log. */
@@ -299,6 +378,12 @@ int main(int argc,char**argv){
     memset(&ev,0,sizeof ev);
     int nev=0;
     while(!stop){
+#ifdef PSO_SESSION
+        if(session_pid>0 && waitpid(session_pid,NULL,WNOHANG)==session_pid){
+            if(remote_fd>=0)close(remote_fd);
+            remote_fd=-1;session_pid=-1;
+        }
+#endif
         ssize_t r=read(irfd,&ev,sizeof ev);
         if(r<0){
             if(errno==EAGAIN||errno==EWOULDBLOCK){usleep(2000);continue;}
@@ -321,6 +406,9 @@ int main(int argc,char**argv){
            2=autorepeat; releases value 0 are ignored) */
         if(ev.type==EV_KEY && ev.value>=1)
             record_key((int)ev.code);
+#ifdef PSO_SESSION
+        if(route_session(&ev))continue;
+#endif
         if(ev.type==EV_KEY){
             int bi=find_binding((int)ev.code);
             if(bi>=0){
@@ -339,6 +427,9 @@ int main(int argc,char**argv){
             uinject(ev.type,ev.code,ev.value);
         nev++;
     }
+#ifdef PSO_SESSION
+    if(remote_fd>=0)close(remote_fd);
+#endif
     for(int i=0;i<nbinds;i++)if(binds[i].pid>0)kill(binds[i].pid,SIGTERM);
     if(uifd>=0){ioctl(uifd,UI_DEV_DESTROY);close(uifd);}
     close(irfd); /* releases EVIOCGRAB */

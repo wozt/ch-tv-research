@@ -4997,3 +4997,38 @@ Fullscreen<->box transitions still use the full `border_clear_once`
 path. Verified: 64/64 probe pixels clean across the whole window,
 user confirmed no flicker. Debug probe (`/tmp/ge-debug` pixel
 sampling) removed after verification.
+
+## DLID1 mode-lock root cause + broker (2026-12-29)
+
+"No ball" regression was NOT code: omx-fhd rebuilt from clean main is
+bit-identical to the binary that worked and failed identically.
+
+Root cause: chicken / sraf_browser (HbbTV engine, UART shows
+`SRAF_DFB_INFO::using dfb display_layer [1]`, pid 1814) holds DLID1's
+MODE lock transiently — `SetConfiguration` -> `DFB_ERR_BUSY "Resource
+is locked!"` while active, `regions` stays 0 (mode lock, not region
+occupancy). omx-fhd's `ge_open_real` uses ADMINISTRATIVE + one-shot
+resize; on failure it silently renders into the native 1280x720
+surface, hits `GE surf too small`, and dies video-only (audio plays).
+
+Coop matrix (setcfg probe): SHARED can't configure; ADMINISTRATIVE is
+blocked by the transient lock; EXCLUSIVE sets OK but flips are never
+composited (1860 frames @59.99fps invisible) — EXCLUSIVE is
+config-only, never render, and correlates with the two TV crashes.
+
+Lock is state-dependent: free right after cold boot (PIP verified
+working in that window), held once sraf_browser/chicken is active.
+
+Fix: `tools/dlidhold/` boot daemon — ADMIN on layer 1, asserts
+1920x1080 + DLBM_TRIPLE, yields (full Release) on pso `.lock` flock /
+`/home/chiq/dlid1.d/` lease flocks / regions>0, re-locks ~100 ms after.
+omx-fhd skips resize when layer already matches -> no SetConfiguration
+-> immune to the lock. See analysis/video_display/DLID1_BROKER.md.
+
+Sequential handoff VALIDATED (same day, post-reboot): dlidhold held
+1920x1080 triple; bouncy-ball 59.94fps visible -> psolaunch opened
+pso-supervisor+pso-menu (main build) -> `dlidhold: yield (lease/pso)`
+-> menu visible -> TERM -> `dlidhold: re-locked` ~100ms -> second
+bouncy-ball 59.58fps visible. FastLogo.sh now exports
+PATH=/home/chiq/bin and watchdogs dlidhold (/tmp/dlidhold.off kill
+switch, 5s respawn).

@@ -18,6 +18,11 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include "font8x8_basic.h"
+#ifdef PSO_PATTERN
+#include <signal.h>
+static volatile sig_atomic_t request_exit;
+static void pattern_stop(int sig){request_exit=sig;}
+#endif
 
 static void usage(FILE*f,const char*p){
     fprintf(f,
@@ -509,6 +514,10 @@ static void tex_upload(GLuint tex,Bmp*b){
 }
 
 int main(int argc,char**argv){
+#ifdef PSO_PATTERN
+    signal(SIGTERM,pattern_stop);
+    signal(SIGINT,pattern_stop);
+#endif
     int secs=0,width=0,dlid=DLID_PRIMARY,info=0;
     int parity=-1,buffermode=-1,coop=DLSCL_SHARED;
     int have_parity=0,have_bm=0;
@@ -627,6 +636,9 @@ int main(int argc,char**argv){
     win->GetSurface(win,&surf);
     printf("dfb window %dx%d\n",W,H);fflush(stdout);
 
+    EGLContext ctx=EGL_NO_CONTEXT;
+    EGLSurface es=EGL_NO_SURFACE;
+    int result=1;
     EGLDisplay dpy=EGL_NO_DISPLAY;int di=-1;
     EGLNativeDisplayType nd[5]={(EGLNativeDisplayType)dfb,(EGLNativeDisplayType)layer,
         (EGLNativeDisplayType)win,(EGLNativeDisplayType)surf,(EGLNativeDisplayType)NULL};
@@ -638,14 +650,14 @@ int main(int argc,char**argv){
                      EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
     EGLConfig cfg;EGLint ncfg=0;
     if(!eglChooseConfig(dpy,cfgAtt,&cfg,1,&ncfg)||ncfg<1){fprintf(stderr,"cfg err=%x\n",eglGetError());goto out;}
-    EGLSurface es=EGL_NO_SURFACE;int si=-1;
+    int si=-1;
     EGLNativeWindowType nw[4]={(EGLNativeWindowType)surf,(EGLNativeWindowType)win,
         (EGLNativeWindowType)dfb,(EGLNativeWindowType)NULL};
     for(int i=0;i<4&&es==EGL_NO_SURFACE;i++){es=eglCreateWindowSurface(dpy,cfg,nw[i],NULL);if(es==EGL_NO_SURFACE)eglGetError();else si=i;}
     if(es==EGL_NO_SURFACE){fprintf(stderr,"no EGL surface\n");goto out;}
     printf("egl dpy idx=%d win idx=%d\n",di,si);fflush(stdout);
     EGLint ctxAtt[]={EGL_CONTEXT_CLIENT_VERSION,2,EGL_NONE};
-    EGLContext ctx=eglCreateContext(dpy,cfg,EGL_NO_CONTEXT,ctxAtt);
+    ctx=eglCreateContext(dpy,cfg,EGL_NO_CONTEXT,ctxAtt);
     if(ctx==EGL_NO_CONTEXT){fprintf(stderr,"ctx err=%x\n",eglGetError());goto out;}
     if(!eglMakeCurrent(dpy,es,es,ctx)){fprintf(stderr,"makeCurrent err=%x\n",eglGetError());goto out;}
     printf("GL %s | %s\n",glGetString(GL_VENDOR),glGetString(GL_RENDERER));fflush(stdout);
@@ -700,6 +712,9 @@ int main(int argc,char**argv){
     struct timeval tv0,tv1,tv2;gettimeofday(&tv0,NULL);
     double t0=tv0.tv_sec+tv0.tv_usec*1e-6,fps_t=t0,fps=0,swap_t=0;long fc=0;int frame=0;
     for(;;){
+#ifdef PSO_PATTERN
+        if(request_exit)break;
+#endif
         gettimeofday(&tv1,NULL);
         double now=tv1.tv_sec+tv1.tv_usec*1e-6;
         /* poll keyfile every ~150 ms (tmpfs read is cheap) */
@@ -722,7 +737,7 @@ int main(int argc,char**argv){
         glUniform1f(u_fps,(float)fps);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         gettimeofday(&tv2,NULL);
-        eglSwapBuffers(dpy,es);
+        if(!eglSwapBuffers(dpy,es)){bmp_free(&panel);goto out;}
         struct timeval tv3;gettimeofday(&tv3,NULL);
         swap_t+=(tv3.tv_sec+tv3.tv_usec*1e-6)-(tv2.tv_sec+tv2.tv_usec*1e-6);
         fc++;frame++;
@@ -735,10 +750,15 @@ int main(int argc,char**argv){
     }
     printf("done %d frames\n",frame);fflush(stdout);
     bmp_free(&panel);
-    eglMakeCurrent(dpy,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
-    eglDestroySurface(dpy,es);eglTerminate(dpy);
+    result=0;
 out:
+    if(dpy!=EGL_NO_DISPLAY){
+        eglMakeCurrent(dpy,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
+        if(ctx!=EGL_NO_CONTEXT)eglDestroyContext(dpy,ctx);
+        if(es!=EGL_NO_SURFACE)eglDestroySurface(dpy,es);
+        eglTerminate(dpy);
+    }
     if(surf)surf->Release(surf);if(win)win->Release(win);
     if(layer)layer->Release(layer);if(dfb)dfb->Release(dfb);
-    return 0;
+    return result;
 }

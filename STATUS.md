@@ -1,5 +1,25 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 29 — "no ball" root-caused: DLID1 mode lock, not a code
+> regression; sequential handoff VALIDATED end-to-end.** Rebuilt-from-
+> HEAD omx-fhd (bit-identical to the working binary) failed the same
+> way => environmental. chicken / sraf_browser holds DLID1's *mode*
+> lock transiently ("Resource is locked" on SetConfiguration;
+> `regions` stays 0). Fix: `tools/dlidhold/` — a boot-time broker
+> daemon (wired into FastLogo.sh, `/home/chiq/bin/` now on PATH)
+> that holds DLID1 at 1920x1080+TRIPLE under ADMINISTRATIVE and
+> yields fully (layer Release) to lease holders
+> (`/home/chiq/dlid1.d/*.lock` flocks), pso-menu sessions (`.lock`
+> probe) and any client with regions; re-locks ~100 ms after they
+> leave. Verified live: bouncy-ball 59.9fps -> pso-menu opened
+> (dlidhold `yield (lease/pso)`) -> closed (`re-locked`) ->
+> bouncy-ball 59.6fps, all visible. omx-fhd skips its resize when
+> the layer is already 1080p. Method audit + lifecycle findings:
+> `analysis/video_display/DLID1_BROKER.md`. WIP branch
+> `wip/dec29-ge-720p-fallback` quarantines the 720p-surface fallback
+> + pso-menu direct-layer experiments (never visually validated —
+> do not ship).
+
 > **Dec 29 — bouncy-ball video now spins with the ball, 60 fps.**
 > The inscribed disc is rotated in-plane by the accumulated spin angle
 > (`b_angle += b_w*dt`, NN sampling). Rotation + disc snapshot run
