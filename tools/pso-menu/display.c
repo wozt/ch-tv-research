@@ -35,6 +35,7 @@ static bool bloom_failed;
 static GLuint scene_prog,scene_tex,scene_fbo;
 static const int scene_w=1280,scene_h=720;
 static bool fast_mode,scene_failed;
+static float warp_x_u=0.0276f,warp_y_u=0.0414f,corner_u=0.0001f;
 
 static bool shader_into(GLuint prog,GLenum type,const char *src) {
     GLuint id=glCreateShader(type);
@@ -253,13 +254,17 @@ bool display_open(int width,int height,int layer_index) {
         !shader_into(program,GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 uv; uniform sampler2D ui;"
         "uniform sampler2D bloom;"
-        "uniform float scan,vig,lines,curve,fringe,bloom_amt,gamma;"
-        "vec2 warp(vec2 uv){vec2 d=uv-vec2(0.5);return vec2(0.5)+d*(1.0+curve*dot(d,d));}"
+        "uniform float scan,vig,lines,curve,fringe,bloom_amt,gamma,warp_x,warp_y,corner;"
+        "vec2 warp(vec2 uv){vec2 p=(uv-vec2(0.5))*2.0;"
+        "p*=vec2(1.0+p.y*p.y*warp_x,1.0+p.x*p.x*warp_y);return p*0.5+0.5;}"
         "void main(){vec2 d=uv-vec2(0.5);"
         "float r2=dot(d,d);"
         "vec2 w=curve>0.001?warp(uv):uv;"
         "float od=max(max(-w.x,w.x-1.0),max(-w.y,w.y-1.0));"
         "float edge=1.0-step(0.0002,od);"
+        "if(curve>0.001&&edge>0.5){vec2 corn=min(w,vec2(1.0)-w);"
+        "corn.x=corner/max(corn.x,0.000001);"
+        "edge=corn.y>corn.x?1.0:0.0;}"
         "vec4 c;"
         "if(fringe>0.001){float ca=fringe*r2;"
         "c.r=texture2D(ui,w+vec2(ca,0.)).r;"
@@ -274,7 +279,8 @@ bool display_open(int width,int height,int layer_index) {
         "float bx=smoothstep(0.0,0.02,uv.x)*smoothstep(1.0,0.98,uv.x);"
         "float by=smoothstep(0.0,0.02,uv.y)*smoothstep(1.0,0.98,uv.y);"
         "c.rgb+=texture2D(bloom,w).rgb*bloom_amt*2.0*edge*bx*by;}"
-        "c.a*=edge;"
+        "c.rgb=mix(vec3(0.0),c.rgb,edge);"
+        "c.a=mix(1.0,c.a*edge,edge);"
         "if(gamma<0.999||gamma>1.001)c.rgb=pow(max(c.rgb,vec3(0.0)),vec3(1.0/gamma));"
         "gl_FragColor=c;}")) return false;
     glBindAttribLocation(program,0,"xy");
@@ -285,6 +291,9 @@ bool display_open(int width,int height,int layer_index) {
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program,"bloom"),1);
     glUniform1f(glGetUniformLocation(program,"gamma"),1.0f);
+    glUniform1f(glGetUniformLocation(program,"warp_x"),warp_x_u);
+    glUniform1f(glGetUniformLocation(program,"warp_y"),warp_y_u);
+    glUniform1f(glGetUniformLocation(program,"corner"),corner_u);
     display_w=info.width;display_h=info.height;
     glUseProgram(program);
     glViewport(0,0,info.width,info.height);
@@ -348,6 +357,19 @@ void display_set_gamma(float gamma) {
     if (program) {
         glUseProgram(program);
         glUniform1f(glGetUniformLocation(program,"gamma"),gamma);
+    }
+}
+
+void display_set_warp(float wx,float wy,float corner) {
+    if (wx<0.f||wx>0.08f||!isfinite(wx)) wx=0.0276f;
+    if (wy<0.f||wy>0.10f||!isfinite(wy)) wy=0.0414f;
+    if (corner<0.f||corner>0.02f||!isfinite(corner)) corner=0.0001f;
+    warp_x_u=wx;warp_y_u=wy;corner_u=corner;
+    if (program) {
+        glUseProgram(program);
+        glUniform1f(glGetUniformLocation(program,"warp_x"),wx);
+        glUniform1f(glGetUniformLocation(program,"warp_y"),wy);
+        glUniform1f(glGetUniformLocation(program,"corner"),corner);
     }
 }
 
@@ -468,6 +490,7 @@ void display_set_scan(float scan) { (void)scan; }
 void display_set_fast(int fast) { (void)fast; }
 void display_set_gamma(float gamma) { (void)gamma; }
 bool display_is_direct(void) { return false; }
+void display_set_warp(float wx,float wy,float corner) { (void)wx;(void)wy;(void)corner; }
 bool display_frame(SDL_Surface *s) {
     (void)s;
     return false;

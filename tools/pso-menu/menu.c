@@ -263,6 +263,7 @@ int main(int argc,char **argv) {
     if (fringe<0.f||fringe>0.2f||!isfinite(fringe)) fringe=0.f;
     if (bloom<0.f||bloom>1.f||!isfinite(bloom)) bloom=0.f;
     display_effects(scan,vig,lines,curve,fringe,bloom);
+    display_set_warp(preset.warp_x/10000.f,preset.warp_y/10000.f,preset.corner/10000.f);
     signal(SIGTERM,stop_menu);
 #ifdef PSO_TV
     renderer=pso_gl_renderer_create(w,h);
