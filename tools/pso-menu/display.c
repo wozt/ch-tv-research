@@ -5,6 +5,7 @@
 #include <GLES2/gl2.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static IDirectFB *dfb;
 static IDirectFBDisplayLayer *layer;
@@ -15,6 +16,8 @@ static EGLSurface target=EGL_NO_SURFACE;
 static EGLContext context=EGL_NO_CONTEXT;
 static GLuint texture,program;
 static int display_w,display_h;
+static int orig_w,orig_h;
+static bool direct_mode;
 static const GLfloat quad[]={-1,-1,1,-1,-1,1,1,1};
 
 /* Bloom: canvas -> quarter-res brightpass -> H blur -> V blur -> add in
@@ -25,6 +28,13 @@ static GLuint bloom_tex[2],bloom_fbo[2];
 static int bloom_w,bloom_h;
 static float bloom_amt;
 static bool bloom_failed;
+
+/* Fast mode: the composite shader renders into a 720p FBO, then a plain
+   blit upscales to the layer. ~4x fewer fragment shader pixels; the
+   setting is live-switchable because nothing is reallocated. */
+static GLuint scene_prog,scene_tex,scene_fbo;
+static const int scene_w=1280,scene_h=720;
+static bool fast_mode,scene_failed;
 
 static bool shader_into(GLuint prog,GLenum type,const char *src) {
     GLuint id=glCreateShader(type);
@@ -80,6 +90,11 @@ static const char *DOWN_FS=
     "float k=max(lm-0.5,0.0)*2.0;"
     "gl_FragColor=vec4(col*k,1.0);}";
 
+static const char *BLIT_FS=
+    "precision mediump float; varying vec2 uv;"
+    "uniform sampler2D src;"
+    "void main(){gl_FragColor=texture2D(src,uv);}";
+
 static const char *BLUR_FS=
     "precision mediump float; varying vec2 uv;"
     "uniform sampler2D src; uniform vec2 dir;"
@@ -104,7 +119,9 @@ static bool ensure_bloom(void) {
     blur_dir=glGetUniformLocation(blur_prog,"dir");
     glUseProgram(down_prog);
     glUniform1i(glGetUniformLocation(down_prog,"src"),0);
-    glUniform2f(down_px,1.f/display_w,1.f/display_h);
+    /* px = half a bloom texel in uv units: tap spread stays ~4 src px
+       regardless of canvas supersampling. */
+    glUniform2f(down_px,0.5f/bloom_w,0.5f/bloom_h);
     glUseProgram(blur_prog);
     glUniform1i(glGetUniformLocation(blur_prog,"src"),0);
     for (int i=0;i<2;i++) {
@@ -123,6 +140,31 @@ static bool ensure_bloom(void) {
             bloom_failed=true;
             return false;
         }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    return true;
+}
+
+static bool ensure_scene(void) {
+    if (scene_tex) return true;
+    if (scene_failed) return false;
+    scene_prog=link_program(PASS_VS,BLIT_FS);
+    if (!scene_prog) { scene_failed=true; return false; }
+    glUseProgram(scene_prog);
+    glUniform1i(glGetUniformLocation(scene_prog,"src"),0);
+    glGenTextures(1,&scene_tex);
+    glBindTexture(GL_TEXTURE_2D,scene_tex);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,scene_w,scene_h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    glGenFramebuffers(1,&scene_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER,scene_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,scene_tex,0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
+        scene_failed=true;
+        return false;
     }
     glBindFramebuffer(GL_FRAMEBUFFER,0);
     return true;
@@ -148,17 +190,50 @@ static bool fx_pass(GLuint prog,GLuint src_tex,GLuint fbo,int w,int h,
 bool display_open(int width,int height,int layer_index) {
     DFBDisplayLayerConfig info;
     if (DirectFBInit(NULL,NULL) || DirectFBCreate(&dfb) ||
-        dfb->GetDisplayLayer(dfb,layer_index,&layer) ||
-        layer->SetCooperativeLevel(layer,DLSCL_SHARED) ||
-        layer->GetConfiguration(layer,&info) || info.width<=0 || info.height<=0)
-        return false;
-    fprintf(stderr,"PSO canvas %dx%d, DirectFB layer %dx%d\n",width,height,info.width,info.height);
+        dfb->GetDisplayLayer(dfb,layer_index,&layer)) return false;
+    /* Fast path on DLID1 (same idea as tools/pip/fhd_ge.c): layer-direct
+       surface, no window manager, triple-buffered flips at the 60 Hz
+       hardware overlay rate. dlidhold yields the layer during pso
+       sessions; we take admin and assert 1080p30. PSO_DFB_WINDOW=1
+       forces the old windowed path for comparison. */
+    bool direct = layer_index!=0 && !getenv("PSO_DFB_WINDOW");
+    direct_mode=direct;
+    if (direct) {
+        layer->SetCooperativeLevel(layer,DLSCL_ADMINISTRATIVE);
+        DFBDisplayLayerConfig lc;
+        if (layer->GetConfiguration(layer,&lc)==DFB_OK) {
+            orig_w=lc.width;orig_h=lc.height;
+            int ch=0;
+            if (lc.width!=1920||lc.height!=1080) {
+                lc.flags=DLCONF_WIDTH|DLCONF_HEIGHT;
+                lc.width=1920;lc.height=1080;ch=1;
+            }
+            if (lc.buffermode!=DLBM_TRIPLE) {
+                lc.flags|=DLCONF_BUFFERMODE;lc.buffermode=DLBM_TRIPLE;ch=1;
+            }
+            if (ch) {
+                DFBDisplayLayerConfigFlags failed=0;
+                if (layer->TestConfiguration(layer,&lc,&failed)==DFB_OK)
+                    layer->SetConfiguration(layer,&lc);
+            }
+        }
+        if (layer->GetConfiguration(layer,&info)!=DFB_OK ||
+            info.width<=0 || info.height<=0) return false;
+    } else if (layer->SetCooperativeLevel(layer,DLSCL_SHARED) ||
+               layer->GetConfiguration(layer,&info) ||
+               info.width<=0 || info.height<=0) return false;
+    fprintf(stderr,"PSO canvas %dx%d, DirectFB layer %dx%d%s\n",
+            width,height,info.width,info.height,direct?" direct":"");
+    if (direct) {
+        if (layer->GetSurface(layer,&surface)) return false;
+    } else {
     DFBWindowDescription w={
         .flags=DWDESC_CAPS|DWDESC_WIDTH|DWDESC_HEIGHT|DWDESC_PIXELFORMAT|DWDESC_POSX|DWDESC_POSY,
         .caps=DWCAPS_ALPHACHANNEL|DWCAPS_NODECORATION|DWCAPS_NOFOCUS,
         .width=info.width,.height=info.height,.pixelformat=DSPF_ARGB
     };
     if (layer->CreateWindow(layer,&w,&window) || window->GetSurface(window,&surface)) return false;
+    }
     display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
     EGLConfig config;
     EGLint n;
@@ -178,25 +253,29 @@ bool display_open(int width,int height,int layer_index) {
         !shader_into(program,GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 uv; uniform sampler2D ui;"
         "uniform sampler2D bloom;"
-        "uniform float scan,vig,lines,curve,fringe,bloom_amt;"
+        "uniform float scan,vig,lines,curve,fringe,bloom_amt,gamma;"
         "vec2 warp(vec2 uv){vec2 d=uv-vec2(0.5);return vec2(0.5)+d*(1.0+curve*dot(d,d));}"
         "void main(){vec2 d=uv-vec2(0.5);"
         "float r2=dot(d,d);"
-        "vec2 w=warp(uv);"
+        "vec2 w=curve>0.001?warp(uv):uv;"
         "float od=max(max(-w.x,w.x-1.0),max(-w.y,w.y-1.0));"
         "float edge=1.0-step(0.0002,od);"
-        "float ca=fringe*r2;"
         "vec4 c;"
+        "if(fringe>0.001){float ca=fringe*r2;"
         "c.r=texture2D(ui,w+vec2(ca,0.)).r;"
         "vec4 g=texture2D(ui,w);"
-        "c.g=g.g; c.a=g.a;"
-        "c.b=texture2D(ui,w-vec2(ca,0.)).b;"
-        "float s=1.0-scan*0.5*(0.5+0.5*sin(uv.y*lines*6.2831853));"
+        "c.g=g.g;c.a=g.a;"
+        "c.b=texture2D(ui,w-vec2(ca,0.)).b;}"
+        "else c=texture2D(ui,w);"
+        "float s=1.0;"
+        "if(scan>0.001){float t=1.0-abs(fract(uv.y*lines)*2.0-1.0);s=1.0-scan*0.5*t;}"
+        "c.rgb*=s*(1.0-vig*r2*1.6)*edge;"
+        "if(bloom_amt>0.001){"
         "float bx=smoothstep(0.0,0.02,uv.x)*smoothstep(1.0,0.98,uv.x);"
         "float by=smoothstep(0.0,0.02,uv.y)*smoothstep(1.0,0.98,uv.y);"
-        "c.rgb*=s*(1.0-vig*r2*1.6)*edge;"
-        "c.rgb+=texture2D(bloom,w).rgb*bloom_amt*2.0*edge*bx*by;"
+        "c.rgb+=texture2D(bloom,w).rgb*bloom_amt*2.0*edge*bx*by;}"
         "c.a*=edge;"
+        "if(gamma<0.999||gamma>1.001)c.rgb=pow(max(c.rgb,vec3(0.0)),vec3(1.0/gamma));"
         "gl_FragColor=c;}")) return false;
     glBindAttribLocation(program,0,"xy");
     glLinkProgram(program);
@@ -205,6 +284,7 @@ bool display_open(int width,int height,int layer_index) {
     if (!linked) return false;
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program,"bloom"),1);
+    glUniform1f(glGetUniformLocation(program,"gamma"),1.0f);
     display_w=info.width;display_h=info.height;
     glUseProgram(program);
     glViewport(0,0,info.width,info.height);
@@ -217,7 +297,7 @@ bool display_open(int width,int height,int layer_index) {
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
-    return glGetError()==GL_NO_ERROR && !window->RaiseToTop(window);
+    return glGetError()==GL_NO_ERROR && (direct || !window->RaiseToTop(window));
 }
 
 void display_effects(float scan,float vig,float lines,float curve,float fringe,float bloom) {
@@ -243,24 +323,54 @@ void display_set_bloom(float bloom) {
     }
 }
 
+void display_set_curve(float curve) {
+    if (curve<0.f||curve>2.f||!isfinite(curve)) curve=0.f;
+    if (program) {
+        glUseProgram(program);
+        glUniform1f(glGetUniformLocation(program,"curve"),curve);
+    }
+}
+
+void display_set_scan(float scan) {
+    if (scan<0.f||scan>1.f||!isfinite(scan)) scan=0.f;
+    if (program) {
+        glUseProgram(program);
+        glUniform1f(glGetUniformLocation(program,"scan"),scan);
+    }
+}
+
+void display_set_fast(int fast) { fast_mode=fast!=0; }
+
+bool display_is_direct(void) { return direct_mode; }
+
+void display_set_gamma(float gamma) {
+    if (gamma<0.5f||gamma>2.f||!isfinite(gamma)) gamma=1.f;
+    if (program) {
+        glUseProgram(program);
+        glUniform1f(glGetUniformLocation(program,"gamma"),gamma);
+    }
+}
+
 bool display_frame(SDL_Surface *s) {
     static bool visible;
     if (s->pitch!=s->w*4) return false;
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,s->w,s->h,GL_RGBA,GL_UNSIGNED_BYTE,s->pixels);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     if (glGetError()!=GL_NO_ERROR || !eglSwapBuffers(display,target)) return false;
-    if (!visible) visible=window->SetOpacity(window,255)==DFB_OK;
+    if (!visible) visible=window ? window->SetOpacity(window,255)==DFB_OK : true;
     return visible;
 }
 
-bool display_frame_gl(unsigned int src) {
+bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
     static bool visible;
+    (void)tex_w;(void)tex_h;
     bool bloom=bloom_amt>0.f && ensure_bloom() &&
         fx_pass(down_prog,src,bloom_fbo[0],bloom_w,bloom_h,-1,0.f,0.f) &&
         fx_pass(blur_prog,bloom_tex[0],bloom_fbo[1],bloom_w,bloom_h,blur_dir,1.f/bloom_w,0.f) &&
         fx_pass(blur_prog,bloom_tex[1],bloom_fbo[0],bloom_w,bloom_h,blur_dir,0.f,1.f/bloom_h);
-    glBindFramebuffer(GL_FRAMEBUFFER,0);
-    glViewport(0,0,display_w,display_h);
+    bool fast=fast_mode && ensure_scene();
+    glBindFramebuffer(GL_FRAMEBUFFER,fast?scene_fbo:0);
+    glViewport(0,0,fast?scene_w:display_w,fast?scene_h:display_h);
     glUseProgram(program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,src);
@@ -274,8 +384,18 @@ bool display_frame_gl(unsigned int src) {
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    if (fast) {
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glViewport(0,0,display_w,display_h);
+        glUseProgram(scene_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,scene_tex);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    }
     if (glGetError()!=GL_NO_ERROR || !eglSwapBuffers(display,target)) return false;
-    if (!visible) visible=window->SetOpacity(window,255)==DFB_OK;
+    if (!visible) visible=window ? window->SetOpacity(window,255)==DFB_OK : true;
     return visible;
 }
 
@@ -287,6 +407,9 @@ bool display_close(void) {
             if (program) glDeleteProgram(program);
             if (down_prog) glDeleteProgram(down_prog);
             if (blur_prog) glDeleteProgram(blur_prog);
+            if (scene_prog) glDeleteProgram(scene_prog);
+            if (scene_fbo) glDeleteFramebuffers(1,&scene_fbo);
+            if (scene_tex) glDeleteTextures(1,&scene_tex);
             for (int i=0;i<2;i++) {
                 if (bloom_fbo[i]) glDeleteFramebuffers(1,&bloom_fbo[i]);
                 if (bloom_tex[i]) glDeleteTextures(1,&bloom_tex[i]);
@@ -298,9 +421,34 @@ bool display_close(void) {
         if (target!=EGL_NO_SURFACE) ok &= eglDestroySurface(display,target);
         ok &= eglTerminate(display);
     }
-    if (surface) ok &= !surface->Release(surface);
+    if (surface) {
+        /* The hardware keeps scanning the last flipped buffer after we
+           die: leave a fully transparent black frame, then drop the
+           layer opacity (direct path only — on the windowed path the
+           layer is shared and must stay visible). */
+        void *p=NULL;
+        int pitch=0;
+        if (surface->Lock(surface,DSLF_WRITE,&p,&pitch)==DFB_OK && p) {
+            memset(p,0,(size_t)pitch*display_h);
+            surface->Unlock(surface);
+            surface->Flip(surface,NULL,(DFBSurfaceFlipFlags)0);
+        }
+        ok &= !surface->Release(surface);
+    }
+    if (direct_mode && layer) layer->SetOpacity(layer,0);
     if (window) ok &= !window->Release(window);
-    if (layer) ok &= !layer->Release(layer);
+    if (layer) {
+        if (direct_mode && orig_w && orig_h &&
+            (orig_w!=display_w || orig_h!=display_h)) {
+            DFBDisplayLayerConfig lc;
+            if (layer->GetConfiguration(layer,&lc)==DFB_OK) {
+                lc.flags=DLCONF_WIDTH|DLCONF_HEIGHT;
+                lc.width=orig_w;lc.height=orig_h;
+                layer->SetConfiguration(layer,&lc);
+            }
+        }
+        ok &= !layer->Release(layer);
+    }
     if (dfb) ok &= !dfb->Release(dfb);
     return ok;
 }
@@ -315,12 +463,17 @@ void display_effects(float scan,float vig,float lines,float curve,float fringe,f
     (void)scan;(void)vig;(void)lines;(void)curve;(void)fringe;(void)bloom;
 }
 void display_set_bloom(float bloom) { (void)bloom; }
+void display_set_curve(float curve) { (void)curve; }
+void display_set_scan(float scan) { (void)scan; }
+void display_set_fast(int fast) { (void)fast; }
+void display_set_gamma(float gamma) { (void)gamma; }
+bool display_is_direct(void) { return false; }
 bool display_frame(SDL_Surface *s) {
     (void)s;
     return false;
 }
-bool display_frame_gl(unsigned int tex) {
-    (void)tex;
+bool display_frame_gl(unsigned int tex,int w,int h) {
+    (void)tex;(void)w;(void)h;
     return false;
 }
 bool display_close(void) {

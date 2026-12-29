@@ -74,6 +74,17 @@ static bool tv_settings_save(const Launcher *s) {
     SAVE(glyphs,s->glyphs);
     SAVE(alpha,s->cyber_alpha);
     SAVE(bloom,s->bloom);
+    SAVE(lines,s->lines);
+    SAVE(barrel,s->barrel);
+    SAVE(scan_amt,s->scan_amt);
+    SAVE(fps_counter,s->fps_counter);
+    SAVE(bloom_on,s->bloom_on);
+    SAVE(scan_on,s->scan_on);
+    SAVE(render_fast,s->render_fast);
+    SAVE(panel_gap,s->panel_gap);
+    SAVE(gamma,s->gamma);
+    SAVE(display_path,s->display_path);
+    SAVE(gamma_on,s->gamma_on);
     SAVE(keyboard,s->keyboard_mode);
 #undef SAVE
     int selection=app_at(s->grid_page*TV_CELLS+s->apps.selected+1);
@@ -107,6 +118,17 @@ static bool restore(Launcher *s,bool navigation) {
     s->glyphs=bounded(obj,"glyphs",0,1,1);
     s->cyber_alpha=bounded(obj,"alpha",0,100,25);
     s->bloom=bounded(obj,"bloom",0,100,s->bloom);
+    s->lines=bounded(obj,"lines",0,10,s->lines);
+    s->barrel=bounded(obj,"barrel",0,1,s->barrel);
+    s->scan_amt=bounded(obj,"scan_amt",0,100,s->scan_amt);
+    s->fps_counter=bounded(obj,"fps_counter",0,1,s->fps_counter);
+    s->bloom_on=bounded(obj,"bloom_on",0,1,s->bloom_on);
+    s->scan_on=bounded(obj,"scan_on",0,1,s->scan_on);
+    s->render_fast=bounded(obj,"render_fast",0,1,s->render_fast);
+    s->panel_gap=bounded(obj,"panel_gap",0,200,s->panel_gap);
+    s->gamma=bounded(obj,"gamma",50,200,s->gamma);
+    s->display_path=bounded(obj,"display_path",0,1,s->display_path);
+    s->gamma_on=bounded(obj,"gamma_on",0,1,s->gamma_on);
     s->keyboard_mode=bounded(obj,"keyboard",0,2,0);
     for (int i=0;i<3;i++) {
         const char *id=json_string_value(json_array_get(json_object_get(obj,"favorites"),i));
@@ -210,11 +232,16 @@ int main(int argc,char **argv) {
         .previous_app=-1,.slots={-1,-1,-1},.context_slot=-1,.cyber_on=session.cyber,
         .alpha_available=session.transparent,.opacity_ratio=20,.cyber_alpha=25,
         .bloom=(int)lroundf(fminf(fmaxf(session.crt_bloom,0.f),1.f)*100.f),
+        .barrel=true,.lines=preset.thickness>10?10:(preset.thickness<0?0:preset.thickness),
+        .scan_amt=(int)lroundf(fminf(fmaxf(session.crt_scan,0.f),1.f)*100.f),
+        .fps_counter=false,.bloom_on=true,.scan_on=true,.render_fast=0,
+        .panel_gap=100,.gamma=100,.display_path=0,.gamma_on=true,
         .bindings=&input.bindings};
     lap("config+registry");
+    tv_settings_load(&s);
     if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)) goto done;
     SDL_ClearError();
-    if (!display_open(w,h,session.height==720?1:0)) { fprintf(stderr,"PSO display open failed\n"); goto done; }
+    if (!display_open(w,h,s.display_path?0:1)) { fprintf(stderr,"PSO display open failed\n"); goto done; }
     lap("display_open");
     float scan=session.crt?0.85f:0.f;
     float vig=scan*0.5f;
@@ -238,7 +265,7 @@ int main(int argc,char **argv) {
     display_effects(scan,vig,lines,curve,fringe,bloom);
     signal(SIGTERM,stop_menu);
 #ifdef PSO_TV
-    renderer=pso_gl_renderer_create(W,H);
+    renderer=pso_gl_renderer_create(w,h);
     if (!renderer || SDL_RenderSetLogicalSize(renderer,W,H)) goto done;
 #else
     surface=SDL_CreateRGBSurfaceWithFormat(0,w,h,32,SDL_PIXELFORMAT_RGBA32);
@@ -263,6 +290,8 @@ int main(int argc,char **argv) {
     int language=-1,color=-1;
     bool ready=false;
     unsigned frames=0;
+    Uint64 fps_window=SDL_GetPerformanceCounter();
+    unsigned fps_count=0,fps_value=0;
     Uint32 started=SDL_GetTicks();
     bench=getenv("PSO_BENCH")!=NULL;
     bench_freq=SDL_GetPerformanceFrequency();
@@ -324,23 +353,57 @@ int main(int argc,char **argv) {
             SDL_SetRenderDrawColor(renderer,0,0,0,s.alpha_available?0:255);
             SDL_RenderClear(renderer);
         }
+        static int lines_shown=-1,gap_shown=-1,scan_shown=-1,scan_on_shown=-1,gamma_shown=-1,gamma_on_shown=-1;
+        if (s.lines!=lines_shown||s.panel_gap!=gap_shown) {
+            lines_shown=s.lines;gap_shown=s.panel_gap;
+            pso_panel_material(ui,(PsoPanelMaterial){s.lines,s.panel_gap,preset.contrast,preset.gradient,preset.radius});
+        }
+        if (s.gamma!=gamma_shown||s.gamma_on!=gamma_on_shown) {
+            gamma_shown=s.gamma;gamma_on_shown=s.gamma_on;
+            display_set_gamma(s.gamma_on?s.gamma/100.f:1.f);
+        }
+        if (s.scan_amt!=scan_shown||s.scan_on!=scan_on_shown) {
+            scan_shown=s.scan_amt;scan_on_shown=s.scan_on;
+            display_set_scan(s.scan_on?s.scan_amt/100.f:0.f);
+        }
         Uint64 draw0=SDL_GetPerformanceCounter();
         draw(ui,&s,renderer,icons,start/1000.);
+        if (s.fps_counter) {
+            char fb[24];
+            snprintf(fb,sizeof fb,"%u FPS %c",fps_value,display_is_direct()?'F':'W');
+            pso_panel_light(ui,(SDL_Rect){1740,16,160,48},NULL);
+            pso_text_aligned(ui,(SDL_Rect){1740,16,160,48},fb,PSO_TEXT_CENTER);
+        }
         Uint64 draw1=SDL_GetPerformanceCounter();
         SDL_RenderPresent(renderer);
         Uint64 present1=SDL_GetPerformanceCounter();
-        static int bloom_shown=-1;
-        if (s.bloom!=bloom_shown) {
-            bloom_shown=s.bloom;
-            display_set_bloom(s.bloom/100.f);
+        static int bloom_shown=-1,bloom_on_shown=-1,barrel_shown=-1;
+        if (s.bloom!=bloom_shown||s.bloom_on!=bloom_on_shown) {
+            bloom_shown=s.bloom;bloom_on_shown=s.bloom_on;
+            display_set_bloom(s.bloom_on?s.bloom/100.f:0.f);
+        }
+        if (s.barrel!=barrel_shown) {
+            barrel_shown=s.barrel;
+            display_set_curve(s.barrel?curve:0.f);
+        }
+        static int fast_shown=-1;
+        if (s.render_fast!=fast_shown) {
+            fast_shown=s.render_fast;
+            display_set_fast(s.render_fast);
         }
 #ifdef PSO_TV
-        if (!display_frame_gl(pso_gl_canvas_texture(renderer))) goto done;
+        if (!display_frame_gl(pso_gl_canvas_texture(renderer),w,h)) goto done;
 #else
         if (!display_frame(surface)) goto done;
 #endif
         Uint64 frame1=SDL_GetPerformanceCounter();
         frames++;
+        fps_count++;
+        Uint64 fps_now=SDL_GetPerformanceCounter();
+        if (fps_now-fps_window>=bench_freq/2) {
+            fps_value=(unsigned)((double)fps_count*bench_freq/(fps_now-fps_window)+0.5);
+            fps_window=fps_now;fps_count=0;
+        }
         if (bench) fprintf(stderr,"frame %u input=%lld draw=%lld present=%lld display=%lld total=%lld\n",
             frames,
             (long long)((draw0-iter0)*1000000/bench_freq),
@@ -351,8 +414,9 @@ int main(int argc,char **argv) {
         if (!ready && !message(fd,"READY")) goto done;
         if (!ready) lap("ready");
         ready=true;
-        Uint32 elapsed=SDL_GetTicks()-start,period=1000/fps_values[s.rate];
-        if (elapsed<period) SDL_Delay(period-elapsed);
+        double elapsed=(double)(SDL_GetPerformanceCounter()-iter0)/bench_freq;
+        double remaining=1.0/fps_values[s.rate]-elapsed;
+        if (remaining>0) SDL_Delay((Uint32)(remaining*1000.0));
     }
     fprintf(stderr,"PSO presented %u frames in %u ms\n",frames,SDL_GetTicks()-started);
     if (!tv_settings_save(&s)) { fprintf(stderr,"Session save failed\n"); goto done; }
