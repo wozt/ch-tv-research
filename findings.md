@@ -5090,3 +5090,19 @@ switch, 5s respawn).
   `fullboot`; envfix then restored partial_partition=ON permanently.
 - tvtool GUI can wedge under flash load (chunk 42 stall, socket dead,
   proc R) — kill + relaunch; per-chunk offsets make resume safe.
+
+### Dec 29 (late) — SSH regression: sshd moved to /home/chiq, dropbear hardcodes /Customer/sshd/ttylink
+- Symptom: ssh connects but lands on busybox `-sh`, no bash prompt.
+- Root cause: dropbear (patched binary, md5 ef573393 = analysis/ssh/sshd/
+  dropbear.patched.bin) execs `/Customer/sshd/ttylink` for interactive
+  sessions; the sshd stack had moved to `/home/chiq/sshd` so ttylink
+  was ENOENT -> fallback to pw_shell `/bin/sh`. ttylink also dlopens
+  `/Customer/sshd/termshim.so` (same breakage).
+- Fix: symlinks `/Customer/sshd/ttylink` and `/Customer/sshd/termshim.so`
+  -> `/home/chiq/sshd/*` (Customer partition is persistent ext4, 143MB
+  @90% — symlinks cost ~0). Mirrored into analysis/oad_deploy/Customer/
+  sshd/ so future customer restores keep them.
+- Verified: interactive session -> `root@tv:~#` bash via /tmp/b.
+- GOTCHA: any future customer reflash wipes the symlinks -> redo them
+  (or keep oad_deploy in sync). /tmp/b itself is tmpfs, recreated by
+  /home/chiq/sshd/start.sh watcher each boot.
