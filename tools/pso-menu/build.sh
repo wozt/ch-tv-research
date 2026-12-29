@@ -8,7 +8,7 @@ up=$PWD/upstream-$rev
 mode=${1:-host}
 dest=$PWD/$mode
 mkdir -p "$dest/bin"
-flags=(-std=gnu11 -O2 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function
+flags=(-std=gnu11 -O3 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function
     -I"$dest/include" -I"$here" -I"$up/include" -I"$up/src" -I"$up/examples/tv-launcher" -Wl,--gc-sections)
 json=("$dest/lib/libjansson.a" -lm)
 case "$mode" in
@@ -22,7 +22,7 @@ case "$mode" in
         read -ra libs <<<"$(pkg-config --cflags --libs sdl2 SDL2_ttf)"
         ;;
     tv)
-        cc=("$PWD/cross/ziglang/zig" cc -target arm-linux-gnueabi.2.18 -mcpu=cortex_a7 -s)
+        cc=("$PWD/cross/ziglang/zig" cc -target arm-linux-gnueabi.2.18 -mcpu=cortex_a5 -s)
         b=$root/.buildenv
         flags+=(-DPSO_TV -D_FILE_OFFSET_BITS=64 -fPIC -pie -Wl,-T,"$here/arm.ld"
             -I"$b/DirectFB-1.4.3/include" -I"$b/DirectFB-1.4.3/lib"

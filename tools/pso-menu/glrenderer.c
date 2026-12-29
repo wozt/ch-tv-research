@@ -160,8 +160,13 @@ static GLTex *tex_new(GLR *g, int w, int h, bool target, Uint32 format) {
     t->scale_mode = SDL_ScaleModeLinear;
     glGenTextures(1, &t->tex);
     glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    /* Intermediate textures (glyphs, icons) sample NEAREST: the only
+       bilinear resample left is the final composite pass over the
+       canvas, which avoids double-filtering blur. The canvas itself
+       (target) stays LINEAR because the composite samples it. */
+    GLenum filt = target ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     if (target) {

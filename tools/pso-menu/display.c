@@ -37,6 +37,21 @@ static const int scene_w=1280,scene_h=720;
 static bool fast_mode,scene_failed;
 static float warp_x_u=0.0276f,warp_y_u=0.0414f,corner_u=0.0001f;
 
+/* FX bake: the edge mask + vignette gain depend only on uv, never on the
+   frame content, and tolerate 8-bit storage. They are rendered once into
+   fx_tex (b=edge mask, a=vignette*edge gain) and rebaked only when a
+   related uniform changes. The composite still computes the warp
+   analytically: warped coords exceed [0,1] and need more than 8 bits of
+   precision, so baking them caused banding/pixelation. Scanlines and
+   fringe also stay analytic (high frequency). */
+static GLuint fx_prog,fx_tex,fx_fbo;
+static GLuint lut_tex;
+static float eff_gamma=1.f;
+static float eff_vig,eff_curve,eff_scan,eff_lines;
+static bool fx_dirty=true;
+static void bake_fx(void);
+static void upload_gamma_lut(float g);
+
 static bool shader_into(GLuint prog,GLenum type,const char *src) {
     GLuint id=glCreateShader(type);
     glShaderSource(id,1,&src,NULL);
@@ -70,6 +85,31 @@ static GLuint link_program(const char *vs,const char *fs) {
 static const char *PASS_VS=
     "attribute vec2 xy; varying vec2 uv; void main(){gl_Position=vec4(xy,0.,1.);"
     "uv=vec2(.5+.5*xy.x,.5+.5*xy.y);}";
+
+/* Same uv convention as the composite program so fx_tex texels align
+   1:1 with composite pixels. */
+static const char *COMP_VS=
+    "attribute vec2 xy; varying vec2 uv; void main(){gl_Position=vec4(xy,0.,1.);"
+    "uv=vec2(.5+.5*xy.x,.5-.5*xy.y);}";
+
+static const char *FX_FS=
+    "precision mediump float; varying vec2 uv;"
+    "uniform float curve,vig,scan,lines,warp_x,warp_y,corner;"
+    "vec2 warp(vec2 uv){vec2 p=(uv-vec2(0.5))*2.0;"
+    "p*=vec2(1.0+p.y*p.y*warp_x,1.0+p.x*p.x*warp_y);return p*0.5+0.5;}"
+    "void main(){vec2 d=uv-vec2(0.5);"
+    "float r2=dot(d,d);"
+    "vec2 w=curve>0.001?warp(uv):uv;"
+    "float od=max(max(-w.x,w.x-1.0),max(-w.y,w.y-1.0));"
+    "float edge=1.0-step(0.0002,od);"
+    "if(curve>0.001&&edge>0.5){vec2 corn=min(w,vec2(1.0)-w);"
+    "corn.x=corner/max(corn.x,0.000001);"
+    "edge=corn.y>corn.x?1.0:0.0;}"
+    "float gain=(1.0-vig*r2*1.6)*edge;"
+    "float sf=1.0;"
+    "if(scan>0.001){float t=1.0-abs(fract(uv.y*lines)*2.0-1.0);sf=1.0-scan*0.5*t;}"
+    "float bz=smoothstep(0.0,0.02,min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y)));"
+    "gl_FragColor=vec4(bz,sf,edge,gain);}";
 
 static const char *DOWN_FS=
     "precision mediump float; varying vec2 uv;"
@@ -110,7 +150,7 @@ static const char *BLUR_FS=
 static bool ensure_bloom(void) {
     if (bloom_tex[0]) return true;
     if (bloom_failed) return false;
-    bloom_w=display_w/4; bloom_h=display_h/4;
+    bloom_w=display_w/8; bloom_h=display_h/8;
     if (bloom_w<64) bloom_w=64;
     if (bloom_h<64) bloom_h=64;
     down_prog=link_program(PASS_VS,DOWN_FS);
@@ -185,7 +225,8 @@ static bool fx_pass(GLuint prog,GLuint src_tex,GLuint fbo,int w,int h,
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     glDisableVertexAttribArray(0);
-    return glGetError()==GL_NO_ERROR;
+    /* No glGetError here: it can stall the pipeline every frame. */
+    return true;
 }
 
 bool display_open(int width,int height,int layer_index) {
@@ -253,35 +294,29 @@ bool display_open(int width,int height,int layer_index) {
         "uv=vec2(.5+.5*xy.x,.5-.5*xy.y);}") ||
         !shader_into(program,GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 uv; uniform sampler2D ui;"
-        "uniform sampler2D bloom;"
-        "uniform float scan,vig,lines,curve,fringe,bloom_amt,gamma,warp_x,warp_y,corner;"
+        "uniform sampler2D bloom;uniform sampler2D fx;uniform sampler2D lut;"
+        "uniform float curve,fringe,bloom_amt,gamma,warp_x,warp_y,corner;"
         "vec2 warp(vec2 uv){vec2 p=(uv-vec2(0.5))*2.0;"
         "p*=vec2(1.0+p.y*p.y*warp_x,1.0+p.x*p.x*warp_y);return p*0.5+0.5;}"
-        "void main(){vec2 d=uv-vec2(0.5);"
-        "float r2=dot(d,d);"
+        "void main(){"
+        "vec4 wm=texture2D(fx,uv);"
+        "float edge=wm.b;"
         "vec2 w=curve>0.001?warp(uv):uv;"
-        "float od=max(max(-w.x,w.x-1.0),max(-w.y,w.y-1.0));"
-        "float edge=1.0-step(0.0002,od);"
-        "if(curve>0.001&&edge>0.5){vec2 corn=min(w,vec2(1.0)-w);"
-        "corn.x=corner/max(corn.x,0.000001);"
-        "edge=corn.y>corn.x?1.0:0.0;}"
         "vec4 c;"
-        "if(fringe>0.001){float ca=fringe*r2;"
+        "if(fringe>0.001){float ca=fringe*dot(uv-vec2(0.5),uv-vec2(0.5));"
         "c.r=texture2D(ui,w+vec2(ca,0.)).r;"
         "vec4 g=texture2D(ui,w);"
         "c.g=g.g;c.a=g.a;"
         "c.b=texture2D(ui,w-vec2(ca,0.)).b;}"
         "else c=texture2D(ui,w);"
-        "float s=1.0;"
-        "if(scan>0.001){float t=1.0-abs(fract(uv.y*lines)*2.0-1.0);s=1.0-scan*0.5*t;}"
-        "c.rgb*=s*(1.0-vig*r2*1.6)*edge;"
+        "c.rgb*=wm.a*wm.g;"
         "if(bloom_amt>0.001){"
-        "float bx=smoothstep(0.0,0.02,uv.x)*smoothstep(1.0,0.98,uv.x);"
-        "float by=smoothstep(0.0,0.02,uv.y)*smoothstep(1.0,0.98,uv.y);"
-        "c.rgb+=texture2D(bloom,w).rgb*bloom_amt*2.0*edge*bx*by;}"
-        "c.rgb=mix(vec3(0.0),c.rgb,edge);"
-        "c.a=mix(1.0,c.a*edge,edge);"
-        "if(gamma<0.999||gamma>1.001)c.rgb=pow(max(c.rgb,vec3(0.0)),vec3(1.0/gamma));"
+        "c.rgb+=texture2D(bloom,w).rgb*bloom_amt*2.0*edge*wm.r;}"
+        "c.a=mix(1.0,c.a,edge);"
+        "if(gamma<0.999||gamma>1.001)"
+        "c.rgb=vec3(texture2D(lut,vec2(c.r,0.5)).r,"
+        "texture2D(lut,vec2(c.g,0.5)).r,"
+        "texture2D(lut,vec2(c.b,0.5)).r);"
         "gl_FragColor=c;}")) return false;
     glBindAttribLocation(program,0,"xy");
     glLinkProgram(program);
@@ -290,11 +325,38 @@ bool display_open(int width,int height,int layer_index) {
     if (!linked) return false;
     glUseProgram(program);
     glUniform1i(glGetUniformLocation(program,"bloom"),1);
-    glUniform1f(glGetUniformLocation(program,"gamma"),1.0f);
+    glUniform1i(glGetUniformLocation(program,"fx"),2);
+    glUniform1i(glGetUniformLocation(program,"lut"),3);
+    glUniform1f(glGetUniformLocation(program,"gamma"),eff_gamma);
     glUniform1f(glGetUniformLocation(program,"warp_x"),warp_x_u);
     glUniform1f(glGetUniformLocation(program,"warp_y"),warp_y_u);
     glUniform1f(glGetUniformLocation(program,"corner"),corner_u);
     display_w=info.width;display_h=info.height;
+    fx_prog=link_program(COMP_VS,FX_FS);
+    if (!fx_prog) return false;
+    glGenTextures(1,&fx_tex);
+    glBindTexture(GL_TEXTURE_2D,fx_tex);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,display_w,display_h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    glGenFramebuffers(1,&fx_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER,fx_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,fx_tex,0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return false;
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    glGenTextures(1,&lut_tex);
+    glBindTexture(GL_TEXTURE_2D,lut_tex);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,256,1,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    upload_gamma_lut(eff_gamma);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D,lut_tex);
+    glActiveTexture(GL_TEXTURE0);
     glUseProgram(program);
     glViewport(0,0,info.width,info.height);
     glGenTextures(1,&texture);
@@ -312,11 +374,9 @@ bool display_open(int width,int height,int layer_index) {
 void display_effects(float scan,float vig,float lines,float curve,float fringe,float bloom) {
     if (bloom<0.f||bloom>1.f||!isfinite(bloom)) bloom=0.f;
     bloom_amt=bloom;
+    eff_vig=vig;eff_curve=curve;eff_scan=scan;eff_lines=lines;fx_dirty=true;
     if (program) {
         glUseProgram(program);
-        glUniform1f(glGetUniformLocation(program,"scan"),scan);
-        glUniform1f(glGetUniformLocation(program,"vig"),vig);
-        glUniform1f(glGetUniformLocation(program,"lines"),lines);
         glUniform1f(glGetUniformLocation(program,"curve"),curve);
         glUniform1f(glGetUniformLocation(program,"fringe"),fringe);
         glUniform1f(glGetUniformLocation(program,"bloom_amt"),bloom_amt);
@@ -334,6 +394,7 @@ void display_set_bloom(float bloom) {
 
 void display_set_curve(float curve) {
     if (curve<0.f||curve>2.f||!isfinite(curve)) curve=0.f;
+    eff_curve=curve;fx_dirty=true;
     if (program) {
         glUseProgram(program);
         glUniform1f(glGetUniformLocation(program,"curve"),curve);
@@ -342,10 +403,7 @@ void display_set_curve(float curve) {
 
 void display_set_scan(float scan) {
     if (scan<0.f||scan>1.f||!isfinite(scan)) scan=0.f;
-    if (program) {
-        glUseProgram(program);
-        glUniform1f(glGetUniformLocation(program,"scan"),scan);
-    }
+    eff_scan=scan;fx_dirty=true;
 }
 
 void display_set_fast(int fast) { fast_mode=fast!=0; }
@@ -354,6 +412,8 @@ bool display_is_direct(void) { return direct_mode; }
 
 void display_set_gamma(float gamma) {
     if (gamma<0.5f||gamma>2.f||!isfinite(gamma)) gamma=1.f;
+    eff_gamma=gamma;
+    if (lut_tex) upload_gamma_lut(gamma);
     if (program) {
         glUseProgram(program);
         glUniform1f(glGetUniformLocation(program,"gamma"),gamma);
@@ -365,6 +425,7 @@ void display_set_warp(float wx,float wy,float corner) {
     if (wy<0.f||wy>0.10f||!isfinite(wy)) wy=0.0414f;
     if (corner<0.f||corner>0.02f||!isfinite(corner)) corner=0.0001f;
     warp_x_u=wx;warp_y_u=wy;corner_u=corner;
+    fx_dirty=true;
     if (program) {
         glUseProgram(program);
         glUniform1f(glGetUniformLocation(program,"warp_x"),wx);
@@ -377,10 +438,55 @@ bool display_frame(SDL_Surface *s) {
     static bool visible;
     if (s->pitch!=s->w*4) return false;
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,s->w,s->h,GL_RGBA,GL_UNSIGNED_BYTE,s->pixels);
+    bake_fx();
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D,fx_tex);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D,lut_tex);
+    glActiveTexture(GL_TEXTURE0);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     if (glGetError()!=GL_NO_ERROR || !eglSwapBuffers(display,target)) return false;
     if (!visible) visible=window ? window->SetOpacity(window,255)==DFB_OK : true;
     return visible;
+}
+
+/* Gamma as a 256-entry LUT: pow() per channel per pixel is expensive on
+   the Mali-400; three filtered taps on a 1D ramp are much cheaper and
+   LINEAR filtering keeps the curve smooth. Rebuilt only when gamma
+   changes. */
+static void upload_gamma_lut(float g) {
+    unsigned char px[256*4];
+    float inv=1.f/g;
+    for (int i=0;i<256;i++) {
+        float v=powf((float)i/255.f,inv);
+        px[i*4]=px[i*4+1]=px[i*4+2]=(unsigned char)(v*255.f+0.5f);
+        px[i*4+3]=255;
+    }
+    glBindTexture(GL_TEXTURE_2D,lut_tex);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
+}
+
+/* Re-render the uv-only FX map (warp + edge mask + vignette gain) into
+   fx_tex. Cheap: it only runs when a related setting changes. */
+static void bake_fx(void) {
+    if (!fx_dirty || !fx_prog || !fx_fbo) return;
+    fx_dirty=false;
+    glBindFramebuffer(GL_FRAMEBUFFER,fx_fbo);
+    glViewport(0,0,display_w,display_h);
+    glUseProgram(fx_prog);
+    glUniform1f(glGetUniformLocation(fx_prog,"curve"),eff_curve);
+    glUniform1f(glGetUniformLocation(fx_prog,"vig"),eff_vig);
+    glUniform1f(glGetUniformLocation(fx_prog,"scan"),eff_scan);
+    glUniform1f(glGetUniformLocation(fx_prog,"lines"),eff_lines);
+    glUniform1f(glGetUniformLocation(fx_prog,"warp_x"),warp_x_u);
+    glUniform1f(glGetUniformLocation(fx_prog,"warp_y"),warp_y_u);
+    glUniform1f(glGetUniformLocation(fx_prog,"corner"),corner_u);
+    glDisable(GL_BLEND);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
+    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    glViewport(0,0,display_w,display_h);
 }
 
 bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
@@ -391,6 +497,7 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
         fx_pass(blur_prog,bloom_tex[0],bloom_fbo[1],bloom_w,bloom_h,blur_dir,1.f/bloom_w,0.f) &&
         fx_pass(blur_prog,bloom_tex[1],bloom_fbo[0],bloom_w,bloom_h,blur_dir,0.f,1.f/bloom_h);
     bool fast=fast_mode && ensure_scene();
+    bake_fx();
     glBindFramebuffer(GL_FRAMEBUFFER,fast?scene_fbo:0);
     glViewport(0,0,fast?scene_w:display_w,fast?scene_h:display_h);
     glUseProgram(program);
@@ -401,6 +508,11 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
         glBindTexture(GL_TEXTURE_2D,bloom_tex[0]);
         glActiveTexture(GL_TEXTURE0);
     }
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D,fx_tex);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D,lut_tex);
+    glActiveTexture(GL_TEXTURE0);
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glEnableVertexAttribArray(0);
@@ -416,7 +528,7 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     }
-    if (glGetError()!=GL_NO_ERROR || !eglSwapBuffers(display,target)) return false;
+    if (!eglSwapBuffers(display,target)) return false;
     if (!visible) visible=window ? window->SetOpacity(window,255)==DFB_OK : true;
     return visible;
 }
@@ -432,6 +544,10 @@ bool display_close(void) {
             if (scene_prog) glDeleteProgram(scene_prog);
             if (scene_fbo) glDeleteFramebuffers(1,&scene_fbo);
             if (scene_tex) glDeleteTextures(1,&scene_tex);
+            if (fx_prog) glDeleteProgram(fx_prog);
+            if (fx_fbo) glDeleteFramebuffers(1,&fx_fbo);
+            if (fx_tex) glDeleteTextures(1,&fx_tex);
+            if (lut_tex) glDeleteTextures(1,&lut_tex);
             for (int i=0;i<2;i++) {
                 if (bloom_fbo[i]) glDeleteFramebuffers(1,&bloom_fbo[i]);
                 if (bloom_tex[i]) glDeleteTextures(1,&bloom_tex[i]);
