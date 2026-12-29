@@ -1,5 +1,23 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 29 (later) — lifecycle cleanup pass + working CRT effect;
+> full cycle re-validated.** Applied the resource/lifecycle audit:
+> omxprobe signal handlers now install before `OMX_Init`,
+> `au_input_thread` joined + `au_stop` broadcast on every exit,
+> fhd_ge.c releases dfb/layer on all `ge_open_real` error paths and
+> stops/joins band threads in `ge_close`, fhd-play.sh TERM->KILL
+> grace 1 s -> 4 s + `lhide` in fhd-av/fhd-ge traps, yuy2test/pcmplay
+> release paths fixed, `fhd-play.sh` now `cd`s to PIPDIR (was
+> cwd-dependent). pso-menu CRT is REAL now: `crtfx.{scan,vig,lines,
+> curve,fringe}` in config.json drive the blit shader (barrel
+> distortion + RGB fringe + scanlines + vignette, texture alpha
+> preserved — first version forced a=1 and killed transparency).
+> `psolaunch` promoted to `tools/pso-menu/`. Method audit:
+> `analysis/AUDIT_RESOURCE_LIFECYCLE.md`. Re-validated live:
+> ball 10 s (59.95 fps EOS) -> menu ~13 s (transparent + CRT fx,
+> clean TERM) -> ball 10 s (60.04 fps EOS) -> zero leftover
+> processes, dlidhold re-locked.
+
 > **Dec 29 — "no ball" root-caused: DLID1 mode lock, not a code
 > regression; sequential handoff VALIDATED end-to-end.** Rebuilt-from-
 > HEAD omx-fhd (bit-identical to the working binary) failed the same

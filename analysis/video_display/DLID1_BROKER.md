@@ -101,24 +101,24 @@ Full detail in the session audit; distilled here.
 1. **SIGSEGV inside `MsVdec_DetileYUV_Neon`/band CSC while the layer
    is live** — no in-process handler; `lhide` cannot recover a wedged
    GOP => coldboot. Mitigation today is external only.
-2. **`kill -9` on omx-fhd** — fhd-play.sh escalates after 1 s; the
-   omxprobe comment documents that SIGKILL wedges VDEC kernel threads
-   permanently. Grace should be >= ~4 s (two 1.5 s OMX waits + margin).
+2. **`kill -9` on omx-fhd** — FIXED: fhd-play.sh grace is now 4 s
+   (>= two 1.5 s OMX `wait_state` bounds + margin); omxprobe still
+   documents that SIGKILL wedges VDEC kernel threads permanently.
 3. **`fhd_ge_win.c` persistent surface Lock** — the pattern already
    proven fatal (findings: mapping valid only while locked). File is
    a backup but still buildable; do not ship.
-4. **Signal-handler install window** in omxprobe.c (~line 633):
-   TERM during OMX init = unclean VDEC kill. Move install earlier.
-5. **Locked-surface leak on OOM** in fhd_ge.c (~line 756): error
-   return with surface still Locked stalls the render thread.
-6. `ge_open_real` error paths leak dfb/layer handles (incl. any mode
-   change already applied) — process exit mitigates, but `ge_close`
-   cannot see them.
-7. `yuy2test.c`: zero cleanup (test tool, primary layer — low risk).
-8. `fhd-av.sh`/`fhd-ge.sh`: cleanup traps lack `lhide` (retired
-   matrix scripts; keep the rule for any new script).
-9. `au_input_thread` never joined in omxprobe; `infd` left open on
-   early exits — process-lifetime bounded, dirty on reuse.
+4. **Signal-handler install window** in omxprobe.c — FIXED: handlers
+   (TERM/INT graceful, SEGV/BUS async-safe `_exit`) install before
+   `OMX_Init`.
+5. **Locked-surface leak on OOM** in fhd_ge.c — FIXED: Unlock/Release
+   on all `ge_open_real` error paths; `ge_close` stops+joins band
+   threads before releasing the surface.
+6. `ge_open_real` error paths leak dfb/layer handles — FIXED (same
+   change as 5).
+7. `yuy2test.c`: zero cleanup — FIXED (Release calls added).
+8. `fhd-av.sh`/`fhd-ge.sh`: cleanup traps lacked `lhide` — FIXED.
+9. `au_input_thread` never joined / `infd` left open — FIXED (join +
+   `au_stop` broadcast on every exit; `sau_t.acc` freed).
 
 ### pso-menu specific
 
@@ -184,13 +184,15 @@ boot ordering is safe.
 - [x] Sequential validation: bouncy-ball -> pso-menu -> bouncy-ball.
 - [ ] pso-menu stage.py retry with the main-branch build (manual
       `put` of `buildenv/pso/tv/bin/` was used instead).
-- [ ] Consider a crash handler or `lhide` escalation for omx-fhd
-      SIGSEGV (top wedge risk).
-- [ ] fhd-play.sh TERM->KILL grace 1 s -> >= 4 s.
+- [x] fhd-play.sh TERM->KILL grace raised to 4 s.
+- [x] omxprobe signal handlers installed before OMX init; SEGV/BUS
+      async-safe handler present.
+- [x] fhd_ge.c OOM/error-path leaks + band-thread stop/join fixed.
+- [x] yuy2test.c / pcmplay.c / fhd-av.sh / fhd-ge.sh cleanup fixed.
+- [x] `psolaunch` promoted to `tools/pso-menu/psolaunch.c`.
+- [x] Second full cycle re-validated (ball 10 s -> menu ~13 s ->
+      ball 10 s -> idle): 59.95/60.04 fps EOS, zero leftover
+      processes, `dlid1.d` empty, dlidhold re-locked.
 - [ ] Reconcile DEADEND-MISTAKE.md OMX/VDEC section with the now-live
       omxprobe loader (audit flagged doc/code drift).
 - [ ] findings.md drift: NBAND is 4 (doc says 3); `flip0=` log gone.
-- [ ] `psolaunch` (standalone supervisor launcher used for testing)
-      lives only on the TV at `/home/chiq/psolaunch` — source was
-      `/tmp/psolaunch.c`; promote into `tools/pso-menu/` if the
-      standalone path becomes a supported workflow.

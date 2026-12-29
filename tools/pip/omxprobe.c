@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,6 +130,17 @@ static OMX_ERRORTYPE cb_fill_done(OMX_HANDLETYPE comp, OMX_PTR app,
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_quit_signal(int sig) { (void)sig; g_quit = 1; }
+
+/* Crash path: only async-signal-safe calls. There is NO safe way to
+   release the DFB layer or run OMX teardown from a handler — the
+   script-level lhide in fhd-play.sh covers the visible cleanup. All
+   this does is die fast with a trace instead of potentially hanging
+   inside a faulting vendor/NEON frame. */
+static void on_crash_signal(int sig) {
+    static const char msg[] = "omx-fhd: fatal signal, dying\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    _exit(128 + sig);
+}
 
 static unsigned parse_u32(const char *s) {
     unsigned v = 0;
@@ -398,6 +411,7 @@ static int auq_eof;
 static size_t au_total = 0;
 static pthread_mutex_t auq_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t auq_cond = PTHREAD_COND_INITIALIZER;
+static volatile sig_atomic_t au_stop = 0;
 
 static void on_au(const unsigned char *d, size_t len, void *ctx) {
     (void)ctx;
@@ -405,8 +419,16 @@ static void on_au(const unsigned char *d, size_t len, void *ctx) {
     if (!copy) return;
     memcpy(copy, d, len);
     pthread_mutex_lock(&auq_lock);
-    while (auq_count == AUQ_DEPTH)
+    /* au_stop lets a shutting-down decoder drop the AU instead of
+       blocking forever on a full queue — the input thread is joined
+       on every exit path, so this wait MUST be escapable. */
+    while (auq_count == AUQ_DEPTH && !au_stop)
         pthread_cond_wait(&auq_cond, &auq_lock);
+    if (au_stop) {
+        pthread_mutex_unlock(&auq_lock);
+        free(copy);
+        return;
+    }
     auq[auq_tail].data = copy;
     auq[auq_tail].size = len;
     auq_tail = (auq_tail + 1) % AUQ_DEPTH;
@@ -421,10 +443,22 @@ static void *au_input_thread(void *arg) {
     sau_t s;
     sau_init(&s, on_au, NULL);
     unsigned char buf[65536];
-    ssize_t r;
-    while ((r = read(fd, buf, sizeof(buf))) > 0)
+    /* poll() with a timeout instead of a bare blocking read() so the
+       thread can be joined on every exit path (au_stop). */
+    while (!au_stop) {
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r <= 0) break;
         sau_write(&s, buf, (size_t)r);
+    }
     sau_flush(&s);
+    free(s.acc);
     pthread_mutex_lock(&auq_lock);
     auq_eof = 1;
     pthread_cond_broadcast(&auq_cond);
@@ -460,14 +494,16 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
         if (infd < 0) { perror("open input"); return 20; }
     }
     pthread_t aui;
+    au_stop = 0;
     if (pthread_create(&aui, NULL, au_input_thread, (void *)(size_t)infd) != 0) {
         fprintf(stderr, "input thread failed\n");
+        if (infd) close(infd);
         return 22;
     }
 
 
     int result = 26;
-    OMX_ERRORTYPE err;
+    OMX_ERRORTYPE err = OMX_ErrorNone;
     OMX_CALLBACKTYPE cb;
     memset(&cb, 0, sizeof(cb));
     cb.EventHandler = cb_event;
@@ -528,7 +564,15 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
 
     err = g.OMX_GetHandle(&g.comp, "OMX.MS.AVC.Decoder", &g, &cb);
     printf("decode OMX_GetHandle -> 0x%x comp=%p\n", (unsigned)err, g.comp);
-    if (err != OMX_ErrorNone || !g.comp) return 25;
+    if (err != OMX_ErrorNone || !g.comp) {
+        au_stop = 1;
+        pthread_mutex_lock(&auq_lock);
+        pthread_cond_broadcast(&auq_cond);
+        pthread_mutex_unlock(&auq_lock);
+        pthread_join(aui, NULL);
+        if (infd) close(infd);
+        return 25;
+    }
 
     OMX_COMPONENTTYPE *c = (OMX_COMPONENTTYPE *)g.comp;
     OMX_INDEXTYPE thumb_index = 0;
@@ -567,7 +611,10 @@ static int decode_probe(const char *path, unsigned thumb_mode, unsigned width, u
 
     OMX_BUFFERHEADERTYPE **inbufs = calloc(in.nBufferCountActual, sizeof(*inbufs));
     OMX_BUFFERHEADERTYPE **outbufs = calloc(out.nBufferCountActual, sizeof(*outbufs));
-    if (!inbufs || !outbufs) goto free_handle;
+    /* calloc failure still goes through cleanup_transition: the buffer
+       free loops below are NULL-guarded, and the Loaded transition lets
+       the component reclaim anything it did allocate. */
+    if (!inbufs || !outbufs) goto cleanup_transition;
     for (OMX_U32 i = 0; i < in.nBufferCountActual; i++) {
         err = c->AllocateBuffer(g.comp, &inbufs[i], 0, &g, in.nBufferSize);
         printf("allocate input[%u] -> 0x%x hdr=%p buf=%p len=%u\n", (unsigned)i, (unsigned)err,
@@ -849,19 +896,32 @@ cleanup_transition:
     err = c->SendCommand(g.comp, OMX_CommandStateSet, OMX_StateLoaded, NULL);
     printf("cleanup command loaded -> 0x%x\n", (unsigned)err);
     for (OMX_U32 i = 0; i < in.nBufferCountActual; i++) {
-        if (inbufs[i]) c->FreeBuffer(g.comp, 0, inbufs[i]);
+        if (inbufs && inbufs[i]) c->FreeBuffer(g.comp, 0, inbufs[i]);
     }
     for (OMX_U32 i = 0; i < out.nBufferCountActual; i++) {
-        if (outbufs[i]) c->FreeBuffer(g.comp, 1, outbufs[i]);
+        if (outbufs && outbufs[i]) c->FreeBuffer(g.comp, 1, outbufs[i]);
     }
     printf("cleanup wait loaded -> %d\n", wait_state(OMX_StateLoaded, 1500));
     free(inbufs);
     free(outbufs);
 
 free_handle:
-    err = g.OMX_FreeHandle(g.comp);
-    printf("decode OMX_FreeHandle -> 0x%x\n", (unsigned)err);
+    if (g.comp) {
+        err = g.OMX_FreeHandle(g.comp);
+        printf("decode OMX_FreeHandle -> 0x%x\n", (unsigned)err);
+    }
 
+out:
+    /* Reap the input thread and close the input fd on EVERY exit path
+       (stdin = fd 0 stays open). au_stop + broadcast releases a
+       producer blocked on a full queue; the thread polls with a
+       100 ms tick, so join is bounded. */
+    au_stop = 1;
+    pthread_mutex_lock(&auq_lock);
+    pthread_cond_broadcast(&auq_cond);
+    pthread_mutex_unlock(&auq_lock);
+    pthread_join(aui, NULL);
+    if (infd) close(infd);
     return err == OMX_ErrorNone ? result : 27;
 }
 
@@ -884,6 +944,14 @@ int main(int argc, char **argv) {
 
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
+    /* Install quit/crash handlers BEFORE any OMX/vendor init: a TERM
+       during UtopiaInit/GetHandle used to hard-kill mid-init and wedge
+       the VDEC kernel threads. g_quit is checked by the decode loop,
+       which then runs the normal OMX teardown. */
+    signal(SIGTERM, on_quit_signal);
+    signal(SIGINT, on_quit_signal);
+    signal(SIGSEGV, on_crash_signal);
+    signal(SIGBUS, on_crash_signal);
     printf("omxprobe level=%d\n", level);
     if (load_omx() != 0)
         return 2;

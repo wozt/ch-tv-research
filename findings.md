@@ -5032,3 +5032,31 @@ pso-supervisor+pso-menu (main build) -> `dlidhold: yield (lease/pso)`
 bouncy-ball 59.58fps visible. FastLogo.sh now exports
 PATH=/home/chiq/bin and watchdogs dlidhold (/tmp/dlidhold.off kill
 switch, 5s respawn).
+
+## Dec 29 — resource/lifecycle audit applied + CRT fx live
+
+- omxprobe.c: SIGTERM/INT/SEGV/BUS handlers installed BEFORE OMX_Init
+  (was a wedge window during VDEC init); au_input_thread now joined on
+  every exit with au_stop + cond broadcast (full-queue shutdown hang
+  fixed); sau_t.acc freed.
+- fhd_ge.c: all ge_open_real error paths Unlock/Release dfb+layer;
+  OOM path frees det buffers; band threads get bands_stop + join in
+  ge_close before surface release.
+- fhd-play.sh: cd "$PIPDIR" (was cwd-dependent, broke under setsid);
+  TERM->KILL grace 1 s -> 4 s (OMX teardown bound). fhd-av/fhd-ge
+  traps now run lhide.
+- yuy2test.c / pcmplay.c: missing Release/pip_audio_close added.
+- pso-menu: crtfx config object is now functional — scan/vig/lines/
+  curve/fringe uniforms on the display blit shader (GLSL barrel warp
+  + RGB channel split). Alpha MUST come from the texture tap
+  (c.a=g.a) — hardcoding 1.0 made the menu opaque ("bave" report).
+  display_effects now binds `program` itself (was relying on call
+  order). Defaults when "crt":true: scan .85 vig .425 lines h/3
+  curve .35 fringe .03 — all overridable per-key in crtfx.
+- psolaunch.c promoted into tools/pso-menu/ (was /tmp-only).
+- Method doc: analysis/AUDIT_RESOURCE_LIFECYCLE.md — capture contract
+  (broker->SHARED clients->yield->decoder last), release contract
+  (reverse order, lhide covers dead-process case), new-software
+  checklist, remaining accepted risks.
+- Live re-validation: ball->menu->ball->idle, 59.95/60.04 fps EOS,
+  zero leftovers.

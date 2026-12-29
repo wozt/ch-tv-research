@@ -278,7 +278,7 @@ int main(int argc, char **argv)
     }
     for (;;) {
         uint8_t *packet = malloc(pkt_bytes);
-        if (!packet) return 1;
+        if (!packet) { pip_audio_close(audio); return 1; }
         size_t got = 0;
         while (got < pkt_bytes) {
             ssize_t r = read(0, packet + got, pkt_bytes - got);
@@ -304,8 +304,10 @@ int main(int argc, char **argv)
                 else usleep(500);
             }
         }
-        if (pip_audio_submit(audio, packet, got, pts_ms) != PIP_OK)
+        if (pip_audio_submit(audio, packet, got, pts_ms) != PIP_OK) {
+            pip_audio_close(audio);
             return 1;
+        }
         /* PCM_STAT=1: log wall time vs played position so the real
            consumption rate of the mad_pcm device can be measured. */
         if (getenv("PCM_STAT") && (++stat_n % 8) == 0)

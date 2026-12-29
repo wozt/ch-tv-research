@@ -117,5 +117,17 @@ int main(int argc, char **argv)
     readback(dst, 1000, 50, 1600, 900);
     rc = 0;
 done:
+    /* Release everything acquired: surfaces, window (hidden first so
+       no test frame stays scanout-visible), layer, dfb. */
+    if (dst) dst->Release(dst);
+    if (src) src->Release(src);
+    if (dst2) dst2->Release(dst2);
+    if (window) {
+        window->SetOpacity(window, 0);
+        window->Destroy(window);
+        window->Release(window);
+    }
+    if (layer) layer->Release(layer);
+    if (dfb) dfb->Release(dfb);
     return rc;
 }

@@ -212,11 +212,24 @@ int main(int argc,char **argv) {
     SDL_ClearError();
     if (!display_open(w,h,session.height==720?1:0)) { fprintf(stderr,"PSO display open failed\n"); goto done; }
     lap("display_open");
-    float scan=session.crt?0.4f:0.f;
+    float scan=session.crt?0.85f:0.f;
+    float vig=scan*0.5f;
+    float lines=(float)(h>1?h/3:1);
+    float curve=session.crt?0.35f:0.f;
+    float fringe=session.crt?0.03f:0.f;
+    if (session.crt_scan>0.f)   scan=session.crt_scan;
+    if (session.crt_vig>0.f)    vig=session.crt_vig;
+    if (session.crt_lines>1.f)  lines=session.crt_lines;
+    if (session.crt_curve>0.f)  curve=session.crt_curve;
+    if (session.crt_fringe>0.f) fringe=session.crt_fringe;
     const char *scan_env=getenv("PSO_SCAN");
     if (scan_env) scan=strtof(scan_env,NULL);
     if (scan<0.f||scan>1.f||!isfinite(scan)) scan=0.f;
-    display_effects(scan,scan*0.5f,(float)(h>1?h/2:1));
+    if (vig<0.f||vig>1.f||!isfinite(vig)) vig=0.f;
+    if (lines<1.f||lines>4096.f||!isfinite(lines)) lines=1.f;
+    if (curve<0.f||curve>2.f||!isfinite(curve)) curve=0.f;
+    if (fringe<0.f||fringe>0.2f||!isfinite(fringe)) fringe=0.f;
+    display_effects(scan,vig,lines,curve,fringe);
     signal(SIGTERM,stop_menu);
 #ifdef PSO_TV
     renderer=pso_gl_renderer_create(W,H);

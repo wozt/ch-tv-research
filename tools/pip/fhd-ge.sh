@@ -11,11 +11,24 @@ fi
 export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
 fifo=fhd-$$.fifo
 mknod "$fifo" p
-trap 'rm -f "$fifo"' EXIT
+decoder=0; producer=0
+cleanup() {
+    [ "$decoder" != 0 ] && kill -TERM "$decoder" 2>/dev/null || :
+    [ "$producer" != 0 ] && kill -TERM "$producer" 2>/dev/null || :
+    sleep 4
+    [ "$decoder" != 0 ] && kill -9 "$decoder" 2>/dev/null || :
+    [ "$producer" != 0 ] && kill -9 "$producer" 2>/dev/null || :
+    # The layer scanout keeps the last flipped frame after omx-fhd
+    # dies: always clear+hide or the TV shows a frozen image.
+    if [ -x "$PWD/lhide" ]; then
+        "$PWD/lhide" >/dev/null 2>&1
+    fi
+    rm -f "$fifo"
+}
+trap cleanup EXIT INT TERM
 set -- -nostdin -y -v error -i "$file" -frames:v "${2:-2147483647}" -map 0:v:0 -c:v copy
 ./ffremux "$@" -bsf:v h264_mp4toannexb -f h264 "$fifo" 2>fhd-demux.log &
 producer=$!
-trap 'kill -TERM "$decoder" 2>/dev/null || :' INT TERM
 LD_PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:/home/chiq/pip/omxshim.so \
     ./omx-fhd 2 "$fifo" 2 1920 1088 0 0 1080 60 60 >fhd-show.log 2>&1 &
 decoder=$!

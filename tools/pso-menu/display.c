@@ -64,11 +64,19 @@ bool display_open(int width,int height,int layer_index) {
         "uv=vec2(.5+.5*xy.x,.5-.5*xy.y);}") ||
         !shader(GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 uv; uniform sampler2D ui;"
-        "uniform float scan,vig,lines;"
-        "void main(){vec4 c=texture2D(ui,uv);"
-        "float s=1.0-scan*0.35*(0.5+0.5*sin(uv.y*lines*6.2831853));"
-        "vec2 d=uv-vec2(0.5);"
-        "c.rgb*=s*(1.0-vig*dot(d,d)*1.6);"
+        "uniform float scan,vig,lines,curve,fringe;"
+        "vec2 warp(vec2 uv){vec2 d=uv-vec2(0.5);return vec2(0.5)+d*(1.0+curve*dot(d,d));}"
+        "void main(){vec2 d=uv-vec2(0.5);"
+        "float r2=dot(d,d);"
+        "vec2 w=warp(uv);"
+        "float ca=fringe*r2;"
+        "vec4 c;"
+        "c.r=texture2D(ui,w+vec2(ca,0.)).r;"
+        "vec4 g=texture2D(ui,w);"
+        "c.g=g.g; c.a=g.a;"
+        "c.b=texture2D(ui,w-vec2(ca,0.)).b;"
+        "float s=1.0-scan*0.5*(0.5+0.5*sin(uv.y*lines*6.2831853));"
+        "c.rgb*=s*(1.0-vig*r2*1.6);"
         "gl_FragColor=c;}")) return false;
     glBindAttribLocation(program,0,"xy");
     glLinkProgram(program);
@@ -90,11 +98,14 @@ bool display_open(int width,int height,int layer_index) {
     return glGetError()==GL_NO_ERROR && !window->RaiseToTop(window);
 }
 
-void display_effects(float scan,float vig,float lines) {
+void display_effects(float scan,float vig,float lines,float curve,float fringe) {
     if (program) {
+        glUseProgram(program);
         glUniform1f(glGetUniformLocation(program,"scan"),scan);
         glUniform1f(glGetUniformLocation(program,"vig"),vig);
         glUniform1f(glGetUniformLocation(program,"lines"),lines);
+        glUniform1f(glGetUniformLocation(program,"curve"),curve);
+        glUniform1f(glGetUniformLocation(program,"fringe"),fringe);
     }
 }
 
@@ -151,8 +162,8 @@ bool display_open(int width,int height,int layer_index) {
     window=SDL_CreateWindow("PSO TV",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,width,height,0);
     return window!=NULL;
 }
-void display_effects(float scan,float vig,float lines) {
-    (void)scan;(void)vig;(void)lines;
+void display_effects(float scan,float vig,float lines,float curve,float fringe) {
+    (void)scan;(void)vig;(void)lines;(void)curve;(void)fringe;
 }
 bool display_frame(SDL_Surface *s) {
     (void)s;

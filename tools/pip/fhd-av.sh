@@ -27,6 +27,14 @@ mknod "$afifo" p
 mknod "$gfifo" p
 cleanup() {
     kill -TERM $decoder $audioplay $vprod $aprod 2>/dev/null || :
+    sleep 4
+    kill -9 $decoder $audioplay $vprod $aprod 2>/dev/null || :
+    # The layer scanout keeps the last flipped frame after omx-fhd
+    # dies: always clear+hide or the TV shows a frozen image.
+    if [ -x "$PWD/lhide" ]; then
+        LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS \
+            "$PWD/lhide" >/dev/null 2>&1
+    fi
     rm -f "$vfifo" "$afifo" "$gfifo"
 }
 trap cleanup EXIT INT TERM

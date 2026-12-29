@@ -103,6 +103,8 @@ static struct band {
     uint8_t *win;   /* per-band scale window: 2 luma rows + 1 chroma row */
 } bands[NBAND];
 static int bands_started;
+static volatile sig_atomic_t bands_stop;
+static uint8_t *fb_win;   /* serial-fallback scale window (file scope for ge_close) */
 /* rd_* is the per-frame render destination inside the layer surface. */
 static int rd_w, rd_h, rd_x, rd_y;         /* render dims + dst origin */
 static uint8_t *rd_base;
@@ -274,6 +276,8 @@ static void *band_loop(void *arg)
             pthread_cond_wait(&b->cond, &b->mutex);
         b->go = 0;
         pthread_mutex_unlock(&b->mutex);
+        if (bands_stop)
+            break;
         if (b->mode == 1) {
             rotate_band_rows(b->row0, b->row1);
         } else if (!general_mode) {
@@ -704,9 +708,14 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
        every frame, convert, unlock, then let the render thread flip. */
     void *p = NULL;
     int spitch = 0;
-    if (win_surface->Lock(win_surface, DSLF_WRITE, &p, &spitch) != DFB_OK ||
-        !p || (unsigned)spitch < W * 4 || (unsigned)surf_h < H) {
+    if (win_surface->Lock(win_surface, DSLF_WRITE, &p, &spitch) != DFB_OK || !p) {
         render_error = 1;
+        return;
+    }
+    if ((unsigned)spitch < W * 4 || (unsigned)surf_h < H) {
+        render_error = 1;
+        win_surface->Unlock(win_surface);
+        win_pixels = NULL;
         return;
     }
     win_pixels = p;
@@ -754,6 +763,8 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
         }
         if (!det_y || !det_uv) {
             render_error = 1;
+            win_surface->Unlock(win_surface);
+            win_pixels = NULL;
             return;
         }
         rd_w = box_w; rd_h = box_h; rd_x = box_x; rd_y = box_y;
@@ -799,7 +810,6 @@ void MsVdec_DetileYUV_Neon(uint8_t *dst, const uint8_t *y, const uint8_t *uv,
     } else {
         /* Serial fallback (band threads failed to start): same pipeline,
            one band worth of private planes and window. */
-        static uint8_t *fb_win;
         if (!fb_win) fb_win = malloc(3 * 4096);
         if (!fb_win) {
             render_error = 1;
@@ -1215,10 +1225,14 @@ static int ge_open_real(void)
     if (getenv("GE_DROP_SHARED"))
         layer->SetCooperativeLevel(layer, DLSCL_SHARED);
     if (getenv("GE_SKIP_SURFACE")) {
+        /* Debug path: decode continues with no overlay. Still release
+           the handles — renderer.* is never armed, ge_close can't. */
+        if (layer) { layer->Release(layer); layer = NULL; }
+        if (dfb) { dfb->Release(dfb); dfb = NULL; }
         return 0;
     }
     if (dfb_check(layer->GetSurface(layer, &win_surface), "layer GetSurface"))
-        return -1;
+        goto fail_open;
     if (!getenv("GE_SKIP_OPA")) {
         int opa = getenv("GEOPA") ? atoi(getenv("GEOPA")) : 255;
         DFBResult orc = layer->SetOpacity(layer, (u8)opa);
@@ -1236,12 +1250,12 @@ static int ge_open_real(void)
         surf_w = surf_h = 0;
     void *p = NULL;
     if (dfb_check(win_surface->Lock(win_surface, DSLF_WRITE, &p, &win_stride), "Lock"))
-        return -1;
+        goto fail_open;
     win_pixels = p;
     win_surface->Unlock(win_surface);
     win_pixels = NULL;
     if (surf_w < W || surf_h < H || win_stride < (int)(W * 4)) {
-        return -1;
+        goto fail_open;
     }
     renderer.directfb = dfb;
     renderer.layer = layer;
@@ -1251,7 +1265,18 @@ static int ge_open_real(void)
     render_run = 1;
     if (!pthread_create(&render_thread, NULL, render_loop, NULL))
         render_started = 1;
-    return render_started ? 0 : -1;
+    if (!render_started)
+        goto fail_open;
+    return 0;
+
+fail_open:
+    /* Release everything acquired so far: dfb/layer handles (incl. any
+       coop level and mode change already applied) and the surface.
+       ge_close cannot see them — renderer.* is only armed on success. */
+    if (win_surface) { win_surface->Release(win_surface); win_surface = NULL; }
+    if (layer) { layer->Release(layer); layer = NULL; }
+    if (dfb) { dfb->Release(dfb); dfb = NULL; }
+    return -1;
 }
 
 int ge_register(unsigned index, void *output)
@@ -1277,6 +1302,35 @@ void ge_close(void)
         pthread_mutex_unlock(&mutex);
         pthread_join(render_thread, NULL);
     }
+    /* Stop and reap the band workers, then free their buffers. They
+       sleep on their condvars, so waking with go=1 + bands_stop makes
+       each exit at its next check. Only threads that were actually
+       created are joined (thread==0 marks the unstarted ones). */
+    if (bands_started) {
+        bands_stop = 1;
+        for (int i = 0; i < NBAND; i++) {
+            pthread_mutex_lock(&bands[i].mutex);
+            bands[i].go = 1;
+            pthread_cond_broadcast(&bands[i].cond);
+            pthread_mutex_unlock(&bands[i].mutex);
+        }
+        for (int i = 0; i < NBAND; i++) {
+            if (bands[i].thread) {
+                pthread_join(bands[i].thread, NULL);
+                bands[i].thread = 0;
+            }
+        }
+        bands_started = 0;
+        bands_stop = 0;
+    }
+    for (int i = 0; i < NBAND; i++) {
+        free(bands[i].win);
+        bands[i].win = NULL;
+    }
+    free(det_y);  det_y = NULL;
+    free(det_uv); det_uv = NULL;
+    free(rot_tmp); rot_tmp = NULL; rot_tmp_sz = 0;
+    free(fb_win); fb_win = NULL;
     {
         IDirectFBDisplayLayer *l = renderer.layer;
         IDirectFB *d = renderer.directfb;

@@ -19,6 +19,7 @@ set -u
 
 PIPDIR=/home/chiq/pip
 export PATH=$PIPDIR:/usr/bin:/bin:/sbin:/usr/sbin
+cd "$PIPDIR"
 export LD_LIBRARY_PATH=/mslib:/mslib/utopia:/mslib/gstreamer-0.10:/config:/mslib/directfb-1.4-0/inputdrivers/:/mslib/DLNA:/applications/Vudu/lib:/mslib/TLS
 PRELOAD=/mslib/libmmsdk_porting.so:/mslib/libcrypto.so:/mslib/utopia/libapiPNL.so:$PIPDIR/omxshim.so
 
@@ -37,7 +38,10 @@ fpstop() {
         [ "$p" != 0 ] && pids="$pids $p"
     done
     [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
-    sleep 1
+    # Grace must cover the worst-case OMX teardown: two wait_state
+    # calls bounded at 1.5 s each plus buffer frees. 1 s was enough to
+    # hit the documented "kill -9 wedges VDEC kernel threads" case.
+    sleep 4
     [ -n "$pids" ] && kill -9 $pids 2>/dev/null
     ! pidof omx-fhd >/dev/null 2>&1
 }

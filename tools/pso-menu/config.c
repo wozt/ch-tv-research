@@ -124,6 +124,15 @@ bool read_config(Session *s, const char *path) {
     s->transparent=transparent;
     s->cyber=cyber;
     s->crt=crt!=0;
+    s->crt_scan=s->crt_vig=s->crt_lines=s->crt_curve=s->crt_fringe=0.f;
+    if (fx && json_is_object(fx)) {
+        json_t *v;
+        if ((v=json_object_get(fx,"scan")))   s->crt_scan=(float)json_number_value(v);
+        if ((v=json_object_get(fx,"vig")))    s->crt_vig=(float)json_number_value(v);
+        if ((v=json_object_get(fx,"lines")))  s->crt_lines=(float)json_number_value(v);
+        if ((v=json_object_get(fx,"curve")))  s->crt_curve=(float)json_number_value(v);
+        if ((v=json_object_get(fx,"fringe"))) s->crt_fringe=(float)json_number_value(v);
+    }
     problem="invalid application or duplicate id/position";
     if (!json_is_array(s->apps) || json_array_size(s->apps)>288) goto fail;
     size_t i;
