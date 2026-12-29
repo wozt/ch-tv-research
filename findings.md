@@ -5060,3 +5060,33 @@ switch, 5s respawn).
   checklist, remaining accepted risks.
 - Live re-validation: ball->menu->ball->idle, 59.95/60.04 fps EOS,
   zero leftovers.
+
+## Dec 29 (end) — final entry/exit classification + psolaunch fixes
+
+- psolaunch: optional duration arg (`psolaunch config N` -> SIGTERM
+  supervisor after N s, clean session end) — timed tests no longer
+  need manual kill. Build fixed to arm-linux-gnueabihf-gcc -static:
+  the zig/gnueabi dynamic build died instantly on uClibc.
+- CRT fx tuned on-device: transparent:false + opacity:100 for
+  readability (transparent:true leaves cyber background at hardcoded
+  cyber_alpha=25 — too faint); crtfx curve 0.35->0.12 (barrel was
+  too oval), fringe 0.015->0.004 (RGB split too strong at edges),
+  scan 0.7 vig 0.3 lines 240. Template config.json documents values.
+- Full sequence re-validated twice: ball->menu->ball->menu->idle,
+  ~60 fps EOS every run, zero leftover processes, dlidhold re-locks.
+- analysis/AUDIT_RESOURCE_LIFECYCLE.md now classifies every entry
+  method (broker/SHARED/lease/key vs EXCLUSIVE/mode-fight dead ends)
+  and every exit path (EOS/TERM/auto-quit/crash vs kill -9 forbidden).
+
+### Dec 29 — autoréparation recovery: customer partition reflashed via tvtool-driven TFTP
+- TV self-repair wiped `customer` (p5) + `oad` (p21); `cusdata` (p19)
+  survived -> `/home/chiq` (chiq.img loop) fully intact.
+- New flasher `analysis/secureboot/unbrick/flash_customer_tvtool.py`:
+  drives tvtool ctl socket (/tmp/tvtool.sock) instead of raw tty —
+  recv-position tracking (expect matches whole buffer = stale hits).
+  150 x 1MiB chunks of backup customer.bin, ~4-15 s/chunk.
+- `reset` after flash => `Auth. CONFIG FAIL` loop (PATCH AUTH
+  runtime-only + env reset). Recovery: spam -> prompt -> `patch` ->
+  `fullboot`; envfix then restored partial_partition=ON permanently.
+- tvtool GUI can wedge under flash load (chunk 42 stall, socket dead,
+  proc R) — kill + relaunch; per-chunk offsets make resume safe.

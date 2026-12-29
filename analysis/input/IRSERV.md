@@ -1,4 +1,17 @@
-# irserv — IR grab + uinput proxy + JSON key→program bindings (SOLVED 2026-12-01, JSON since 2026-12-02)
+# irserv — IR sniff+grab daemon, JSON key→program bindings (SOLVED 2026-12-01, JSON since 2026-12-02, SNIFF MODE since 2026-12-29)
+
+> **2026-12-29 — SNIFF MODE (current).** The uinput proxy path broke: tvos
+> classified `irserv-remote` as a generic keyboard and the
+> `mst_InputDevice` keymap stopped producing MVK_* actions (every key
+> collapsed to RC key 5 / wrong app launches). event0 injected directly
+> kept working — so irserv now runs **ungrabbed**: tvos reads the real
+> remote natively (stock key path always correct), and irserv only
+> `EVIOCGRAB`s **while a bound program or PSO session runs** (stock
+> muted, keys still reach overlays via `/tmp/irserv_key` + session
+> socket). No uinput device, no keymap, no directfbrc bind needed.
+> Sections below describe the OLD proxy architecture — kept for history;
+> the "three hard-won facts" about tvos input scan still apply if the
+> proxy path is ever revived.
 
 How the CHiQ remote is hijacked for a custom overlay (mire/menu) while
 tvos keeps working, and how function keys were fixed via a DirectFB

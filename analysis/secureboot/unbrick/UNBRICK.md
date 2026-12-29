@@ -924,3 +924,40 @@ turned out to be the FACTORY empty image, not ours). Rebuilt from:
 - If cold boot bricks again: check /tmp/envfix.log, verify all 4 copies
   show ON, and confirm the brick is not the panel dbtable issue instead
   (that one needs MPOOL restore + dbtable 1 per above).
+
+---
+
+## Recovery 2026-12-29 — env-only MPOOL repair via U-Boot (no ext4write needed)
+
+### Situation
+- Auto-recovery (BrickTerminator) after a panel-init failure left the TV at
+  the U-Boot prompt with an unknown MPOOL/env state; every cold boot risked
+  the `Panle is not ready` loop again because envfix only runs from Linux
+  (which never boots when panel init fails in MBOOT).
+
+### Key insight
+- The MStar env block lives in **MPOOL (p2, raw partition)** — U-Boot can
+  write it with `mmc write.p.continue <addr> MPOOL <start_sector> <size_bytes>`
+  (start_sector in 512-byte sectors, size in bytes; verified by the
+  customer flasher stepping 0x800 sectors per 0x100000-byte chunk).
+  No ext4write needed — only the 4 env copies are touched, secure-info
+  records and the panel dbtable are left alone.
+
+### Procedure (flash_env_tvtool.py)
+- Source blocks: `backup_02_12_2026/partitions/MPOOL.bin` offsets
+  0x174000 / 0x184000 / 0x1E0000 / 0x1F0000 (64 KiB each, zlib CRC32
+  verified OK, contain partial_partition=ON + db_table=1).
+- Staged as /srv/tftp/env_{174000,184000,1e0000,1f0000}.bin.
+- At `<< MStar >>#`: setenv ipaddr/serverip/netmask/gatewayip + estart,
+  then per block: `tftpboot 0x24000000 <file>` +
+  `mmc write.p.continue 0x24000000 MPOOL <sector> 0x10000`
+  (sectors: 0xBA0 / 0xC20 / 0xF00 / 0xF80), then `reset`.
+- Script: `analysis/secureboot/unbrick/flash_env_tvtool.py` (drives the
+  tvtool ctl socket, resumable per block, `--no-reset` to inspect first).
+
+### Rules
+- NEVER write the whole MPOOL from an old backup: it also holds the
+  secure-info records which must match the CURRENT KL/RFS/APP signatures —
+  a stale MPOOL breaks authentication. Env-copy-only writes are safe.
+- After any env write, cold power-cycle (unplug 10 s) — warm reboots keep
+  corrupted panel state (Incident 3 pattern).

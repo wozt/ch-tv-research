@@ -55,7 +55,8 @@ if [[ $mode == tv ]]; then
         chmod 755 "$binary"
     done
     # psolaunch: standalone supervisor launcher for testing (no DFB).
-    "${cc[@]}" -O2 -s "$here/psolaunch.c" -o "$dest/bin/psolaunch"
+    # Static: it must run before/independent of the uClibc runtime.
+    arm-linux-gnueabihf-gcc -O2 -static -s "$here/psolaunch.c" -o "$dest/bin/psolaunch"
     chmod 755 "$dest/bin/psolaunch"
 fi
 chmod 755 "$dest/bin/pso-menu" "$dest/bin/pso-supervisor"

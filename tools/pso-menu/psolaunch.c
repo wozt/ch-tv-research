@@ -6,15 +6,18 @@
  * and holds the other end open so the session stays alive until
  * killed. Useful for testing the menu without the Netflix key path.
  *
- * Usage: psolaunch [config.json]
+ * Usage: psolaunch [config.json] [seconds]
  *   default config: /Customer/pso-menu/config.json
  *   default binary: /home/chiq/bin/pso-supervisor
+ *   seconds > 0: SIGTERM the supervisor after that delay (clean
+ *   session end) — for timed tests. 0/omitted: run until killed.
  *
  * The remote end is never written to, so the menu only leaves via
  * its own exit path or SIGTERM to this process (children get
  * PDEATHSIG through the supervisor anyway).
  */
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +30,7 @@
 
 int main(int argc, char **argv) {
     const char *config = argc > 1 ? argv[1] : DEFAULT_CONFIG;
+    int secs = argc > 2 ? atoi(argv[2]) : 0;
     const char *supervisor = getenv("PSO_SUPERVISOR");
     if (!supervisor || !*supervisor) supervisor = DEFAULT_SUPERVISOR;
 
@@ -49,8 +53,18 @@ int main(int argc, char **argv) {
     }
     close(pair[1]);
     /* Hold the remote end open and wait: the session lives as long as
-       the supervisor does. Reap it so no zombie is left. */
-    int st;
+       the supervisor does. Reap it so no zombie is left. With a
+       duration, SIGTERM the supervisor so its normal session-end
+       teardown runs, then keep reaping. */
+    int st, status = 1;
+    if (secs > 0) {
+        for (int i = 0; i < secs * 10; i++) {
+            if (waitpid(p, &st, WNOHANG) == p)
+                return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+            usleep(100000);
+        }
+        kill(p, SIGTERM);
+    }
     while (waitpid(p, &st, 0) < 0) {}
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }

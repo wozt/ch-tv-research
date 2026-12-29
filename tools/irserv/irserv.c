@@ -1,9 +1,10 @@
-// irserv - IR remote grab+proxy daemon for CHiQ U43H7L (future custom menu).
-// Runs ON the TV (ARM, static). Grabs /dev/input/event0 via EVIOCGRAB so the
-// stock UI (tvos) receives NOTHING from the real remote, then re-injects
-// every event through a /dev/uinput virtual device so tvos keeps working
-// normally - EXCEPT the keycodes listed in the JSON bindings file, which
-// toggle their own program instead of being forwarded.
+// irserv - IR remote sniff+grab daemon for CHiQ U43H7L (future custom menu).
+// SNIFF MODE (2026-12-29): event0 is left UNGRABBED so tvos reads the real
+// remote natively - the stock key path (mufirkeymap) always works, no
+// uinput/keymap/directfbrc dependency. EVIOCGRAB is taken ONLY while a
+// bound program or PSO session runs, muting stock; keys still reach the
+// overlays via /tmp/irserv_key and the session socket. The grab is
+// released the moment the last bound child exits.
 //
 // Bindings file (default /Customer/irserv_keys.json), flat JSON object:
 //   {"104": "/Customer/dfb2i --time 0 --dlid 1", "109": "/Customer/foo"}
@@ -363,16 +364,18 @@ int main(int argc,char**argv){
         usleep(100000);
     }
     if(irfd<0){perror("open ir device");return 1;}
+    /* singleton check: grab briefly - a second irserv fails here and exits.
+       Released immediately: normal operation is UNGRABBED (tvos reads
+       event0 natively); grab is only taken while overlays run. */
     if(ioctl(irfd,EVIOCGRAB,1)<0){
-        /* another irserv already owns the grab - exit so the caller's
-           respawn loop just retries later */
         logmsg("EVIOCGRAB: %s",strerror(errno));
         close(irfd);return 1;
     }
+    ioctl(irfd,EVIOCGRAB,0);
+    int grabbed=0;
 
-    if(setup_uinput(irfd)<0){close(irfd);return 1;}
     load_bindings();
-    logmsg("proxying; %d bound keys -> local progs, rest -> uinput",nbinds);
+    logmsg("sniffing; %d bound keys -> local progs, stock native",nbinds);
 
     struct input_event ev;
     memset(&ev,0,sizeof ev);
@@ -402,6 +405,17 @@ int main(int argc,char**argv){
             }
         }
         recompute_active();
+#ifdef PSO_SESSION
+        int want_grab=mire_active||session_pid>0;
+#else
+        int want_grab=mire_active;
+#endif
+        if(want_grab!=grabbed){
+            if(ioctl(irfd,EVIOCGRAB,want_grab?1:0)==0){
+                grabbed=want_grab;
+                logmsg("%s",grabbed?"grabbed (stock muted)":"ungrabbed (stock live)");
+            }
+        }
         /* remember last pressed key for the interactive mire (value 1=press,
            2=autorepeat; releases value 0 are ignored) */
         if(ev.type==EV_KEY && ev.value>=1)
@@ -417,14 +431,9 @@ int main(int argc,char**argv){
                     bi=find_binding((int)ev.code);
                     if(bi>=0)toggle_binding(bi);
                 }
-                continue; /* swallow press/repeat/release of bound keys */
+                continue;
             }
         }
-        /* while a bound program runs, stock gets NOTHING */
-        if(mire_active)continue;
-        /* forward everything: KEY, SYN, MSC (raw scancode) - faithful clone */
-        if(ev.type==EV_KEY||ev.type==EV_SYN||ev.type==EV_MSC||ev.type==EV_REP)
-            uinject(ev.type,ev.code,ev.value);
         nev++;
     }
 #ifdef PSO_SESSION
