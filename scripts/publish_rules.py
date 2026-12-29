@@ -62,7 +62,7 @@ DENY_PATTERNS = [
     "tvtool_session.log", "*.log", "*.log.*",
     # Secrets / keys / dumps / firmware / TV pulls
     "secret/**", ".env", ".env.*",
-    "tvtree/**", "backup_02_12_2026/**", "rootfs-research/**",
+    "tvtree/**", "backup_*/**", "rootfs-research/**",
     "analysis/keys/**", "analysis/TV_KEYS.csv",
     "analysis/dump/**", "analysis/dumps/**", "analysis/backups/**",
     "analysis/firmware/**",
