@@ -22,11 +22,10 @@
 #define OC_MALI_PASS 112233
 #define OC_CPU_MAX   1300  /* 1400 showed random imbalance errors */
 
-/* Refuse to run while the PSO menu OC session is live: ocd enforces its
- * own state file and two writers on the Mali debugfs nodes crashed the
- * panel. Checked at oc_begin() only — once we own the clocks, ocd's
- * sweeper will idle anyway once pso-menu/supervisor are gone. */
-#define OC_DPID_FILE "/home/chiq/pso_ocd.pid"
+/* Refuse to run while a PSO menu OC session is live: a pso_oc_state
+ * file means ocd is actively enforcing clocks. NOTE: ocd itself stays
+ * alive (idle) after menu exit — its pidfile alone is NOT a conflict,
+ * only the state file is. */
 #define OC_STATE_FILE "/home/chiq/pso_oc_state"
 
 static int stock_cpu[4] = {-1, -1, -1, -1};
@@ -70,28 +69,12 @@ static void rd_str(const char *path, char *buf, size_t n) {
     while (r > 0 && (buf[r-1] == '\n' || buf[r-1] == ' ')) buf[--r] = 0;
 }
 
-/* True while another OC session looks active: ocd pidfile alive, or a
- * leftover pso_oc_state file (menu session in progress). */
+/* True while another OC session is enforcing clocks: a leftover
+ * pso_oc_state file means the menu published desired clocks and ocd is
+ * actively writing them. An idle ocd (pidfile but no state file) does
+ * not write clocks and is not a conflict. */
 static int foreign_oc_active(void) {
-    if (access(OC_STATE_FILE, F_OK) == 0) return 1;
-    char b[16] = {0};
-    int pf = open(OC_DPID_FILE, O_RDONLY | O_CLOEXEC);
-    if (pf < 0) return 0;
-    ssize_t n = read(pf, b, sizeof b - 1);
-    close(pf);
-    if (n <= 0) return 0;
-    pid_t p = (pid_t)atoi(b);
-    if (p <= 0) return 0;
-    char cp[64], cm[8] = {0};
-    snprintf(cp, sizeof cp, "/proc/%d/comm", (int)p);
-    int cf = open(cp, O_RDONLY | O_CLOEXEC);
-    if (cf < 0) return 0;
-    ssize_t r = read(cf, cm, sizeof cm - 1);
-    close(cf);
-    if (r <= 0) return 0;
-    cm[r] = 0;
-    while (r > 0 && (cm[r-1] == '\n' || cm[r-1] == ' ')) cm[--r] = 0;
-    return !strcmp(cm, "ocd");
+    return access(OC_STATE_FILE, F_OK) == 0;
 }
 
 static void capture_stock(void) {
