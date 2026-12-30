@@ -961,3 +961,42 @@ turned out to be the FACTORY empty image, not ours). Rebuilt from:
   a stale MPOOL breaks authentication. Env-copy-only writes are safe.
 - After any env write, cold power-cycle (unplug 10 s) — warm reboots keep
   corrupted panel state (Incident 3 pattern).
+
+## 2026-12-30 — customer (p5) factory-restored after GPU-OC crash; manual TFTP repair
+
+Incident: GPU overclock crash -> kernel hang -> MBOOT panel loop ->
+cold power-cycle -> TV booted STOCK with `/Customer` (p5) restored to
+factory content (same self-repair as Dec 29 — not caused by our writes).
+`/home/chiq` (chiq.img loop on cusdata p19) survived: all binaries OK.
+
+Repair (stock boot only, no OAD/custom rootfs):
+1. tvtool UART open + `spam on` (\r spam) -> cold boot -> autoboot
+   interrupted -> `<< MStar >>#` prompt caught.
+2. `estart` (vendor cmd) brings up EMAC (100M full-duplex). Ethernet is
+   NOT up by default at the prompt — "Net: No ethernet found" until
+   estart runs.
+3. REQUIRED env (RAM-only, do NOT saveenv):
+   `setenv serverip <DEVICE_IP>` / `setenv ipaddr <DEVICE_IP>` /
+   `setenv netmask 255.255.255.0` — without serverip tftpboot fails
+   with "`serverip' not set".
+4. Chunks in /srv/tftp named `<base>_NN` where base = image filename
+   minus extension, '.'->'_' (customer.bin -> `customer_bin_00..04`),
+   32 MiB each, last one smaller.
+5. Per chunk: `tftpboot 0x40000000 <name>` (~30 s) then
+   `mmc write.p.continue 0x40000000 customer <off_hex> <size_hex>`.
+   GOTCHA: argument order is ADDR, PARTITION, offset, size — reversed
+   order fails with "Bad Signature on 0:22". off = 512B sectors rel.
+   to partition, size = bytes, both hex. Sum must equal partition size
+   (customer p5 = 307200 sectors = 0x9600000 bytes).
+6. `reset` to boot (plain `reboot` is an UNKNOWN command in this
+   U-Boot). Stock autoboot -> FastLogo.sh -> all hacks back -> SSH .154.
+
+Notes:
+- `tvctl.py flash customer <img>` auto-queues estart+chunks but fired
+  tftpboot before estart finished -> "No ethernet found" abort. Manual
+  per-chunk sends are more reliable; dedicated scripts exist:
+  `analysis/secureboot/unbrick/flash_customer.py`,
+  `flash_customer_tvtool.py`, `flash_env_tvtool.py`.
+- After restore, re-sync /Customer files from
+  `analysis/oad_deploy/Customer/` (canonical mirror) and redeploy
+  /home/chiq/bin binaries — /home/chiq itself needs no restore.

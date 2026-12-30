@@ -113,7 +113,7 @@ static const char *FX_FS=
 
 static const char *DOWN_FS=
     "precision mediump float; varying vec2 uv;"
-    "uniform sampler2D src; uniform vec2 px;"
+    "uniform sampler2D src; uniform vec2 px; uniform vec4 cut;"
     "void main(){"
     "vec2 o=vec2(px.x*1.5,px.y*1.5);"
     "vec3 c0=texture2D(src,uv-o).rgb;"
@@ -129,6 +129,7 @@ static const char *DOWN_FS=
     "col=mix(col,c2,float(l2>max(l0,l1)));"
     "col=mix(col,c3,float(l3>max(max(l0,l1),l2)));"
     "float k=max(lm-0.5,0.0)*2.0;"
+    "if(uv.x>cut.x&&uv.x<cut.z&&uv.y>cut.y&&uv.y<cut.w)k=0.0;"
     "gl_FragColor=vec4(col*k,1.0);}";
 
 static const char *BLIT_FS=
@@ -163,6 +164,12 @@ static bool ensure_bloom(void) {
     /* px = half a bloom texel in uv units: tap spread stays ~4 src px
        regardless of canvas supersampling. */
     glUniform2f(down_px,0.5f/bloom_w,0.5f/bloom_h);
+    /* HUD boxes (FPS + temp/freq) live at the top-right of the canvas;
+       zero their brightpass so the changing digits do not shimmer. */
+    GLint cut=glGetUniformLocation(down_prog,"cut");
+    float x0=1560.f/display_w,y0=8.f/display_h,x1=1920.f/display_w,y1=80.f/display_h;
+    if (x1>1.f)x1=1.f; if (x0>=x1||y0>=y1){x0=0.f;y0=0.f;x1=-1.f;y1=-1.f;}
+    glUniform4f(cut,x0,y0,x1,y1);
     glUseProgram(blur_prog);
     glUniform1i(glGetUniformLocation(blur_prog,"src"),0);
     for (int i=0;i<2;i++) {
@@ -491,11 +498,17 @@ static void bake_fx(void) {
 
 bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
     static bool visible;
+    static unsigned bloom_tick;
     (void)tex_w;(void)tex_h;
+    /* Bloom is recomputed every other frame: the 240x135 blur is soft
+       enough that one frame of lag is invisible, and the three tiny
+       passes are skipped on off frames. */
     bool bloom=bloom_amt>0.f && ensure_bloom() &&
-        fx_pass(down_prog,src,bloom_fbo[0],bloom_w,bloom_h,-1,0.f,0.f) &&
-        fx_pass(blur_prog,bloom_tex[0],bloom_fbo[1],bloom_w,bloom_h,blur_dir,1.f/bloom_w,0.f) &&
-        fx_pass(blur_prog,bloom_tex[1],bloom_fbo[0],bloom_w,bloom_h,blur_dir,0.f,1.f/bloom_h);
+        (++bloom_tick&1 ?
+          (fx_pass(down_prog,src,bloom_fbo[0],bloom_w,bloom_h,-1,0.f,0.f) &&
+           fx_pass(blur_prog,bloom_tex[0],bloom_fbo[1],bloom_w,bloom_h,blur_dir,1.f/bloom_w,0.f) &&
+           fx_pass(blur_prog,bloom_tex[1],bloom_fbo[0],bloom_w,bloom_h,blur_dir,0.f,1.f/bloom_h))
+          : true);
     bool fast=fast_mode && ensure_scene();
     bake_fx();
     glBindFramebuffer(GL_FRAMEBUFFER,fast?scene_fbo:0);

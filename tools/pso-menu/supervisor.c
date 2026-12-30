@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "config.h"
+#include "oc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -185,6 +186,8 @@ static int run(json_t *app,json_t **next) {
     if (channel>=0) close(channel);
     event(WIFSIGNALED(status)?"SIGNAL":"EXIT",pid,WIFSIGNALED(status)?WTERMSIG(status):WEXITSTATUS(status));
     if (!drained(pid,grace)) { stopping=1; return -1; }
+    oc_exit(); /* safety net: menu may have died before restoring clocks;
+                  respects the cross-process hold flag (until-reboot mode) */
     if (failed || !ready || !WIFEXITED(status) || WEXITSTATUS(status)) return -1;
     return 0;
 }
@@ -197,6 +200,10 @@ int main(int argc,char **argv) {
     if (!read_config(&cfg,config_path)) return 2;
     if (argc==3 && !strcmp(argv[2],"--check")) { json_decref(cfg.root); return 0; }
     if (!cfg.enabled) return 0;
+    /* OC subsystem: capture/verify stock clocks and make sure the ocd
+       daemon is running for the whole session (and beyond, for hold
+       mode). oc_exit() after each run stays the safety net. */
+    oc_init();
     if (argc==3 && !strcmp(argv[2],"--smoke")) {
         if (json_array_size(cfg.apps)!=1 || !lookup_app(&cfg,"interactive-test-pattern") ||
             strcmp(field(json_array_get(cfg.apps,0),"executable"),PSO_HOME "/bin/dfb2i")) return 2;

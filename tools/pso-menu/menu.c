@@ -1,5 +1,6 @@
 #include "config.h"
 #include "display.h"
+#include "oc.h"
 #include <signal.h>
 #include <stdlib.h>
 #include <math.h>
@@ -15,6 +16,22 @@ static bool bench;
 static Uint64 bench_freq;
 
 static void stop_menu(int sig) { quit=sig; }
+
+#ifdef PSO_TV
+/* Read an instantaneous value from a /home/chiq/bin helper (tvtemp,
+   tvfreq). popen costs a fork+exec ~0.5 Hz — invisible next to the
+   frame budget. */
+static int tv_probe(const char *bin) {
+    char cmd[96], buf[32];
+    snprintf(cmd,sizeof cmd,"/home/chiq/bin/%s",bin);
+    FILE *f=popen(cmd,"r");
+    if (!f) return -1;
+    int v=-1;
+    if (fgets(buf,sizeof buf,f)) v=atoi(buf);
+    pclose(f);
+    return v;
+}
+#endif
 
 static bool timing;
 static Uint64 t0;
@@ -210,6 +227,8 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof path,"%s/assets/pso-glyph-reference-0948.bmp",session.assets);
     SDL_setenv("PSO_GLYPH_ATLAS",path,1);
     registry();
+    oc_init();
+    oc_install_handlers();
     tv_catalogs_load(session.assets);
     float rs=session.scale>0?session.scale/100.f:1.f;
     const char *rs_env=getenv("PSO_RENDER_SCALE");
@@ -374,6 +393,19 @@ int main(int argc,char **argv) {
             snprintf(fb,sizeof fb,"%u FPS %c",fps_value,display_is_direct()?'F':'W');
             pso_panel_light(ui,(SDL_Rect){1740,16,160,48},NULL);
             pso_text_aligned(ui,(SDL_Rect){1740,16,160,48},fb,PSO_TEXT_CENTER);
+#ifdef PSO_TV
+            static Uint32 stat_ms; static char sb[24]="--";
+            if (!stat_ms || start-stat_ms>=2000) {
+                stat_ms=start;
+                int t=tv_probe("tvtemp"),fq=tv_probe("tvfreq"),g=tv_probe("tvgpu");
+                if (t>=0&&fq>0) {
+                    if (g>0) snprintf(sb,sizeof sb,"%d° %d.%dG %dM",t,fq/1000,fq%1000/100,g);
+                    else snprintf(sb,sizeof sb,"%d° %d.%dG",t,fq/1000,fq%1000/100);
+                } else snprintf(sb,sizeof sb,"--");
+            }
+            pso_panel_light(ui,(SDL_Rect){1500,16,220,48},NULL);
+            pso_text_aligned(ui,(SDL_Rect){1500,16,220,48},sb,PSO_TEXT_CENTER);
+#endif
         }
         Uint64 draw1=SDL_GetPerformanceCounter();
         SDL_RenderPresent(renderer);
@@ -423,6 +455,7 @@ int main(int argc,char **argv) {
     if (!tv_settings_save(&s)) { fprintf(stderr,"Session save failed\n"); goto done; }
     result=0;
 done:
+    oc_exit(); /* restores stock unless "keep after exit" hold flag set */
     if (result) fprintf(stderr,"PSO initialization or frame failed: %s\n",SDL_GetError());
     for (int i=0;i<app_count;i++) SDL_DestroyTexture(icons[i]);
     if (cyber) pso_cyber_destroy(cyber);

@@ -2,7 +2,7 @@
 # tvsh 'command' — run command on TV bindshell :2323 (auto-detect IP, logs to /tmp/tv_session.log)
 HOST="${TV_HOST:-}"
 if [ -z "$HOST" ]; then
-  for ip in <DEVICE_IP> <DEVICE_IP>; do
+  for ip in <DEVICE_IP>; do
     timeout 2 bash -c "echo > /dev/tcp/$ip/2323" 2>/dev/null && { HOST=$ip; break; }
   done
   [ -z "$HOST" ] && { echo "TV shell unreachable" >&2; exit 1; }

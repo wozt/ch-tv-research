@@ -1,5 +1,26 @@
 # STATUS — CHiQ U43H7L (m7322 / MSD6886)
 
+> **Dec 30 — customer partition factory-restored, repaired via U-Boot
+> TFTP; OC feature reduced to "menu only".** GPU-OC crash -> MBOOT
+> panel loop -> cold boot landed on STOCK with `/Customer` (p5)
+> wiped (platform self-repair, 2nd occurrence — see findings.md +
+> UNBRICK.md 2026-12-30). `/home/chiq` survived intact. Reflashed p5
+> from `backup_29_12_2026_2320/partitions/customer.bin` via manual
+> U-Boot TFTP (estart + serverip/ipaddr/netmask env + 5x
+> tftpboot/`mmc write.p.continue` chunks + `reset`) — all hacks back,
+> SSH .154 verified. Overclock feature now ships ONLY "OC menu only"
+> (Keep OC / OC on boot checkboxes + ocboot FastLogo hook commented
+> out — GPU OC under sustained load kept crashing into the panel
+> loop): `ocd` reverted to static apply+enforce (utilization throttle
+> and 120 s boot-phase removed — they toggled gpu_clock under load),
+> `oc_exit` restores stock on menu close, saved OC (840/1300) still
+> re-applies at menu open via `oc_init`.
+> **STATE: STABLE** — cold boot with OC active is safe (runtime-only
+> clocks, nothing persists; power-cut fully resets the panel — the
+> MBOOT loop only occurs on warm reboot after a kernel crash).
+> Menu-only OC cycle verified: open menu -> 1300/840 -> close ->
+> 1100/288 stock, ocd idle.
+
 > **Dec 29 (milestone) — MILESTONE: PIP + PSO MENU FULLY FUNCTIONAL.**
 > Remote control fully repaired via irserv **sniff mode** (commit
 > `02dbd64b8`): irserv observes event0 without EVIOCGRAB, stock input

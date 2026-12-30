@@ -173,7 +173,7 @@ def main():
                 "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
                 "-o", "UserKnownHostsFile=/dev/null"]
         src = f"gzip -1 -c {remote}" if gz else f"cat {remote}"
-        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+        for ip in ("<DEVICE_IP>",):
             r = subprocess.run(
                 ["ssh"] + opts + [f"root@{ip}", src],
                 stdout=open(local, "wb"), stderr=subprocess.PIPE)
@@ -200,7 +200,7 @@ def main():
         rdir = remote if remote.startswith("/") else "/" + remote
         base = rdir.rstrip("/").rsplit("/", 1)[-1]
         os.makedirs(local, exist_ok=True)
-        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+        for ip in ("<DEVICE_IP>",):
             r = subprocess.run(
                 ["ssh"] + opts + [f"root@{ip}",
                  f"tar czf - -C {rdir} ."],
@@ -240,7 +240,7 @@ def main():
         # block-device nodes such as /home/chiq/mmcblk0*).
         remote_cmd = "tar czf - -C / " + " ".join(
             d.strip('/') or '.' for d in dirs)
-        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+        for ip in ("<DEVICE_IP>",):
             with open(local, "wb") as out:
                 r = subprocess.run(
                     ["ssh"] + opts + [f"root@{ip}", remote_cmd],
@@ -268,7 +268,7 @@ def main():
         # dropbear has no scp/sftp-server: stream via ssh 'cat > remote'
         with open(local, "rb") as f:
             data = f.read()
-        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+        for ip in ("<DEVICE_IP>",):
             r = subprocess.run(
                 ["ssh"] + opts + [f"root@{ip}", f"cat > {remote}"],
                 input=data, stderr=subprocess.PIPE)
@@ -290,7 +290,7 @@ def main():
         opts = ["-i", key, "-o", "StrictHostKeyChecking=no",
                 "-o", "ConnectTimeout=4", "-o", "BatchMode=yes",
                 "-o", "UserKnownHostsFile=/dev/null"]
-        for ip in ("<DEVICE_IP>", "<DEVICE_IP>"):
+        for ip in ("<DEVICE_IP>",):
             r = subprocess.run(
                 ["ssh"] + opts + [f"root@{ip}", arg],
                 capture_output=True)

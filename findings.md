@@ -5106,3 +5106,40 @@ switch, 5s respawn).
 - GOTCHA: any future customer reflash wipes the symlinks -> redo them
   (or keep oad_deploy in sync). /tmp/b itself is tmpfs, recreated by
   /home/chiq/sshd/start.sh watcher each boot.
+
+### Dec 30 — second customer self-restore + manual U-Boot TFTP repair
+- After the GPU-OC crash -> MBOOT panel loop -> cold boot, the TV booted
+  STOCK with `/Customer` (p5) factory-restored: all userspace hacks gone
+  (FastLogo.sh, sshd stack, irserv, envfix, phoneblock...). `/home/chiq`
+  (chiq.img loop on cusdata p19) SURVIVED intact — all /home/chiq/bin
+  binaries (pso-menu/ocd/supervisor, pip tools) were still there.
+- Root cause of the wipe: same self-repair as Dec 29 — the platform
+  restores `customer` (and previously `oad`) from backup on certain
+  crash/boot paths. NOT caused by our writes; p5 is unsigned/free.
+- Repair path used (no OAD/custom rootfs, stock boot only):
+  1. UART already open via tvtool; `spam on` arms \r spam -> cold boot
+     interrupts autoboot -> `<< MStar >>#` prompt caught (prompt=1).
+  2. `estart` (U-Boot vendor cmd) brings up EMAC: 100Mbps full-duplex.
+     Then MUST `setenv serverip <DEVICE_IP>`, `setenv ipaddr
+     <DEVICE_IP>`, `setenv netmask 255.255.255.0` (RAM-only, no saveenv).
+  3. Image split into 32MiB chunks named `<base>_XX` where base =
+     filename minus extension with '.'->'_'  (customer.bin ->
+     `customer_bin_00..04`) in /srv/tftp.
+  4. Per chunk: `tftpboot 0x40000000 customer_bin_NN` then
+     `mmc write.p.continue 0x40000000 customer <off_hex> <size_hex>`.
+     ARG ORDER: addr first, partition SECOND (gotcha — reversed order
+     gives "Bad Signature on 0:22"). off/size in hex, off in 512B
+     sectors relative to partition start. Last chunk smaller
+     (0x1600000). Total must equal partition sectors (307200 for p5).
+  5. `reset` (NOT `reboot` — unknown cmd) -> stock autoboot ->
+     FastLogo.sh runs -> phoneblock/irserv/sshd back -> SSH .154 OK.
+- Auto `tvctl.py flash customer <img>` ALMOST worked but fired tftpboot
+  before estart finished ("No ethernet found") and needs chunks named
+  `customer_bin_*` — manual per-chunk control was more reliable.
+- Post-restore state: /Customer = Dec 29 23:20 backup (all base hacks);
+  /home/chiq untouched. Re-deployed pso-menu/ocd/supervisor built
+  WITHOUT the GPU throttle + 120s boot-phase (crash suspects), FastLogo
+  re-synced to repo canonical (ocboot block stays commented). OC flags
+  cleaned; only pso_oc_saved (840/1300) + pso_oc_stock remain ->
+  "OC menu only" semantics: OC applies while PSO menu is open, stock
+  on exit, nothing at boot.

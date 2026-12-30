@@ -8,7 +8,7 @@ up=$PWD/upstream-$rev
 mode=${1:-host}
 dest=$PWD/$mode
 mkdir -p "$dest/bin"
-flags=(-std=gnu11 -O3 -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function
+flags=(-std=gnu11 -O3 -fno-lto -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-function
     -I"$dest/include" -I"$here" -I"$up/include" -I"$up/src" -I"$up/examples/tv-launcher" -Wl,--gc-sections)
 json=("$dest/lib/libjansson.a" -lm)
 case "$mode" in
@@ -37,14 +37,14 @@ case "$mode" in
         ;;
     *) exit 2 ;;
 esac
-"${cc[@]}" "${flags[@]}" "$here/supervisor.c" "$here/config.c" "${json[@]}" -o "$dest/bin/pso-supervisor"
+"${cc[@]}" "${flags[@]}" "$here/supervisor.c" "$here/config.c" "$here/oc.c" "${json[@]}" -o "$dest/bin/pso-supervisor"
 if [[ $mode == tv ]]; then
     "${cc[@]}" "${flags[@]}" -DPSO_PATTERN "$here/../dfbtest/dfb2i.c" "${graphics[@]}" -lm -o "$dest/bin/dfb2i"
 fi
 python3 "$here/prepare.py" "$up" "$dest"
 extra=()
 if [[ $mode == tv ]]; then extra=("$here/glrenderer.c"); fi
-"${cc[@]}" "${flags[@]}" -I"$dest" "$here"/{menu,config,display}.c \
+"${cc[@]}" "${flags[@]}" -I"$dest" "$here"/{menu,config,display,oc}.c \
     "$up"/src/{core,widgets,control_icons,i18n,ui_navigation,ui_feedback,ui_settings,ui_window,theme_file,crt,layout,input,config,text,extra,image,filter,cyber,retro_settings,terminal_stub}.c \
     "$here/render_fast.c" "${extra[@]}" \
     "${libs[@]}" "${json[@]}" -o "$dest/bin/pso-menu"
@@ -54,6 +54,10 @@ if [[ $mode == tv ]]; then
         patchelf --set-rpath /mslib "$binary"
         chmod 755 "$binary"
     done
+    # ocd: lightweight OC daemon, keeps clocks applied after menu exit.
+    arm-linux-gnueabihf-gcc -O2 -static -s -DPSO_TV -I"$here" \
+        "$here/ocd.c" "$here/oc.c" -o "$dest/bin/ocd"
+    chmod 755 "$dest/bin/ocd"
     # psolaunch: standalone supervisor launcher for testing (no DFB).
     # Static: it must run before/independent of the uClibc runtime.
     arm-linux-gnueabihf-gcc -O2 -static -s "$here/psolaunch.c" -o "$dest/bin/psolaunch"

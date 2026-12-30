@@ -491,7 +491,7 @@ static void ctl_do(int fd,char*line){
         snprintf(key,sizeof key,"%s/.ssh/tv_chiq_key",home?home:"/root");
         pid_t pid=fork();
         if(pid==0){
-            static const char*ips[]={"<DEVICE_IP>","<DEVICE_IP>",NULL};
+            static const char*ips[]={"<DEVICE_IP>",NULL};
             for(int i=0;ips[i];i++){
                 if(!tcp_probe22(ips[i]))continue;
                 char cmd[9000];
@@ -501,8 +501,8 @@ static void ctl_do(int fd,char*line){
                     "-o UserKnownHostsFile=/dev/null "
                     "root@%s '%s' > /tmp/tvtool_sh.out 2>&1",
                     key,ips[i],sp);
-                system(cmd);
-                break; /* first reachable host only */
+                int st=system(cmd);
+                if(st==0)break; /* ssh succeeded — stop at first working host */
             }
             int m=open("/tmp/tvtool_sh.done",O_WRONLY|O_CREAT|O_TRUNC,0644);
             if(m>=0)close(m);
@@ -1083,7 +1083,7 @@ static int tcp_probe22(const char*ip){
 /* generic one-shot SSH command on the TV (forked, timeout-guarded).
  * Returns "SSH" if a host answered :22 and the child was spawned. */
 static const char *ssh_tv_cmd(const char*remote){
-    static const char*ips[]={"<DEVICE_IP>","<DEVICE_IP>",NULL};
+    static const char*ips[]={"<DEVICE_IP>",NULL};
     const char*home=getenv("HOME");char key[512];
     snprintf(key,sizeof key,"%s/.ssh/tv_chiq_key",home?home:"/root");
     char hit[2][64];int nh=0;
