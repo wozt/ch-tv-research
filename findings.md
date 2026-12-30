@@ -5143,3 +5143,18 @@ switch, 5s respawn).
   cleaned; only pso_oc_saved (840/1300) + pso_oc_stock remain ->
   "OC menu only" semantics: OC applies while PSO menu is open, stock
   on exit, nothing at boot.
+
+### Dec 30 — pso-menu perf baseline + baked-bloom experiment (dropped)
+- Fresh boot, stock screen-space bloom, pso-bench PSO_BENCH timings:
+  user-observed 37-40 FPS depending on content (draw ~2 ms,
+  display_frame_gl ~24 ms, total ~27 ms/frame). This is the new
+  perf baseline for the menu — the old Oct/Nov binaries measured
+  ~20 FPS (display pass ~46-50 ms), so recent renderer work
+  (panel cache, render_fast) already halved frame cost.
+- Experiment: per-texture baked bloom/glow in glrenderer.c to replace
+  screen-space bloom. Worked mechanically (~2x display-pass gain vs the
+  OLD binary) but visually bad — halos leaked onto panel render
+  targets and atlas glyphs, and the current screen-bloom path turned
+  out to cost almost nothing after the renderer optimizations.
+  REVERTED uncommitted; no code kept. benchlaunch.c retained as a
+  PSO_BENCH launcher (supervisor clearenv() blocks PSO_BENCH otherwise).
