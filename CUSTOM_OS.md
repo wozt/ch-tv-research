@@ -287,3 +287,18 @@ Today every custom boot needs the manual U-Boot sequence. Options:
 - Never flash signed partitions; custom OS lives on p21 (+p20 maybe).
 - Always keep stock fallback: power-cycle or `reboot` → stock.
 - Document every new finding in UNBRICK.md/STATUS.md/this file.
+
+## 7. App SDK: runtime-only overclock (`tools/liboc`)
+
+Spec for apps built for this OS: **overclock is a runtime resource,
+never a persisted setting.**
+
+- `oc_begin(gpu, cpu)` at app start; `oc_end()` on exit; stock clocks
+  are auto-restored on `atexit` AND on fatal signals
+  (SEGV/BUS/ABRT/TERM/INT/HUP) — clean quit and crash are both covered.
+- Nothing is written to flash/env: after any exit or reboot the
+  hardware is stock by construction.
+- Safe envelope: GPU 600–840 MHz, CPU stock–1300 MHz (measured limits).
+- Single-writer rule: `oc_begin()` refuses while the PSO menu OC
+  session (`ocd`/`pso_oc_state`) is live — verified on hardware.
+- Full API + link instructions: `tools/liboc/README.md`.
