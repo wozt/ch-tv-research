@@ -156,7 +156,7 @@ void oc_ensure_daemon(void) {
     }
 }
 
-void oc_init(void) {
+static void oc_init_core(int apply_saved) {
     if (!load_stock()) {
         FILE *f = fopen(OC_DVFS_FREQ, "r");
         if (f) {
@@ -191,9 +191,11 @@ void oc_init(void) {
         gpu_dirty = 1;
     oc_probe();
     /* "Save overclock": re-apply the memorized clocks at every OC
-       subsystem start (menu, supervisor, ocd). oc_state_save publishes
-       them so ocd keeps enforcing after menu exit in hold mode. */
-    {
+       subsystem start (menu, supervisor). oc_state_save publishes
+       them so ocd keeps enforcing after menu exit in hold mode.
+       The daemon itself must NOT do this — it only enforces whatever
+       state file the session published (runtime-only rule). */
+    if (apply_saved) {
         int sg, sc;
         if (oc_saved(&sg, &sc)) {
             oc_state_save(sg, sc); /* publish first: ocd must never see
@@ -201,9 +203,13 @@ void oc_init(void) {
             oc_gpu_set(sg);
             oc_cpu_set(sc);
         }
+        oc_ensure_daemon();
     }
-    oc_ensure_daemon();
 }
+
+void oc_init(void) { oc_init_core(1); }
+
+void oc_init_daemon(void) { oc_init_core(0); }
 
 const OcStats *oc_probe(void) {
     struct timespec t;
@@ -444,6 +450,7 @@ void oc_install_handlers(void) {
 #else /* !PSO_TV — host build stubs */
 
 void oc_init(void) {}
+void oc_init_daemon(void) {}
 const OcStats *oc_probe(void) {
     static OcStats s = {{1100,1100,1100,1100},600,{70,70,70,70}};
     return &s;
