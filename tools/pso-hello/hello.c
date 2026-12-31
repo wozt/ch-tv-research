@@ -137,22 +137,18 @@ static bool ui_start(int *w_out, int *h_out) {
     w &= ~1;
     *w_out = w; *h_out = h;
 
-    fprintf(stderr, "hello: ui_start entry assets='%s'\n", session.assets);
     if (!display_open(w, h, session.display_path ? 0 : 1)) {
         fprintf(stderr, "hello: display open failed\n");
         return false;
     }
     /* Identity FX: no scan/vig/curve/fringe/bloom. `lines` is the bake
        resolution the menu always passes (h/3) even with FX off. */
-    fprintf(stderr, "hello: display opened %dx%d\n", w, h);
     display_effects(0.f, 0.f, (float)(h > 1 ? h / 3 : 1), 0.f, 0.f, 0.f);
     display_set_warp(preset.warp_x / 10000.f, preset.warp_y / 10000.f,
                      preset.corner / 10000.f);
-    fprintf(stderr, "hello: effects+warp set\n");
 
 #ifdef PSO_TV
     renderer = pso_gl_renderer_create(w, h);
-    fprintf(stderr, "hello: gl renderer %p\n", (void *)renderer);
 #else
     SDL_Window *win = SDL_CreateWindow("PSO hello", SDL_WINDOWPOS_CENTERED,
         SDL_WINDOWPOS_CENTERED, w, h, SDL_WINDOW_ALLOW_HIGHDPI);
@@ -163,25 +159,19 @@ static bool ui_start(int *w_out, int *h_out) {
         return false;
     }
     ui = pso_create(renderer, font_path, PSO_SS_FONT_SIZE);
-    fprintf(stderr, "hello: pso_create %p assets='%s'\n", (void *)ui,
-            session.assets);
     if (!ui) return false;
 
     pso_get_theme(ui, &initial_theme);
-    fprintf(stderr, "hello: get_theme assets='%s'\n", session.assets);
     initial_theme.fill = (SDL_Color){ preset.red, preset.green,
                                       preset.blue, 255 };
     pso_panel_material(ui, (PsoPanelMaterial){ preset.thickness,
         preset.gap, preset.contrast, preset.gradient, preset.radius });
-    fprintf(stderr, "hello: panel_material assets='%s'\n", session.assets);
     pso_frame_material(ui, (PsoFrameMaterial){ preset.frame_style,
         preset.frame_width, preset.frame_shadow_depth, preset.frame_shadow,
         preset.frame_highlight });
-    fprintf(stderr, "hello: frame_material assets='%s'\n", session.assets);
     pso_crt(ui, (PsoCrt){0});
     pso_focus_set(ui, 5);
     color = -1;
-    fprintf(stderr, "hello: ui_start done assets='%s'\n", session.assets);
     return true;
 }
 
@@ -327,13 +317,9 @@ int main(void) {
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 
     read_session();
-    fprintf(stderr, "hello: session assets='%s' theme=%d font=%d\n",
-            session.assets, session.theme, session.font_sel);
     if (!load_preset()) goto done;
-    fprintf(stderr, "hello: preset loaded assets='%s'\n", session.assets);
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER)) goto done;
     pso_input_init(&input, NULL);
-    fprintf(stderr, "hello: input init assets='%s'\n", session.assets);
 
     if (!ui_start(&w, &h)) goto done;
 

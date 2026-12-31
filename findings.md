@@ -5334,5 +5334,8 @@ only — proven clean on TV.
   the texture could still be referenced by queued (unflushed) SDL draw
   commands -> dangling texture -> potential garbage. Evicted textures now
   go to a retire ring, destroyed only after >1 s of p->time.
-- STILL OPEN: intermittent `session.assets` corruption ((nil) between
-  ui_start and draw_frame) — heap/BSS overwrite, unrelated to footer.
+- CLOSED (misdiagnosis): the "intermittent session.assets corruption"
+  ((nil) between ui_start and draw_frame) was the same clip/scroll bug
+  surfacing as a frame failure — there is no separate heap/BSS bug.
+  Debug fprintf's still in twitch.c ui_start/draw_frame/main can be
+  removed on next cleanup.

@@ -217,8 +217,6 @@ static bool load_preset(void) {
    setters here — lite mode keeps them at identity and the frame loop
    applies the session values exactly like the menu does. */
 static bool ui_start(void) {
-    fprintf(stderr, "twitch: ui_start entry assets=%p '%s'\n",
-            (void *)session.assets, session.assets);
     int w = W, h = H;
     float rs = session.scale > 0 ? session.scale / 100.f : 1.f;
     if (rs < 0.25f || rs > 1.f || !isfinite(rs)) rs = 1.f;
@@ -246,18 +244,14 @@ static bool ui_start(void) {
     renderer = win ? SDL_CreateRenderer(win, -1,
         SDL_RENDERER_SOFTWARE) : NULL;
 #endif
-    fprintf(stderr, "twitch: gl renderer %p\n", (void *)renderer);
     if (!renderer || SDL_RenderSetLogicalSize(renderer, W, H)) {
         fprintf(stderr, "twitch: renderer create failed\n");
         return false;
     }
     ui = pso_create(renderer, font_path, PSO_SS_FONT_SIZE);
-    fprintf(stderr, "twitch: pso_create %p assets=%p '%s'\n", (void *)ui,
-            (void *)session.assets, session.assets);
     if (!ui) return false;
 
     pso_get_theme(ui, &initial_theme);
-    fprintf(stderr, "twitch: get_theme assets=%p\n", (void *)session.assets);
     initial_theme.fill = (SDL_Color){ preset.red, preset.green,
                                       preset.blue, 255 };
     pso_panel_material(ui, (PsoPanelMaterial){ preset.thickness,
@@ -265,12 +259,9 @@ static bool ui_start(void) {
     pso_frame_material(ui, (PsoFrameMaterial){ preset.frame_style,
         preset.frame_width, preset.frame_shadow_depth, preset.frame_shadow,
         preset.frame_highlight });
-    fprintf(stderr, "twitch: materials assets=%p\n", (void *)session.assets);
     pso_crt(ui, (PsoCrt){0});
     pso_focus_set(ui, 5);
     color = -1;
-    fprintf(stderr, "twitch: ui_start done assets=%p '%s'\n",
-            (void *)session.assets, session.assets);
     return true;
 }
 
@@ -762,8 +753,6 @@ int main(void) {
        in player_stop() where it belongs: after omx-fhd releases. */
 
     if (!ui_start()) goto done;
-    fprintf(stderr, "twitch: pre-loop assets=%p '%s'\n",
-            (void *)session.assets, session.assets);
     have_token = twitch_token_load(token, sizeof token);
     if (have_token) {
         screen = SCR_BROWSE;

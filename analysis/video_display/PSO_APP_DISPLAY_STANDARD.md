@@ -128,8 +128,9 @@ SDL2/GLES2/DirectFB stack:
 
 ## 9. Known open bugs
 
-- Intermittent `session.assets` corruption (`(nil)` between ui_start and
-  draw_frame) — heap/BSS overwrite, under investigation. Debug prints
-  left in twitch.c `ui_start`/`draw_frame` stderr.
 - Raw `SDL_RenderSetClipRect` corruption — root cause inside SDL2
   render queue / GLES2 backend not yet isolated; workaround = scroll_view.
+- Earlier "intermittent `session.assets` corruption" observations were a
+  misdiagnosis: the same clip/scroll bug can surface as a frame failure or
+  early exit. With the footer fix in place there is no separate memory
+  bug — do not chase heap/BSS overflows for it.
