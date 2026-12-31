@@ -295,16 +295,25 @@ static void draw_header(const char *title, int *next) {
         pso_text(ui, 1240, 72, status);
 }
 
-/* Footer — custom scrolling footer built ONLY from primitives proven on
-   TV (pso_panel / pso_fill / pso_text / SDL clip). The upstream
-   pso_text_marquee / pso_controls_marquee produced video artifacts in
-   this app even though the menu uses them — so we re-implement the same
-   visuals here: framed key chips + scrolling description. */
+/* Footer — custom scrolling footer. Clipping goes through
+   pso_scroll_view_begin/end, the same code path browse already uses on
+   TV — raw SDL_RenderSetClipRect produced screen-wide "infinity"
+   artifacts in this app. Visuals: scrolling description left, framed
+   scrolling key chips right. */
+static PsoScrollView foot_desc_view, foot_keys_view;
+static bool foot_views_init;
+
 static void draw_footer(double t) {
     pso_panel(ui, (SDL_Rect){PSO_SS_MARGIN, 980, 902, PSO_SS_FOOTER}, NULL);
     pso_panel(ui, (SDL_Rect){970, 980, 902, PSO_SS_FOOTER}, NULL);
     PsoTheme th;
     pso_get_theme(ui, &th);
+    if (!foot_views_init) {
+        pso_scroll_view_init(&foot_desc_view);
+        pso_scroll_view_init(&foot_keys_view);
+        foot_views_init = true;
+    }
+    SDL_Rect content;
 
     /* --- left: scrolling description --- */
     static const char *last_desc;
@@ -318,20 +327,19 @@ static void draw_footer(double t) {
     int tw = 0, thh = 0;
     pso_ui_text_size(ui, desc, &tw, &thh);
     int dy = area.y + (area.h - thh) / 2;
-    SDL_Rect old;
-    SDL_bool had = SDL_RenderIsClipEnabled(renderer);
-    SDL_RenderGetClipRect(renderer, &old);
-    SDL_RenderSetClipRect(renderer, &area);
-    if (tw <= area.w) {
-        pso_text(ui, area.x, dy, desc);
-    } else {
-        int gap = area.w / 5; if (gap < 24) gap = 24;
-        double period = tw + gap, speed = 75.0;
-        int off = (int)fmod(fmod(t - desc_at, period / speed) * speed, period);
-        pso_text(ui, area.x - off, dy, desc);
-        pso_text(ui, area.x - off + tw + gap, dy, desc);
+    if (pso_scroll_view_begin(ui, &foot_desc_view, area, area.h, &content)) {
+        if (tw <= area.w) {
+            pso_text(ui, area.x, dy, desc);
+        } else {
+            int gap = area.w / 5; if (gap < 24) gap = 24;
+            double period = tw + gap, speed = 75.0;
+            int off = (int)fmod(fmod(t - desc_at, period / speed) * speed, period);
+            pso_text(ui, area.x - off, dy, desc);
+            pso_text(ui, area.x - off + tw + gap, dy, desc);
+        }
+        foot_desc_view.bar = (SDL_Rect){-64, -64, 8, 8};  /* offscreen */
+        pso_scroll_view_end(ui, &foot_desc_view);
     }
-    SDL_RenderSetClipRect(renderer, had ? &old : NULL);
 
     /* --- right: framed key hints, scrolling like the menu --- */
     bool pad = false;
@@ -370,35 +378,35 @@ static void draw_footer(double t) {
         kw[i] += 20;
         total += kw[i] + 12 + dw[i] + 32;
     }
-    had = SDL_RenderIsClipEnabled(renderer);
-    SDL_RenderGetClipRect(renderer, &old);
-    SDL_RenderSetClipRect(renderer, &rarea);
     int period = total + 32, off = 0;
     bool scroll = total > rarea.w;
     if (scroll) {
         double speed = PSO_SS_MARQUEE_SPEED;
         off = (int)fmod(fmod(t - prompt_at, period / speed) * speed, period);
     }
-    for (int pass = 0; pass < (scroll ? 2 : 1); pass++) {
-        int x = rarea.x - off + pass * period;
-        for (int i = 0; i < n; i++) {
-            SDL_Rect key = {x, rarea.y + (rarea.h - kh) / 2, kw[i], kh};
-            pso_fill(ui, key, th.track);
-            pso_fill(ui, (SDL_Rect){key.x, key.y, key.w, 1}, th.edge);
-            pso_fill(ui, (SDL_Rect){key.x, key.y + key.h - 1, key.w, 1}, th.edge);
-            pso_fill(ui, (SDL_Rect){key.x, key.y, 1, key.h}, th.edge);
-            pso_fill(ui, (SDL_Rect){key.x + key.w - 1, key.y, 1, key.h}, th.edge);
-            int kwid = 0, thh2 = 0;
-            pso_ui_text_size(ui, h[i].key ? h[i].key : "", &kwid, &thh2);
-            pso_text(ui, key.x + (key.w - kwid) / 2,
-                     key.y + (key.h - thh2) / 2, h[i].key ? h[i].key : "");
-            if (h[i].description)
-                pso_text(ui, x + kw[i] + 12,
-                         rarea.y + (rarea.h - fh) / 2, h[i].description);
-            x += kw[i] + 12 + dw[i] + 32;
+    if (pso_scroll_view_begin(ui, &foot_keys_view, rarea, rarea.h, &content)) {
+        for (int pass = 0; pass < (scroll ? 2 : 1); pass++) {
+            int x = rarea.x - off + pass * period;
+            for (int i = 0; i < n; i++) {
+                SDL_Rect key = {x, rarea.y + (rarea.h - kh) / 2, kw[i], kh};
+                pso_fill(ui, key, th.track);
+                pso_fill(ui, (SDL_Rect){key.x, key.y, key.w, 1}, th.edge);
+                pso_fill(ui, (SDL_Rect){key.x, key.y + key.h - 1, key.w, 1}, th.edge);
+                pso_fill(ui, (SDL_Rect){key.x, key.y, 1, key.h}, th.edge);
+                pso_fill(ui, (SDL_Rect){key.x + key.w - 1, key.y, 1, key.h}, th.edge);
+                int kwid = 0, thh2 = 0;
+                pso_ui_text_size(ui, h[i].key ? h[i].key : "", &kwid, &thh2);
+                pso_text(ui, key.x + (key.w - kwid) / 2,
+                         key.y + (key.h - thh2) / 2, h[i].key ? h[i].key : "");
+                if (h[i].description)
+                    pso_text(ui, x + kw[i] + 12,
+                             rarea.y + (rarea.h - fh) / 2, h[i].description);
+                x += kw[i] + 12 + dw[i] + 32;
+            }
         }
+        foot_keys_view.bar = (SDL_Rect){-64, -64, 8, 8};
+        pso_scroll_view_end(ui, &foot_keys_view);
     }
-    SDL_RenderSetClipRect(renderer, had ? &old : NULL);
 }
 
 static void draw_login(double t) {
@@ -534,9 +542,7 @@ static bool draw_frame(double t, int w, int h) {
     case SCR_BROWSE: draw_header("TWITCH — LIVE", NULL); draw_browse(t); break;
     case SCR_CHAT:   draw_header("TWITCH — CHAT", NULL); draw_chat(t); break;
     }
-    /* Footer disabled — even the custom reimplementation showed the
-       "infinity" artifacts. Revisit after the panel/text path is clean. */
-    (void)draw_footer;
+    draw_footer(t);   /* TEMP: enabled to capture artifacts via tvsnap */
     pso_theme(ui, theme);
     pso_end(ui);
 

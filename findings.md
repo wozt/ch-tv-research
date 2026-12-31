@@ -5315,3 +5315,24 @@ only — proven clean on TV.
 - Also fixed earlier: missing pso_input_init, pso_desc_add dangling stack
   pointer (now static pool + pso_desc_reset per frame), transparent flag now
   read from config.json display.* (not session.json).
+
+## pso-app-twitch — footer FIXED (2026-12-31, suite)
+
+- Root cause of "infinity" artifacts: raw `SDL_RenderSetClipRect` calls in
+  the footer path corrupt the whole canvas on this SDL2/GLES2/DirectFB
+  stack. `pso_scroll_view_begin/end` (which also sets a clip, but through
+  `pso_ui_rect` + old-clip intersect) does NOT trigger it — browse screen
+  proves the widget path is safe. Upstream `pso_text_marquee` /
+  `pso_controls_marquee` use `bounded_clip` -> same raw API -> artifacts.
+- Working footer: custom draw in twitch.c `draw_footer()` — scrolling
+  description + framed key chips, clipped via two `PsoScrollView`s
+  (foot_desc_view / foot_keys_view), scrollbar moved offscreen via
+  `view->bar = {-64,-64,8,8}` (pso_scrollbar draws nothing visible).
+- ALSO fixed in render_fast.c (shared menu+apps): deferred texture
+  destruction — label_impl (128-entry text cache) and cache_drop (64-entry
+  panel cache) used to SDL_DestroyTexture immediately on eviction while
+  the texture could still be referenced by queued (unflushed) SDL draw
+  commands -> dangling texture -> potential garbage. Evicted textures now
+  go to a retire ring, destroyed only after >1 s of p->time.
+- STILL OPEN: intermittent `session.assets` corruption ((nil) between
+  ui_start and draw_frame) — heap/BSS overwrite, unrelated to footer.

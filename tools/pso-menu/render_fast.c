@@ -3,6 +3,37 @@
 #include <string.h>
 #include <math.h>
 
+/* Deferred texture destruction.
+   SDL queues draw commands and only flushes them at SDL_RenderPresent.
+   Destroying a texture that a queued draw still references leaves the
+   backend sampling freed/reused memory -> garbage ("infinity") all over
+   the canvas. Evicted cache textures are retired here and only destroyed
+   once they are certainly older than one rendered frame (>1 s of p->time,
+   while presents happen every ~16 ms). */
+typedef struct { SDL_Texture *tex; char *key; double t; } RetiredTex;
+#define RETIRED_CAP 384
+static RetiredTex retired_tex[RETIRED_CAP];
+static int retired_n;
+static void label_sweep(double now){
+    int w=0;
+    for(int i=0;i<retired_n;i++){
+        if(now-retired_tex[i].t>1.0){
+            if(retired_tex[i].tex)SDL_DestroyTexture(retired_tex[i].tex);
+            free(retired_tex[i].key);
+        }else retired_tex[w++]=retired_tex[i];
+    }
+    retired_n=w;
+}
+static void label_retire(SDL_Texture *tex,char *key,double now){
+    if(retired_n==RETIRED_CAP){
+        if(retired_tex[0].tex)SDL_DestroyTexture(retired_tex[0].tex);
+        free(retired_tex[0].key);
+        memmove(retired_tex,retired_tex+1,(RETIRED_CAP-1)*sizeof retired_tex[0]);
+        retired_n--;
+    }
+    retired_tex[retired_n++]=(RetiredTex){tex,key,now};
+}
+
 void pso_color(Pso *p,SDL_Color c){SDL_SetRenderDrawColor(p->r,c.r,c.g,c.b,c.a);}
 void pso_fill(Pso *p,SDL_Rect r,SDL_Color c){r.x+=p->dx;r=pso_ui_rect(p,r);pso_color(p,c);SDL_RenderFillRect(p->r,&r);}
 static int inset(int y,int h,int radius){
@@ -103,8 +134,8 @@ static bool same_frame(PsoFrameMaterial a,PsoFrameMaterial b){return a.style==b.
 static bool cache_match(const PanelCache *c,const Pso *p,SDL_Rect r,PsoFrameMaterial frame){
  return c->w==r.w&&c->h==r.h&&same_color(c->fill,p->theme.fill)&&same_color(c->edge,p->theme.edge)&&same_color(c->inner,p->theme.inner)&&c->material_set==p->material_set&&same_material(c->material,p->material)&&same_frame(c->frame,frame)&&c->ui_scale==p->ui_scale&&c->scan==p->crt.scanlines;
 }
-static void cache_drop(int index){
- if(panel_cache[index].texture)SDL_DestroyTexture(panel_cache[index].texture);
+static void cache_drop(int index,double now){
+ if(panel_cache[index].texture)label_retire(panel_cache[index].texture,NULL,now);
  memmove(panel_cache+index,panel_cache+index+1,(size_t)(panel_cache_count-index-1)*sizeof panel_cache[0]);
  panel_cache_count--;
  panel_cache[panel_cache_count]=(PanelCache){0};
@@ -140,7 +171,7 @@ static SDL_Texture *panel_render(Pso *p,SDL_Rect r,PsoFrameMaterial frame){
 }
 static SDL_Texture *panel_cached(Pso *p,SDL_Rect r,PsoFrameMaterial frame){
  for(int i=0;i<panel_cache_count;i++)if(cache_match(&panel_cache[i],p,r,frame))return panel_cache[i].texture;
- if(panel_cache_count==64)cache_drop(0);
+ if(panel_cache_count==64)cache_drop(0,p->time);
  SDL_Texture *texture=panel_render(p,r,frame);
  if(!texture)return NULL;
  PanelCache *c=&panel_cache[panel_cache_count++];
@@ -162,8 +193,8 @@ static void panel_impl(Pso *p,SDL_Rect r,const char *title,PsoFrameMaterial fram
 void pso_panel_styled(Pso *p,SDL_Rect r,const char *title,PsoFrameMaterial m){if(p)panel_impl(p,r,title,frame_normalize(m));}
 void pso_panel(Pso *p,SDL_Rect r,const char *title){PsoFrameMaterial m;pso_get_frame_material(p,&m);pso_panel_styled(p,r,title,m);}
 void pso_panel_light(Pso *p,SDL_Rect r,const char *title){PsoFrameMaterial m;pso_get_frame_material(p,&m);m.style=PSO_FRAME_SILVER;pso_panel_styled(p,r,title,m);}
-static void label_impl(Pso *p,int x,int y,const char *s,SDL_Color c,const SDL_Rect *fit){if(!s||!*s)return;unsigned i;for(i=0;i<128;i++)if(p->cache[i].key&&!strcmp(p->cache[i].key,s))break;
- if(i==128){i=p->next++%128;free(p->cache[i].key);SDL_DestroyTexture(p->cache[i].texture);p->cache[i].key=NULL;p->cache[i].texture=NULL;SDL_Surface *surface=TTF_RenderUTF8_Blended(p->font,s,(SDL_Color){255,255,255,255});if(!surface)return;p->cache[i].texture=SDL_CreateTextureFromSurface(p->r,surface);p->cache[i].w=surface->w;p->cache[i].h=surface->h;SDL_FreeSurface(surface);if(!p->cache[i].texture)return;p->cache[i].key=malloc(strlen(s)+1);if(p->cache[i].key)strcpy(p->cache[i].key,s);SDL_SetTextureBlendMode(p->cache[i].texture,SDL_BLENDMODE_BLEND);}
+static void label_impl(Pso *p,int x,int y,const char *s,SDL_Color c,const SDL_Rect *fit){if(!s||!*s)return;label_sweep(p->time);unsigned i;for(i=0;i<128;i++)if(p->cache[i].key&&!strcmp(p->cache[i].key,s))break;
+ if(i==128){i=p->next++%128;label_retire(p->cache[i].texture,p->cache[i].key,p->time);p->cache[i].key=NULL;p->cache[i].texture=NULL;SDL_Surface *surface=TTF_RenderUTF8_Blended(p->font,s,(SDL_Color){255,255,255,255});if(!surface)return;p->cache[i].texture=SDL_CreateTextureFromSurface(p->r,surface);p->cache[i].w=surface->w;p->cache[i].h=surface->h;SDL_FreeSurface(surface);if(!p->cache[i].texture)return;p->cache[i].key=malloc(strlen(s)+1);if(p->cache[i].key)strcpy(p->cache[i].key,s);SDL_SetTextureBlendMode(p->cache[i].texture,SDL_BLENDMODE_BLEND);}
  SDL_Texture *t=p->cache[i].texture;SDL_Rect r={x+p->dx+1,y+1,p->cache[i].w,p->cache[i].h};
  if(fit){SDL_Rect target=pso_ui_rect(p,*fit);int w=target.w-4,h=target.h-4;if(w<=0||h<=0||r.w<=0||r.h<=0)return;float scale=fminf(1.f,fminf((float)w/r.w,(float)h/r.h));r.w=(int)(r.w*scale);r.h=(int)(r.h*scale);r.x=target.x+(target.w-r.w)/2+1;r.y=target.y+(target.h-r.h)/2+1;}else{int px,py;pso_ui_point(p,r.x,r.y,&px,&py);r.x=px;r.y=py;}SDL_SetTextureColorMod(t,0,0,0);SDL_SetTextureAlphaMod(t,190);SDL_RenderCopy(p->r,t,NULL,&r);r.x--;r.y--;SDL_SetTextureColorMod(t,c.r,c.g,c.b);SDL_SetTextureAlphaMod(t,c.a);SDL_RenderCopy(p->r,t,NULL,&r);}
 void pso_label(Pso *p,int x,int y,const char *s,SDL_Color c){label_impl(p,x,y,s,c,NULL);}
