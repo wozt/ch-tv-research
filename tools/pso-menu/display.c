@@ -6,6 +6,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static IDirectFB *dfb;
 static IDirectFBDisplayLayer *layer;
@@ -29,11 +30,13 @@ static int bloom_w,bloom_h;
 static float bloom_amt;
 static bool bloom_failed;
 
-/* Fast mode: the composite shader renders into a 720p FBO, then a plain
-   blit upscales to the layer. ~4x fewer fragment shader pixels; the
-   setting is live-switchable because nothing is reallocated. */
+/* Fast mode: the composite shader renders into a reduced-res FBO
+   (900p or 720p), then a plain blit upscales to the layer. Fewer
+   fragment shader pixels; live-switchable, the FBO is recreated when
+   the requested size changes. */
 static GLuint scene_prog,scene_tex,scene_fbo;
-static const int scene_w=1280,scene_h=720;
+static int scene_w=1280,scene_h=720;   /* requested fast-path size */
+static int scene_aw=0,scene_ah=0;      /* allocated texture size */
 static bool fast_mode,scene_failed;
 static float warp_x_u=0.0276f,warp_y_u=0.0414f,corner_u=0.0001f;
 
@@ -51,6 +54,52 @@ static float eff_vig,eff_curve,eff_scan,eff_lines;
 static bool fx_dirty=true;
 static void bake_fx(void);
 static void upload_gamma_lut(float g);
+
+/* Retro FX: all params default to 0 which makes every shader branch a
+   no-op, so the disabled cost is a handful of uniform compares. Geometric
+   effects (breathing/roll/sync/jitter) move only the ui sample coord `w`;
+   the fx mask, bloom and lut stay screen-fixed. */
+static RetroFx retro_fx;
+static bool retro_dirty=true;
+static float retro_frame_power,retro_frame_jitter;
+/* Retro chain: composite (with fused retro code) -> retro_fbo, then a
+   trivial blit -> screen. retro_rw/rh == display (native 1080p). */
+static GLuint retro_tex,retro_fbo;
+static GLuint retro2_tex,retro2_fbo,up_prog;
+static GLuint rows_tex;
+static int rows_h;
+static int retro_rw,retro_rh;
+static bool retro_failed;
+/* Main retro pass keeps only per-pixel work (ghost, jitter, power);
+   every row-constant effect is baked into rows_tex on the CPU. */
+static GLint cp_loc[8],rx_retro_loc;
+enum { RX_JITUV=0,RX_GHOST,RX_GPXUV,RX_POWER,RX_COUNT };
+static const char *const rx_names[RX_COUNT]={
+    "r_jituv","r_ghost","r_gpxuv","r_power" };
+static uint32_t retro_power_start;
+static bool retro_power_active;
+static uint32_t retro_j_next,retro_j_until,retro_j_rng=1;
+static int retro_j_sign=1;
+
+static uint32_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (uint32_t)(ts.tv_sec*1000ull+ts.tv_nsec/1000000ull);
+}
+static uint32_t retro_rand(void) {
+    retro_j_rng=retro_j_rng*1664525u+1013904223u;
+    return retro_j_rng;
+}
+
+/* CPU replica of the shader's rhash() so band/flicker patterns can be
+   baked into lookup textures once per time slot instead of per pixel. */
+static float rx_fract(float v) { return v-floorf(v); }
+static float rx_hash(float x,float y) {
+    float qx=rx_fract(x*0.1031f),qy=rx_fract(y*0.1031f),qz=qx;
+    float d=qx*(qy+33.33f)+qy*(qz+33.33f)+qz*(qx+33.33f);
+    qx+=d;qy+=d;qz+=d;
+    return rx_fract((qx+qy)*qz);
+}
 
 static bool shader_into(GLuint prog,GLenum type,const char *src) {
     GLuint id=glCreateShader(type);
@@ -194,12 +243,16 @@ static bool ensure_bloom(void) {
 }
 
 static bool ensure_scene(void) {
-    if (scene_tex) return true;
+    if (scene_tex && scene_aw==scene_w && scene_ah==scene_h) return true;
+    if (scene_fbo) { glDeleteFramebuffers(1,&scene_fbo); scene_fbo=0; }
+    if (scene_tex) { glDeleteTextures(1,&scene_tex); scene_tex=0; }
     if (scene_failed) return false;
-    scene_prog=link_program(PASS_VS,BLIT_FS);
-    if (!scene_prog) { scene_failed=true; return false; }
-    glUseProgram(scene_prog);
-    glUniform1i(glGetUniformLocation(scene_prog,"src"),0);
+    if (!scene_prog) {
+        scene_prog=link_program(PASS_VS,BLIT_FS);
+        if (!scene_prog) { scene_failed=true; return false; }
+        glUseProgram(scene_prog);
+        glUniform1i(glGetUniformLocation(scene_prog,"src"),0);
+    }
     glGenTextures(1,&scene_tex);
     glBindTexture(GL_TEXTURE_2D,scene_tex);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -214,7 +267,56 @@ static bool ensure_scene(void) {
         scene_failed=true;
         return false;
     }
+    scene_aw=scene_w;scene_ah=scene_h;
     glBindFramebuffer(GL_FRAMEBUFFER,0);
+    return true;
+}
+
+static bool ensure_retro(void) {
+    if (retro_tex) return true;
+    if (retro_failed) return false;
+    if (!up_prog) {
+        /* Trivial blit used by both retro paths: fused composite ->
+           retro_fbo (1080p) or scene_fbo (720p fast), then this shader
+           copies the result to the screen. */
+        up_prog=link_program(PASS_VS,BLIT_FS);
+        if (!up_prog) { retro_failed=true; return false; }
+        glUseProgram(up_prog);
+        glUniform1i(glGetUniformLocation(up_prog,"src"),0);
+        /* rows_tex: 1x512 NEAREST (power-of-two height: NPOT textures
+           hit a slow path on the Mali-400). Each row covers ~2 screen
+           lines — plenty for 70-line bands and the smooth glow. */
+        rows_h=512;
+        glGenTextures(1,&rows_tex);
+        glBindTexture(GL_TEXTURE_2D,rows_tex);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,1,rows_h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    }
+    /* Retro chain at native resolution: composite (with fused retro
+       code, gated by r_retro) -> retro_fbo, then a trivial blit. */
+    retro_rw=display_w;retro_rh=display_h;
+    for (int pass=0;pass<1;pass++) {
+        GLuint *tex=pass?&retro2_tex:&retro_tex,*fbo=pass?&retro2_fbo:&retro_fbo;
+        glGenTextures(1,tex);
+        glBindTexture(GL_TEXTURE_2D,*tex);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,retro_rw,retro_rh,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glGenFramebuffers(1,fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER,*fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,*tex,0);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) {
+            retro_failed=true;
+            return false;
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    retro_dirty=true;
     return true;
 }
 
@@ -302,13 +404,18 @@ bool display_open(int width,int height,int layer_index) {
         !shader_into(program,GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 uv; uniform sampler2D ui;"
         "uniform sampler2D bloom;uniform sampler2D fx;uniform sampler2D lut;"
+        "uniform sampler2D rows;"
         "uniform float curve,fringe,bloom_amt,gamma,warp_x,warp_y,corner;"
+        "uniform float r_retro,r_jituv,r_ghost,r_gpxuv,r_power;"
         "vec2 warp(vec2 uv){vec2 p=(uv-vec2(0.5))*2.0;"
         "p*=vec2(1.0+p.y*p.y*warp_x,1.0+p.x*p.x*warp_y);return p*0.5+0.5;}"
         "void main(){"
         "vec4 wm=texture2D(fx,uv);"
         "float edge=wm.b;"
         "vec2 w=curve>0.001?warp(uv):uv;"
+        "vec4 rw=vec4(0.5,0.0,1.0,0.0);"
+        "if(r_retro>0.5){rw=texture2D(rows,vec2(0.5,1.0-uv.y));"
+        "w.x+=rw.r*0.01-0.005+r_jituv;}"
         "vec4 c;"
         "if(fringe>0.001){float ca=fringe*dot(uv-vec2(0.5),uv-vec2(0.5));"
         "c.r=texture2D(ui,w+vec2(ca,0.)).r;"
@@ -324,6 +431,14 @@ bool display_open(int width,int height,int layer_index) {
         "c.rgb=vec3(texture2D(lut,vec2(c.r,0.5)).r,"
         "texture2D(lut,vec2(c.g,0.5)).r,"
         "texture2D(lut,vec2(c.b,0.5)).r);"
+        "if(r_retro>0.5){"
+        "if(r_ghost>0.001){vec2 gp=clamp(w-vec2(r_gpxuv,0.0),vec2(0.0),vec2(1.0));"
+        "c.rgb=mix(c.rgb,texture2D(ui,gp).rgb,r_ghost*0.5);}"
+        "c.rgb=c.rgb*rw.b+vec3(rw.g);"
+        "if(r_power<0.999){float h=max(0.001,r_power);"
+        "float pw=smoothstep(0.0,0.2,r_power);vec2 d=abs(uv-0.5);"
+        "float pm=step(d.y,h*0.5)*step(d.x,pw*0.5)*min(1.0,r_power*5.0);"
+        "c.rgb*=pm;c.a*=pm;}}"
         "gl_FragColor=c;}")) return false;
     glBindAttribLocation(program,0,"xy");
     glLinkProgram(program);
@@ -338,6 +453,12 @@ bool display_open(int width,int height,int layer_index) {
     glUniform1f(glGetUniformLocation(program,"warp_x"),warp_x_u);
     glUniform1f(glGetUniformLocation(program,"warp_y"),warp_y_u);
     glUniform1f(glGetUniformLocation(program,"corner"),corner_u);
+    /* Retro FX fused into the composite (gated by r_retro): rows_tex on
+       unit 4, per-frame uniforms on `program`. */
+    glUniform1i(glGetUniformLocation(program,"rows"),4);
+    for (int i=0;i<RX_COUNT;i++)
+        cp_loc[i]=glGetUniformLocation(program,rx_names[i]);
+    rx_retro_loc=glGetUniformLocation(program,"r_retro");
     display_w=info.width;display_h=info.height;
     fx_prog=link_program(COMP_VS,FX_FS);
     if (!fx_prog) return false;
@@ -366,6 +487,12 @@ bool display_open(int width,int height,int layer_index) {
     glActiveTexture(GL_TEXTURE0);
     glUseProgram(program);
     glViewport(0,0,info.width,info.height);
+    /* Dither is ON by default in GL and costs fill rate on every pass;
+       our content does not need it. */
+    glDisable(GL_DITHER);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
     glGenTextures(1,&texture);
     glBindTexture(GL_TEXTURE_2D,texture);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -413,7 +540,14 @@ void display_set_scan(float scan) {
     eff_scan=scan;fx_dirty=true;
 }
 
-void display_set_fast(int fast) { fast_mode=fast!=0; }
+/* Render resolution index: 0 = native 1080p, 1 = 900p (1600x900),
+   2 = 720p (1280x720). The scene FBO is recreated lazily by
+   ensure_scene() when the requested size changes. */
+void display_set_fast(int fast) {
+    fast_mode=fast>0;
+    if (fast==1) { scene_w=1600; scene_h=900; }
+    else { scene_w=1280; scene_h=720; }
+}
 
 bool display_is_direct(void) { return direct_mode; }
 
@@ -441,17 +575,161 @@ void display_set_warp(float wx,float wy,float corner) {
     }
 }
 
+/* Per-frame uniforms: time, composite resolution, power envelope and the
+   CPU-driven jitter offset. Called while `program` is bound. */
+static float retro_power_env(uint32_t now) {
+    if (!retro_power_active) return 1.f;
+    uint32_t el=now-retro_power_start;
+    if (el>=2200) { retro_power_active=false; return 1.f; }
+    if (el<700) return 1.f-el/700.f;
+    if (el<1000) return 0.f;
+    return (el-1000)/1200.f;
+}
+
+static float retro_jitter_px(uint32_t now) {
+    if (retro_fx.jitter<=0.f || retro_fx.jitter_rate<1.f) {
+        retro_j_next=0;retro_j_until=0;return 0.f;
+    }
+    if (!retro_j_next) {
+        retro_j_rng=now^0x9e3779b9u;
+        retro_j_next=now+1000u*(uint32_t)retro_fx.jitter_rate;
+    }
+    if ((int32_t)(now-retro_j_next)>=0) {
+        retro_j_until=now+(uint32_t)retro_fx.jitter_ms;
+        retro_j_sign=(retro_rand()&0x80000000u)?1:-1;
+        uint32_t rate=(uint32_t)retro_fx.jitter_rate;
+        retro_j_next=now+500u*rate+retro_rand()%(1000u*rate);
+    }
+    return (int32_t)(retro_j_until-now)>0 ? retro_fx.jitter*4.f*retro_j_sign : 0.f;
+}
+
+/* Evaluate once per frame: caches the CPU-driven power/jitter values so
+   retro_jitter_px's RNG state is not advanced twice, and reports whether
+   the retro pass is needed at all. */
+static bool retro_eval(void) {
+    uint32_t now=mono_ms();
+    retro_frame_power=retro_power_env(now);
+    retro_frame_jitter=retro_jitter_px(now);
+    const RetroFx *f=&retro_fx;
+    return retro_frame_power<0.999f||retro_frame_jitter!=0.f
+        ||f->ambient>0.001f||f->flicker>0.001f
+        ||f->glow>0.001f||f->dropout>0.001f||f->sync>0.001f
+        ||f->jitter>0.001f||f->ghost>0.001f;
+}
+
+/* Retro statics on the composite program: ghost offset only
+   (per-pixel effect). glUseProgram(program) must be current. */
+static void retro_upload_main_statics(const GLint *loc) {
+    const RetroFx *f=&retro_fx;
+    glUniform1f(loc[RX_GHOST],f->ghost);
+    glUniform1f(loc[RX_GPXUV],f->ghost_px/display_w);
+}
+
+/* Bake every row-constant retro effect into rows_tex on the CPU:
+   r=sync x-offset (packed 0..1 over ±0.005 uv), g=ambient+glow add
+   (combined: both are plain adds after the multiplier), b=dropout*
+   flicker multiplier. ~2KB upload per frame on texture unit 4. */
+static void retro_upload_rows(uint32_t now) {
+    float u=(now%3600000u)/1000.f;
+    const RetroFx *f=&retro_fx;
+    int ss=f->sync_ms>0.5f?(int)(now/f->sync_ms)
+        :(int)floorf(u*f->sync_rate);
+    int ds=(int)floorf(u*f->dropout_rate);
+    float ph=fmodf(u*f->glow_speed*0.10f,1.f);
+    float gy=f->glow_mode<0.5f?1.f-ph:f->glow_mode<1.5f?ph
+        :ph<0.5f?ph*2.f:(1.f-ph)*2.f;
+    float gwi=1.f/fmaxf(f->glow_width*4.f,0.001f);
+    float df=fmodf(u*f->dropout_rate,1.f);
+    float fw=fminf(fmaxf(f->dropout_fade,0.02f),0.5f);
+    float e0=df/fw;e0=e0<0.f?0.f:(e0>1.f?1.f:e0);e0*=e0*(3.f-2.f*e0);
+    float e1=(1.f-df)/fw;e1=e1<0.f?0.f:(e1>1.f?1.f:e1);e1*=e1*(3.f-2.f*e1);
+    float denv=e0*e1;
+    int fs=(int)floorf(u*f->flicker_rate);
+    float fmul=f->flicker>0.001f
+        ? 1.f-f->flicker*0.3f*rx_hash(fs,3.7f) : 1.f;
+    float spxuv=f->sync_px/display_w;
+    float dden=1.f-f->dropout_density*0.5f;
+    float amb=0.04f*f->ambient;
+    static unsigned char px[1200*4];
+    for (int y=0;y<rows_h;y++) {
+        float wy=(y+0.5f)/rows_h;
+        float band=floorf(wy*70.f);
+        float dx=0.f;
+        if (f->sync>0.001f&&rx_hash(band,(float)ss)>0.94f)
+            dx=(rx_hash(band+4.f,(float)ss)-0.5f)*2.f*f->sync*spxuv;
+        float pk=(dx+0.005f)/0.01f;
+        pk=pk<0.f?0.f:(pk>1.f?1.f:pk);
+        float dm=1.f;
+        if (f->dropout>0.001f&&rx_hash(band,(float)ds)>dden)
+            dm=1.f-f->dropout*f->dropout_depth*denv;
+        dm*=fmul;
+        float gx=fabsf(wy-gy)*gwi;
+        gx=gx<0.f?0.f:(gx>1.f?1.f:gx);
+        float gl=f->glow>0.001f?f->glow*0.25f*expf(-16.f*gx*gx):0.f;
+        float add=amb+gl; if (add>1.f) add=1.f;
+        px[y*4]=(unsigned char)(pk*255.f+0.5f);
+        px[y*4+1]=(unsigned char)(add*255.f+0.5f);
+        px[y*4+2]=(unsigned char)(dm*255.f+0.5f);
+        px[y*4+3]=0;
+    }
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D,rows_tex);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,1,rows_h,
+        GL_RGBA,GL_UNSIGNED_BYTE,px);
+    glActiveTexture(GL_TEXTURE0);
+}
+
+/* Per-frame: bake rows_tex, then upload the two remaining dynamic
+   uniforms (jitter offset, power envelope) on `prog`. */
+static void retro_tick_uniforms(GLuint prog,const GLint *loc) {
+    retro_upload_rows(mono_ms());
+    glUseProgram(prog);
+    glUniform1f(loc[RX_JITUV],retro_frame_jitter/display_w);
+    glUniform1f(loc[RX_POWER],retro_frame_power);
+}
+
+void display_set_retro(const RetroFx *fx) {
+    if (!fx) return;
+    retro_fx=*fx;
+    retro_dirty=true;
+}
+
+void display_retro_power(void) {
+    retro_power_start=mono_ms();
+    retro_power_active=true;
+}
+
 bool display_frame(SDL_Surface *s) {
     static bool visible;
     if (s->pitch!=s->w*4) return false;
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,s->w,s->h,GL_RGBA,GL_UNSIGNED_BYTE,s->pixels);
     bake_fx();
+    bool retro=retro_eval()&&ensure_retro();
+    glBindFramebuffer(GL_FRAMEBUFFER,retro?retro_fbo:0);
+    glViewport(0,0,retro?retro_rw:display_w,retro?retro_rh:display_h);
+    glUseProgram(program);
+    glUniform1f(rx_retro_loc,retro?1.f:0.f);
+    if (retro) {
+        if (retro_dirty) {
+            retro_upload_main_statics(cp_loc);retro_dirty=false;
+        }
+        retro_tick_uniforms(program,cp_loc);
+    }
+    glUseProgram(program);
     glActiveTexture(GL_TEXTURE2);
     glBindTexture(GL_TEXTURE_2D,fx_tex);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D,lut_tex);
     glActiveTexture(GL_TEXTURE0);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    if (retro) {
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glViewport(0,0,display_w,display_h);
+        glUseProgram(up_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,retro_tex);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    }
     if (glGetError()!=GL_NO_ERROR || !eglSwapBuffers(display,target)) return false;
     if (!visible) visible=window ? window->SetOpacity(window,255)==DFB_OK : true;
     return visible;
@@ -509,10 +787,25 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
            fx_pass(blur_prog,bloom_tex[0],bloom_fbo[1],bloom_w,bloom_h,blur_dir,1.f/bloom_w,0.f) &&
            fx_pass(blur_prog,bloom_tex[1],bloom_fbo[0],bloom_w,bloom_h,blur_dir,0.f,1.f/bloom_h))
           : true);
+    bool retro=retro_eval()&&ensure_retro();
     bool fast=fast_mode && ensure_scene();
     bake_fx();
-    glBindFramebuffer(GL_FRAMEBUFFER,fast?scene_fbo:0);
-    glViewport(0,0,fast?scene_w:display_w,fast?scene_h:display_h);
+    /* Retro FX is always fused into the composite program — at 1080p it
+       renders into retro_fbo then gets blitted; at 720p (fast) it renders
+       into scene_fbo and the upscale blit carries the FX along. One
+       shader path for both resolutions. */
+    glBindFramebuffer(GL_FRAMEBUFFER,fast?scene_fbo:(retro?retro_fbo:0));
+    glViewport(0,0,fast?scene_w:(retro?retro_rw:display_w),
+               fast?scene_h:(retro?retro_rh:display_h));
+    glUseProgram(program);
+    glUniform1f(rx_retro_loc,retro?1.f:0.f);
+    if (retro) {
+        if (retro_dirty) {
+            retro_upload_main_statics(cp_loc);
+            retro_dirty=false;
+        }
+        retro_tick_uniforms(program,cp_loc);
+    }
     glUseProgram(program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,src);
@@ -532,6 +825,8 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
     glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
     glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     if (fast) {
+        /* Fast path: composite (retro FX already fused in when active)
+           rendered 720p into scene_fbo; a trivial blit upscales it. */
         glBindFramebuffer(GL_FRAMEBUFFER,0);
         glViewport(0,0,display_w,display_h);
         glUseProgram(scene_prog);
@@ -539,6 +834,13 @@ bool display_frame_gl(unsigned int src,int tex_w,int tex_h) {
         glBindTexture(GL_TEXTURE_2D,scene_tex);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,0,quad);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    } else if (retro) {
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glViewport(0,0,display_w,display_h);
+        glUseProgram(up_prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,retro_tex);
         glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     }
     if (!eglSwapBuffers(display,target)) return false;
@@ -557,6 +859,13 @@ bool display_close(void) {
             if (scene_prog) glDeleteProgram(scene_prog);
             if (scene_fbo) glDeleteFramebuffers(1,&scene_fbo);
             if (scene_tex) glDeleteTextures(1,&scene_tex);
+            if (rows_tex) glDeleteTextures(1,&rows_tex);
+            if (retro_fbo) glDeleteFramebuffers(1,&retro_fbo);
+            if (retro_tex) glDeleteTextures(1,&retro_tex);
+            if (retro2_fbo) glDeleteFramebuffers(1,&retro2_fbo);
+            if (retro2_tex) glDeleteTextures(1,&retro2_tex);
+
+
             if (fx_prog) glDeleteProgram(fx_prog);
             if (fx_fbo) glDeleteFramebuffers(1,&fx_fbo);
             if (fx_tex) glDeleteTextures(1,&fx_tex);
@@ -620,6 +929,8 @@ void display_set_fast(int fast) { (void)fast; }
 void display_set_gamma(float gamma) { (void)gamma; }
 bool display_is_direct(void) { return false; }
 void display_set_warp(float wx,float wy,float corner) { (void)wx;(void)wy;(void)corner; }
+void display_set_retro(const RetroFx *fx) { (void)fx; }
+void display_retro_power(void) { }
 bool display_frame(SDL_Surface *s) {
     (void)s;
     return false;

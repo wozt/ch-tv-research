@@ -171,3 +171,93 @@ void pso_key_label(Pso *p,SDL_Rect r,const char *s,SDL_Color c){label_impl(p,r.x
 void pso_text(Pso *p,int x,int y,const char *s){pso_label(p,x,y,s,p->theme.text);}
 void pso_bar(Pso *p,SDL_Rect r,float f,SDL_Color c){if(r.w<8||r.h<8)return;if(!isfinite(f)||f<0)f=0;if(f>1)f=1;pso_fill(p,r,p->theme.track);int w=(int)((r.w-8)*f);for(int y=0;y<r.h-8;y++){float a=y<(r.h-8)/2?1.f:.65f;SDL_Color shade={(Uint8)(c.r*a),(Uint8)(c.g*a),(Uint8)(c.b*a),c.a};pso_fill(p,(SDL_Rect){r.x+4,r.y+4+y,w,1},shade);}if(w>0)pso_fill(p,(SDL_Rect){r.x+4,r.y+4,w,2},(SDL_Color){220,255,235,180});outline(p,r,1,p->theme.inner);}
 void pso_tooltip(Pso *p,SDL_Rect r,const char *s){pso_panel(p,r,NULL);pso_text(p,r.x+24,r.y+24,s);}
+
+/* ---- hold-accelerated slider ----
+   Same layout/behavior as upstream pso_slider, but holding LEFT/RIGHT
+   past the key-repeat delay steps by 5 instead of 1. */
+static int pso_slider_id=-1,pso_slider_dir;
+static Uint64 pso_slider_t0,pso_slider_last;
+static int pso_wheel_delta(Pso *p,SDL_Rect r){
+    if(p->enabled&&p->open<0&&p->wheel&&pso_input_contains(p,r,p->wheel_x,p->wheel_y)){
+        int n=p->wheel;p->wheel=0;return n;
+    }
+    return 0;
+}
+bool pso_slider5(Pso *p,SDL_Rect r,const char *s,int *v,int lo,int hi){
+    int id,old=*v;bool click=p->enabled&&p->pointer_click&&pso_input_contains(p,r,p->pointer_x,p->pointer_y)&&p->open<0;
+    bool focus=pso_row(p,r,s,&id);pso_reserve_navigation(p,id,PSO_NAV_HORIZONTAL);if(hi<=lo)return false;
+    long long next=*v;int delta=pso_wheel_delta(p,r);if(delta){pso_focus_widget(p,id);next+=delta;}
+    /* Remote keys arrive as discrete action pulses (press, then repeats
+       ~120 ms apart after a ~400 ms delay). Group pulses closer than
+       500 ms into one "hold"; step by 5 once held past ~350 ms. */
+    if(focus&&p->open<0){
+        int dir=pso_has(p,PSO_RIGHT)?1:pso_has(p,PSO_LEFT)?-1:0;
+        if(dir){
+            Uint64 now=SDL_GetPerformanceCounter(),freq=SDL_GetPerformanceFrequency();
+            if(id!=pso_slider_id||dir!=pso_slider_dir||now-pso_slider_last>freq/2){
+                pso_slider_id=id;pso_slider_dir=dir;pso_slider_t0=now;next+=dir;
+            }else next+=dir*(now-pso_slider_t0>freq*7/20?5:1);
+            pso_slider_last=now;
+        }
+    }
+    int bx=r.x+r.w/2,bw=r.w/2-120;
+    if(click)p->actions&=~(1u<<PSO_OK);
+    if(bw<12||r.h<8){*v=next<lo?lo:next>hi?hi:(int)next;return old!=*v;}
+    const int tw=14,th=r.h<36?r.h:36,ty=r.y+(r.h-th)/2;
+    const int bh=r.h<28?r.h:28,by=r.y+(r.h-bh)/2;
+    const long long span=(long long)hi-lo;
+    int current=*v<lo?lo:*v>hi?hi:*v;
+    int center=bx+(int)(((long long)current-lo)*bw/span);
+    int px=p->pointer_x-p->dx;
+    bool thumb=pso_input_contains(p,(SDL_Rect){center-tw/2,ty,tw,th},p->pointer_x,p->pointer_y);
+    bool track=px>=bx&&px<=bx+bw;
+    if(click&&(thumb||track)){
+        p->pointer_capture=id;
+        p->slider_grab_offset=thumb?px-center:0;
+        if(!thumb)next=lo+(long long)(px-bx)*span/bw;
+    }
+    if(p->enabled&&p->open<0&&p->pointer_down&&p->pointer_capture==id&&p->pointer_x>=0&&p->pointer_y>=0){
+        int x=px-bx-p->slider_grab_offset;
+        if(x<0)x=0;
+        if(x>bw)x=bw;
+        if(!click||!thumb)next=lo+((long long)x*span+bw/2)/bw;
+    }
+    *v=next<lo?lo:next>hi?hi:(int)next;
+    char b[32];snprintf(b,sizeof b,"%d",*v);pso_text(p,r.x+r.w-96,r.y+6,b);
+    pso_bar(p,(SDL_Rect){bx,by,bw,bh},(float)(((double)*v-lo)/((double)hi-lo)),(SDL_Color){108,224,91,255});
+    center=bx+(int)((((long long)*v-lo)*bw+span/2)/span);
+    SDL_Rect handle={center-tw/2,ty,tw,th};
+    bool grabbed=p->enabled&&p->pointer_down&&p->pointer_capture==id;
+    SDL_Color color=(grabbed||focus||thumb)&&p->enabled?p->theme.selected:p->theme.edge;
+    pso_fill(p,handle,color);
+    return old!=*v;
+}
+
+/* ---- footer item descriptions ----
+   draw() registers {rect, desc} for every interactive control via
+   pso_desc_add(); pso_desc_lookup() resolves the focused (then hovered)
+   widget rect back to its description for the footer. */
+#define PSO_DESC_MAX 256
+typedef struct { SDL_Rect r; const char *d; } PsoDescEnt;
+static PsoDescEnt pso_descs[PSO_DESC_MAX];
+static int pso_desc_n;
+void pso_desc_reset(void){pso_desc_n=0;}
+void pso_desc_add(SDL_Rect r,const char *d){
+    if(d&&pso_desc_n<PSO_DESC_MAX)pso_descs[pso_desc_n++]=(PsoDescEnt){r,d};
+}
+const char *pso_desc_lookup(Pso *p){
+    if(!p)return NULL;
+    bool has=p->focus>=0&&p->focus<p->count&&p->focus<128;
+    SDL_Rect fr=has?p->rects[p->focus]:(SDL_Rect){0};
+    for(int i=0;i<pso_desc_n;i++){
+        SDL_Rect *q=&pso_descs[i].r;
+        if(has&&q->x==fr.x&&q->y==fr.y&&q->w==fr.w&&q->h==fr.h)return pso_descs[i].d;
+    }
+    if(p->pointer_x>=0)
+        for(int i=0;i<pso_desc_n;i++){
+            SDL_Rect *q=&pso_descs[i].r;
+            if(p->pointer_x>=q->x&&p->pointer_x<q->x+q->w&&
+               p->pointer_y>=q->y&&p->pointer_y<q->y+q->h)return pso_descs[i].d;
+        }
+    return NULL;
+}

@@ -15,6 +15,9 @@
  * The remote end is never written to, so the menu only leaves via
  * its own exit path or SIGTERM to this process (children get
  * PDEATHSIG through the supervisor anyway).
+ *
+ * If stdin is not a TTY, each input line "code value" is forwarded to
+ * the supervisor's remote socket — for scripted remote-key tests.
  */
 #define _GNU_SOURCE
 #include <signal.h>
@@ -22,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
@@ -55,15 +60,46 @@ int main(int argc, char **argv) {
     /* Hold the remote end open and wait: the session lives as long as
        the supervisor does. Reap it so no zombie is left. With a
        duration, SIGTERM the supervisor so its normal session-end
-       teardown runs, then keep reaping. */
+       teardown runs, then keep reaping.
+       Non-TTY stdin lines "code value" are forwarded as remote packets. */
+    int inject = !isatty(0);
+    if (inject) fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
+    char line[128]; size_t llen = 0;
     int st, status = 1;
     if (secs > 0) {
         for (int i = 0; i < secs * 10; i++) {
             if (waitpid(p, &st, WNOHANG) == p)
                 return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+            if (inject) {
+                struct pollfd fds[2] = {{0, POLLIN, 0}, {pair[0], POLLIN, 0}};
+                poll(fds, 2, 0);
+                if (fds[1].revents) { /* supervisor side closed: drain */ }
+                char c;
+                while (read(0, &c, 1) == 1) {
+                    if (c == '\n' || llen >= sizeof line - 1) {
+                        line[llen] = 0; llen = 0;
+                        if (*line) send(pair[0], line, strlen(line), MSG_NOSIGNAL);
+                    } else line[llen++] = c;
+                }
+            }
             usleep(100000);
         }
         kill(p, SIGTERM);
+    } else {
+        for (;;) {
+            if (inject) {
+                struct pollfd fds[2] = {{0, POLLIN, 0}, {pair[0], POLLIN, 0}};
+                poll(fds, 2, 100);
+                char c;
+                while (read(0, &c, 1) == 1) {
+                    if (c == '\n' || llen >= sizeof line - 1) {
+                        line[llen] = 0; llen = 0;
+                        if (*line) send(pair[0], line, strlen(line), MSG_NOSIGNAL);
+                    } else line[llen++] = c;
+                }
+            } else usleep(100000);
+            if (waitpid(p, &st, WNOHANG) == p) break;
+        }
     }
     while (waitpid(p, &st, 0) < 0) {}
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;

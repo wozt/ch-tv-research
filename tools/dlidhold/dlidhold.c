@@ -31,6 +31,7 @@
  * Runtime disable: killall dlidhold (restores 1280x720 on the way out). */
 #include <dirent.h>
 #include <directfb.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
@@ -57,26 +58,53 @@ static void logline(const char *fmt, ...)
 static IDirectFB *dfb;
 static IDirectFBDisplayLayer *layer;
 
+/* Checked release: only drop the handle when DirectFB confirms it.
+   A failed Release keeps `layer` valid so the caller can retry instead
+   of believing it yielded while still holding the plane. */
+static int release_layer(void)
+{
+    if (!layer) return 0;
+    DFBResult r = layer->Release(layer);
+    if (r == DFB_OK) { layer = NULL; return 0; }
+    static int fails;
+    if (++fails <= 3 || fails % 20 == 0)
+        logline("dlidhold: layer Release failed (%d), keeping handle", r);
+    return -1;
+}
+
 static int acquire(void)
 {
-    if (dfb->GetDisplayLayer(dfb, 1, &layer) != DFB_OK)
+    layer = NULL;
+    if (dfb->GetDisplayLayer(dfb, 1, &layer) != DFB_OK || !layer) {
+        layer = NULL;
         return -1;
+    }
     /* Retry the coop request: chicken may hold admin transiently. */
     for (int i = 0; i < 40 && !stop; i++) {
         if (layer->SetCooperativeLevel(layer, DLSCL_ADMINISTRATIVE) == DFB_OK)
             return 0;
         usleep(25000);
     }
-    layer->Release(layer);
-    layer = NULL;
+    release_layer();
     return -1;
+}
+
+/* Report mode drift honestly: never claim the mode is enforced when a
+   DirectFB call failed. Throttled so a persistent failure cannot spam
+   the log at the ~0.7 Hz assert rate. */
+static void mode_fail(const char *what, DFBResult r)
+{
+    static int fails;
+    fails++;
+    if (fails <= 3 || fails % 20 == 0)
+        logline("dlidhold: %s failed (%d)", what, r);
 }
 
 static void assert_mode(void)
 {
     DFBDisplayLayerConfig lc;
-    if (layer->GetConfiguration(layer, &lc) != DFB_OK)
-        return;
+    DFBResult r = layer->GetConfiguration(layer, &lc);
+    if (r != DFB_OK) { mode_fail("GetConfiguration", r); return; }
     int changed = 0;
     if (lc.width != 1920 || lc.height != 1080) {
         lc.flags = DLCONF_WIDTH | DLCONF_HEIGHT;
@@ -92,10 +120,12 @@ static void assert_mode(void)
     if (!changed)
         return;
     DFBDisplayLayerConfigFlags failed = 0;
-    if (layer->TestConfiguration(layer, &lc, &failed) == DFB_OK &&
-        layer->SetConfiguration(layer, &lc) == DFB_OK)
-        logline("dlidhold: reasserted %dx%d buf=%d", lc.width, lc.height,
-                lc.buffermode);
+    r = layer->TestConfiguration(layer, &lc, &failed);
+    if (r != DFB_OK) { mode_fail("TestConfiguration", r); return; }
+    r = layer->SetConfiguration(layer, &lc);
+    if (r != DFB_OK) { mode_fail("SetConfiguration", r); return; }
+    logline("dlidhold: reasserted %dx%d buf=%d", lc.width, lc.height,
+            lc.buffermode);
 }
 
 /* pso-supervisor holds an flock on this file for the whole menu
@@ -134,7 +164,8 @@ static int lease_held(void)
     while ((e = readdir(d)) && !held) {
         if (e->d_name[0] == '.') continue;
         char path[512];
-        snprintf(path, sizeof path, "%s/%s", LEASE_DIR, e->d_name);
+        int n = snprintf(path, sizeof path, "%s/%s", LEASE_DIR, e->d_name);
+        if (n < 0 || (size_t)n >= sizeof path) continue;
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         if (flock(fd, LOCK_EX | LOCK_NB) != 0)
@@ -152,15 +183,22 @@ int main(int argc, char **argv)
     (void)argc; (void)argv;
     signal(SIGTERM, on_term);
     signal(SIGINT, on_term);
+    signal(SIGHUP, on_term);
     signal(SIGPIPE, SIG_IGN);
 
     /* Singleton: a second instance must not race the first on
-       coop/config — exit silently. */
+       coop/config — exit silently. A stale lock cannot survive: the
+       kernel drops the flock even on SIGKILL. */
     int single = open("/home/chiq/dlidhold.lock",
                       O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (single < 0 || flock(single, LOCK_EX | LOCK_NB))
+    if (single < 0) {
+        logline("dlidhold: cannot open singleton lock: %s", strerror(errno));
+        return 1;
+    }
+    if (flock(single, LOCK_EX | LOCK_NB))
         return 0;
-    mkdir(LEASE_DIR, 0700);
+    if (mkdir(LEASE_DIR, 0700) && errno != EEXIST)
+        logline("dlidhold: cannot create %s: %s", LEASE_DIR, strerror(errno));
 
     int a0 = 0;
     char **av = NULL;
@@ -180,6 +218,11 @@ int main(int argc, char **argv)
     if (acquire() != 0) {
         logline("dlidhold: could not take admin");
         /* Keep trying in the broker loop below anyway. */
+    } else if (pso_session_active() || lease_held()) {
+        /* A lease/pso session appeared during the coop retry: yield
+           immediately instead of holding admin under a client. */
+        release_layer();
+        logline("dlidhold: lease appeared during acquire, yielding");
     } else {
         assert_mode();
         DFBDisplayLayerConfig lc;
@@ -192,17 +235,21 @@ int main(int argc, char **argv)
     for (;;) {
         if (stop) break;
         int busy = pso_session_active() || lease_held();
-        if (held && (busy || layer_regions() > 0)) {
+        int regions = held ? layer_regions() : -1;
+        if (held && (busy || regions > 0 || regions < 0)) {
             /* Someone needs the layer: a lease holder or pso session
                (it may take EXCLUSIVE for its resize — fighting our
-               admin hold wedged scanout once already), or regions
-               appeared. Full release so they can do anything
-               (config change, own coop level). */
-            layer->Release(layer);
-            layer = NULL;
-            held = 0;
-            logline("dlidhold: yield (%s)",
-                    busy ? "lease/pso" : "regions");
+               admin hold wedged scanout once already), regions
+               appeared, or the region query itself failed (unknown
+               state -> safe side is to yield). Full release so they
+               can do anything (config change, own coop level). */
+            if (release_layer() == 0) {
+                held = 0;
+                logline("dlidhold: yield (%s)",
+                        busy ? "lease/pso" : regions < 0 ? "query-error"
+                                                         : "regions");
+            }
+            /* Release failed: keep `held`, retry next iteration. */
         } else if (held) {
             /* Cheap drift check ~4x/s: chicken may flip the mode
                while we are not looking (yield windows). */
@@ -212,38 +259,59 @@ int main(int argc, char **argv)
             /* Yielded: probe regions through a transient shared handle,
                re-lock as soon as the layer is empty again. */
             IDirectFBDisplayLayer *probe = NULL;
-            int regions = -1;
+            int probe_regions = -1;
             if (dfb->GetDisplayLayer(dfb, 1, &probe) == DFB_OK && probe) {
                 DFBDisplayLayerDescription ld;
                 if (probe->GetDescription(probe, &ld) == DFB_OK)
-                    regions = ld.regions;
-                probe->Release(probe);
+                    probe_regions = ld.regions;
+                if (probe->Release(probe) != DFB_OK)
+                    logline("dlidhold: probe Release failed");
             }
-            if (!busy && regions == 0 && acquire() == 0) {
-                held = 1;
-                assert_mode();
-                logline("dlidhold: re-locked");
+            if (!busy && probe_regions == 0 && acquire() == 0) {
+                /* Narrow the probe->acquire race: a lease/pso session
+                   may have appeared during the coop retry. */
+                if (pso_session_active() || lease_held()) {
+                    release_layer();
+                    logline("dlidhold: lease appeared during acquire");
+                } else {
+                    held = 1;
+                    assert_mode();
+                    logline("dlidhold: re-locked");
+                }
             }
             /* If regions stays >0 while yielded, someone is actively
-               using the layer — keep yielding, do not fight. */
+               using the layer — keep yielding, do not fight. A -1
+               (query error) also keeps us yielded: never re-lock on
+               an unconfirmed empty layer. */
         }
         usleep(100000);
     }
 
     if (layer) {
         /* Best-effort restore on shutdown: leave the layer at its
-           stock 1280x720 so nothing is surprised after we exit. */
-        layer->SetCooperativeLevel(layer, DLSCL_ADMINISTRATIVE);
+           stock 1280x720 so nothing is surprised after we exit.
+           Report each step honestly — a failed restore must show up
+           in the log, not be assumed. */
+        DFBResult sr = layer->SetCooperativeLevel(layer, DLSCL_ADMINISTRATIVE);
         DFBDisplayLayerConfig lc;
-        if (layer->GetConfiguration(layer, &lc) == DFB_OK) {
+        DFBResult gr = layer->GetConfiguration(layer, &lc);
+        DFBResult cr = DFB_OK;
+        if (gr == DFB_OK) {
             lc.flags = DLCONF_WIDTH | DLCONF_HEIGHT;
             lc.width = 1280;
             lc.height = 720;
-            layer->SetConfiguration(layer, &lc);
+            cr = layer->SetConfiguration(layer, &lc);
         }
-        layer->Release(layer);
+        DFBResult rr = layer->Release(layer);
+        if (rr == DFB_OK) layer = NULL;
+        if (sr == DFB_OK && gr == DFB_OK && cr == DFB_OK && rr == DFB_OK)
+            logline("dlidhold: released, mode restored to 1280x720");
+        else
+            logline("dlidhold: released with errors coop=%d cfgget=%d "
+                    "cfgset=%d rel=%d", sr, gr, cr, rr);
     }
-    dfb->Release(dfb);
+    if (dfb && dfb->Release(dfb) != DFB_OK)
+        logline("dlidhold: dfb Release failed");
     logline("dlidhold: released");
     return 0;
 }

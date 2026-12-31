@@ -5,8 +5,23 @@
 #include <stdlib.h>
 #include <math.h>
 #include <sys/socket.h>
+#include <dirent.h>
+#include <unistd.h>
 #include "launcher.inc"
 void pso_panel_cache_flush(void);
+int pso_ui_font_height(const Pso *p);
+void pso_ui_text_size(const Pso *p,const char *text,int *w,int *h);
+
+/* Font picker (popup 15): index order must match fnames[] in launcher.inc. */
+static const char *const font_files[24]={
+    "DejaVuSans.ttf","DejaVuSans-Bold.ttf","DejaVuSerif.ttf","DejaVuSansMono.ttf",
+    "LiberationSans-Regular.ttf","LiberationSerif-Regular.ttf","LiberationMono-Regular.ttf",
+    "Hack-Regular.ttf","Lato-Regular.ttf","Quicksand-Regular.ttf",
+    "FreeSans.ttf","FreeSerif.ttf","FreeMono.ttf",
+    "NimbusSans-Regular.otf","NimbusRoman-Regular.otf","NimbusMonoPS-Regular.otf",
+    "Cantarell-VF.otf","Amiga-Regular.ttf","3270-Regular.ttf","C-64-Regular.ttf",
+    "Oxanium-Variable.ttf","Rajdhani-Regular.ttf","ShareTechMono-Regular.ttf",
+    "Unifont-18.0.02.otf"};
 
 static Session session;
 static int launch=-1;
@@ -103,6 +118,24 @@ static bool tv_settings_save(const Launcher *s) {
     SAVE(display_path,s->display_path);
     SAVE(gamma_on,s->gamma_on);
     SAVE(keyboard,s->keyboard_mode);
+    SAVE(font_sel,s->font_sel);
+    SAVE(crt,s->crt);
+    for (int i=0;i<7;i++) {
+        char key[8];
+        snprintf(key,sizeof key,"rx%d",i);
+        if (json_object_set_new(obj,key,json_integer(s->retro_lvl[i]))) goto failed;
+        snprintf(key,sizeof key,"ron%d",i);
+        if (json_object_set_new(obj,key,json_integer(s->retro_on[i]))) goto failed;
+        snprintf(key,sizeof key,"rh%d",i);
+        if (json_object_set_new(obj,key,json_integer(s->retro_hold[i]))) goto failed;
+    }
+    if (json_object_set_new(obj,"rgm",json_integer(s->retro_glow_mode)) ||
+        json_object_set_new(obj,"rgs",json_integer(s->retro_glow_sp)) ||
+        json_object_set_new(obj,"rgw",json_integer(s->retro_glow_w)) ||
+        json_object_set_new(obj,"rdr",json_integer(s->retro_do_rate)) ||
+        json_object_set_new(obj,"rdd",json_integer(s->retro_do_den)) ||
+        json_object_set_new(obj,"rdp",json_integer(s->retro_do_dep)) ||
+        json_object_set_new(obj,"rdf",json_integer(s->retro_do_fade))) goto failed;
 #undef SAVE
     int selection=app_at(s->grid_page*TV_CELLS+s->apps.selected+1);
     if (json_object_set_new(obj,"selected",json_string(app_id(selection))) ||
@@ -141,12 +174,30 @@ static bool restore(Launcher *s,bool navigation) {
     s->fps_counter=bounded(obj,"fps_counter",0,1,s->fps_counter);
     s->bloom_on=bounded(obj,"bloom_on",0,1,s->bloom_on);
     s->scan_on=bounded(obj,"scan_on",0,1,s->scan_on);
-    s->render_fast=bounded(obj,"render_fast",0,1,s->render_fast);
+    s->render_fast=bounded(obj,"render_fast",0,2,s->render_fast);
     s->panel_gap=bounded(obj,"panel_gap",0,200,s->panel_gap);
     s->gamma=bounded(obj,"gamma",50,200,s->gamma);
     s->display_path=bounded(obj,"display_path",0,1,s->display_path);
     s->gamma_on=bounded(obj,"gamma_on",0,1,s->gamma_on);
     s->keyboard_mode=bounded(obj,"keyboard",0,2,0);
+    s->font_sel=bounded(obj,"font_sel",0,23,s->font_sel);
+    s->crt=bounded(obj,"crt",0,1,s->crt);
+    for (int i=0;i<7;i++) {
+        char key[8];
+        snprintf(key,sizeof key,"rx%d",i);
+        s->retro_lvl[i]=bounded(obj,key,0,100,s->retro_lvl[i]);
+        snprintf(key,sizeof key,"ron%d",i);
+        s->retro_on[i]=bounded(obj,key,0,1,s->retro_on[i]);
+        snprintf(key,sizeof key,"rh%d",i);
+        s->retro_hold[i]=bounded(obj,key,0,2000,s->retro_hold[i]);
+    }
+    s->retro_glow_mode=bounded(obj,"rgm",0,2,s->retro_glow_mode);
+    s->retro_glow_sp=bounded(obj,"rgs",0,100,s->retro_glow_sp);
+    s->retro_glow_w=bounded(obj,"rgw",0,100,s->retro_glow_w);
+    s->retro_do_rate=bounded(obj,"rdr",0,100,s->retro_do_rate);
+    s->retro_do_den=bounded(obj,"rdd",0,100,s->retro_do_den);
+    s->retro_do_dep=bounded(obj,"rdp",0,100,s->retro_do_dep);
+    s->retro_do_fade=bounded(obj,"rdf",0,100,s->retro_do_fade);
     for (int i=0;i<3;i++) {
         const char *id=json_string_value(json_array_get(json_object_get(obj,"favorites"),i));
         s->slots[i]=id?app_find(id):-1;
@@ -215,6 +266,36 @@ int main(int argc,char **argv) {
 #ifdef PSO_TV
     if (fd<3) return 2;
     SDL_setenv("SDL_VIDEODRIVER","dummy",1);
+    /* Single instance: a second launch kills the stale one so repeated
+       opens never stack up holding the DFB layer. Wait until they are
+       really gone before touching DirectFB. */
+    {
+        pid_t self=getpid();
+        for (int round=0;round<50;round++) {
+            bool alive=false;
+            DIR *dir=opendir("/proc");
+            if (!dir) break;
+            struct dirent *de;
+            while ((de=readdir(dir))) {
+                if (de->d_name[0]<'1'||de->d_name[0]>'9') continue;
+                pid_t pid=(pid_t)atoi(de->d_name);
+                if (pid==(pid_t)self) continue;
+                char p[64],comm[32]={0};
+                snprintf(p,sizeof p,"/proc/%d/comm",pid);
+                FILE *f=fopen(p,"r");
+                if (!f) continue;
+                bool match=fgets(comm,sizeof comm,f)&&!strncmp(comm,"pso-menu",8);
+                fclose(f);
+                if (match) {
+                    alive=true;
+                    if (round==0) kill(pid,SIGTERM);
+                }
+            }
+            closedir(dir);
+            if (!alive) break;
+            usleep(50000);
+        }
+    }
 #endif
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS,"1");
     signal(SIGTERM,stop_menu);
@@ -223,7 +304,6 @@ int main(int argc,char **argv) {
     snprintf(path,sizeof path,"%s/presets/sweetspot.conf",session.assets);
     PsoConfig preset;
     if (!pso_config_load_path(path,&preset)) { perror(path); return 2; }
-    snprintf(font,sizeof font,"%s/assets/fonts/Rajdhani-Regular.ttf",session.assets);
     snprintf(path,sizeof path,"%s/assets/pso-glyph-reference-0948.bmp",session.assets);
     SDL_setenv("PSO_GLYPH_ATLAS",path,1);
     registry();
@@ -234,7 +314,7 @@ int main(int argc,char **argv) {
     const char *rs_env=getenv("PSO_RENDER_SCALE");
     if (rs_env) rs=strtof(rs_env,NULL);
     if (rs<0.25f||rs>1.f||!isfinite(rs)) rs=1.f;
-    int h=(int)lroundf(session.height*rs);
+    volatile int h=(int)lroundf(session.height*rs);
     h&=~1;
     if (h<180) h=180;
     int w=h*16/9;
@@ -254,10 +334,15 @@ int main(int argc,char **argv) {
         .barrel=true,.lines=preset.thickness>10?10:(preset.thickness<0?0:preset.thickness),
         .scan_amt=(int)lroundf(fminf(fmaxf(session.crt_scan,0.f),1.f)*100.f),
         .fps_counter=false,.bloom_on=true,.scan_on=true,.render_fast=0,
-        .panel_gap=100,.gamma=100,.display_path=0,.gamma_on=true,
+        .panel_gap=100,.gamma=100,.display_path=0,.gamma_on=true,.crt=true,
         .bindings=&input.bindings};
+    for (int i=0;i<7;i++) { s.retro_lvl[i]=50;s.retro_hold[i]=0; }
+    s.retro_hold[4]=500; /* sync pattern hold, ms */
+    s.retro_glow_mode=2;s.retro_glow_sp=50;s.retro_glow_w=50;
+    s.retro_do_rate=21;s.retro_do_den=15;s.retro_do_dep=80;s.retro_do_fade=30;
     lap("config+registry");
     tv_settings_load(&s);
+    snprintf(font,sizeof font,"%s/assets/fonts/%s",session.assets,font_files[s.font_sel]);
     if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)) goto done;
     SDL_ClearError();
     if (!display_open(w,h,s.display_path?0:1)) { fprintf(stderr,"PSO display open failed\n"); goto done; }
@@ -281,7 +366,9 @@ int main(int argc,char **argv) {
     if (curve<0.f||curve>2.f||!isfinite(curve)) curve=0.f;
     if (fringe<0.f||fringe>0.2f||!isfinite(fringe)) fringe=0.f;
     if (bloom<0.f||bloom>1.f||!isfinite(bloom)) bloom=0.f;
-    display_effects(scan,vig,lines,curve,fringe,bloom);
+    display_effects(s.crt&&s.scan_on?s.scan_amt/100.f:0.f,
+        s.crt?vig:0.f,lines,s.crt&&s.barrel?curve:0.f,
+        s.crt?fringe:0.f,s.bloom_on?s.bloom/100.f:0.f);
     display_set_warp(preset.warp_x/10000.f,preset.warp_y/10000.f,preset.corner/10000.f);
     signal(SIGTERM,stop_menu);
 #ifdef PSO_TV
@@ -311,7 +398,8 @@ int main(int argc,char **argv) {
     bool ready=false;
     unsigned frames=0;
     Uint64 fps_window=SDL_GetPerformanceCounter();
-    unsigned fps_count=0,fps_value=0;
+    unsigned fps_count=0,fps_value=0,fps_ms=0;
+    double ms_acc=0;
     Uint32 started=SDL_GetTicks();
     bench=getenv("PSO_BENCH")!=NULL;
     bench_freq=SDL_GetPerformanceFrequency();
@@ -373,7 +461,7 @@ int main(int argc,char **argv) {
             SDL_SetRenderDrawColor(renderer,0,0,0,s.alpha_available?0:255);
             SDL_RenderClear(renderer);
         }
-        static int lines_shown=-1,gap_shown=-1,scan_shown=-1,scan_on_shown=-1,gamma_shown=-1,gamma_on_shown=-1;
+        static int lines_shown=-1,gap_shown=-1,scan_shown=-1,scan_on_shown=-1,gamma_shown=-1,gamma_on_shown=-1,crt_shown=-1,crt_fx_shown=-1,crt_barrel_shown=-1;
         if (s.lines!=lines_shown||s.panel_gap!=gap_shown) {
             lines_shown=s.lines;gap_shown=s.panel_gap;
             pso_panel_material(ui,(PsoPanelMaterial){s.lines,s.panel_gap,preset.contrast,preset.gradient,preset.radius});
@@ -382,47 +470,111 @@ int main(int argc,char **argv) {
             gamma_shown=s.gamma;gamma_on_shown=s.gamma_on;
             display_set_gamma(s.gamma_on?s.gamma/100.f:1.f);
         }
-        if (s.scan_amt!=scan_shown||s.scan_on!=scan_on_shown) {
-            scan_shown=s.scan_amt;scan_on_shown=s.scan_on;
-            display_set_scan(s.scan_on?s.scan_amt/100.f:0.f);
+        if (s.scan_amt!=scan_shown||s.scan_on!=scan_on_shown||s.crt!=crt_shown) {
+            scan_shown=s.scan_amt;scan_on_shown=s.scan_on;crt_shown=s.crt;
+            display_set_scan(s.crt&&s.scan_on?s.scan_amt/100.f:0.f);
         }
         Uint64 draw0=SDL_GetPerformanceCounter();
         draw(ui,&s,renderer,icons,start/1000.);
         if (s.fps_counter) {
-            char fb[24];
-            snprintf(fb,sizeof fb,"%u FPS %c",fps_value,display_is_direct()?'F':'W');
-            pso_panel_light(ui,(SDL_Rect){1740,16,160,48},NULL);
-            pso_text_aligned(ui,(SDL_Rect){1740,16,160,48},fb,PSO_TEXT_CENTER);
+            char lf[24],rt[24];
+            static const char *const rlab[3]={"1080p","900p","720p"};
+            int ri=s.render_fast<0?0:s.render_fast>2?2:s.render_fast;
+            snprintf(lf,sizeof lf,"%s %u FPS",rlab[ri],fps_value);
+            snprintf(rt,sizeof rt,"%ums %c",fps_ms,display_is_direct()?'F':'W');
+            int tw1=0,th=0,tw2=0;
+            /* Fixed box sized from the font itself: worst-case widths of
+               each group, so digit changes never resize or move it. */
+            pso_ui_text_size(ui,"1080p 999 FPS",&tw1,&th);
+            pso_ui_text_size(ui,"999ms F",&tw2,NULL);
+            int bh=th+18;if(bh<44)bh=44;if(bh>64)bh=64;
+            int pad=16,gap=14;
+            int bw=tw1+tw2+pad*2+gap;if(bw<96)bw=96;
+            SDL_Rect fb_box={1900-bw,16,bw,bh};
+            pso_panel_light(ui,fb_box,NULL);
+            SDL_Rect lz={fb_box.x+pad,fb_box.y,tw1+gap,bh};
+            SDL_Rect rz={fb_box.x+bw-pad-tw2,fb_box.y,tw2,bh};
+            pso_text_ellipsis(ui,lz,lf,PSO_TEXT_LEFT);
+            pso_text_ellipsis(ui,rz,rt,PSO_TEXT_RIGHT);
 #ifdef PSO_TV
             static Uint32 stat_ms; static char sb[24]="--";
             if (!stat_ms || start-stat_ms>=2000) {
                 stat_ms=start;
                 int t=tv_probe("tvtemp"),fq=tv_probe("tvfreq"),g=tv_probe("tvgpu");
                 if (t>=0&&fq>0) {
-                    if (g>0) snprintf(sb,sizeof sb,"%d° %d.%dG %dM",t,fq/1000,fq%1000/100,g);
-                    else snprintf(sb,sizeof sb,"%d° %d.%dG",t,fq/1000,fq%1000/100);
+                    if (g>0) snprintf(sb,sizeof sb,"%d° %d.%dGHz %dMHz",t,fq/1000,fq%1000/100,g);
+                    else snprintf(sb,sizeof sb,"%d° %d.%dGHz",t,fq/1000,fq%1000/100);
                 } else snprintf(sb,sizeof sb,"--");
             }
-            pso_panel_light(ui,(SDL_Rect){1500,16,220,48},NULL);
-            pso_text_aligned(ui,(SDL_Rect){1500,16,220,48},sb,PSO_TEXT_CENTER);
+            int stw=0,sth=0;
+            pso_ui_text_size(ui,sb,&stw,&sth);
+            int sbh=sth+18;if(sbh<44)sbh=44;if(sbh>64)sbh=64;
+            int sbw=stw+36;if(sbw<96)sbw=96;if(sbw>560)sbw=560;
+            SDL_Rect sb_box={fb_box.x-20-sbw,16,sbw,sbh};
+            if (sb_box.x<8) { sb_box.w+=sb_box.x-8; sb_box.x=8; }
+            pso_panel_light(ui,sb_box,NULL);
+            pso_text_ellipsis(ui,sb_box,sb,PSO_TEXT_CENTER);
 #endif
         }
         Uint64 draw1=SDL_GetPerformanceCounter();
         SDL_RenderPresent(renderer);
         Uint64 present1=SDL_GetPerformanceCounter();
+        if (s.crt!=crt_fx_shown) {
+            /* vig/fringe/lines only exist in display_effects (no live
+               setters), so a crt toggle re-bakes the whole FX map; the
+               scan/bloom/curve setters below re-apply their gated parts. */
+            crt_fx_shown=s.crt;
+            display_effects(s.crt&&s.scan_on?s.scan_amt/100.f:0.f,
+                s.crt?vig:0.f,lines,s.crt&&s.barrel?curve:0.f,
+                s.crt?fringe:0.f,s.bloom_on?s.bloom/100.f:0.f);
+        }
         static int bloom_shown=-1,bloom_on_shown=-1,barrel_shown=-1;
         if (s.bloom!=bloom_shown||s.bloom_on!=bloom_on_shown) {
             bloom_shown=s.bloom;bloom_on_shown=s.bloom_on;
             display_set_bloom(s.bloom_on?s.bloom/100.f:0.f);
         }
-        if (s.barrel!=barrel_shown) {
-            barrel_shown=s.barrel;
-            display_set_curve(s.barrel?curve:0.f);
+        if (s.barrel!=barrel_shown||s.crt!=crt_barrel_shown) {
+            barrel_shown=s.barrel;crt_barrel_shown=s.crt;
+            display_set_curve(s.crt&&s.barrel?curve:0.f);
         }
         static int fast_shown=-1;
         if (s.render_fast!=fast_shown) {
             fast_shown=s.render_fast;
             display_set_fast(s.render_fast);
+        }
+        /* Retro FX: popup 14 order — 0 ambient 1 flicker 2 glow
+           3 dropout 4 sync 5 jitter 6 ghost. All zero when toggles
+           are off. */
+        static RetroFx retro_shown;static int retro_valid=0;
+        RetroFx rx={0};
+#define RXLEV(i) (s.retro_on[i]?s.retro_lvl[i]/100.f:0.f)
+        rx.ambient=RXLEV(0);
+        rx.flicker=RXLEV(1);rx.flicker_rate=7;
+        rx.glow=RXLEV(2);
+        rx.glow_speed=0.1f+s.retro_glow_sp/100.f*1.9f;
+        rx.glow_width=s.retro_glow_w/100.f*0.12f;
+        rx.glow_mode=(float)s.retro_glow_mode;
+        rx.dropout=RXLEV(3);
+        rx.dropout_rate=0.1f+s.retro_do_rate/100.f*1.9f;
+        rx.dropout_density=s.retro_do_den/100.f;
+        rx.dropout_depth=s.retro_do_dep/100.f;
+        rx.dropout_fade=s.retro_do_fade/100.f;
+        rx.sync=RXLEV(4);rx.sync_rate=0.5f;rx.sync_px=6;
+        rx.sync_ms=s.retro_hold[4]>0?s.retro_hold[4]:0;
+        rx.jitter=RXLEV(5);rx.jitter_ms=60;rx.jitter_rate=10;
+        rx.ghost=RXLEV(6);rx.ghost_px=6;
+#undef RXLEV
+        if (!retro_valid||memcmp(&rx,&retro_shown,sizeof rx)) {
+            retro_shown=rx;retro_valid=1;
+            display_set_retro(&rx);
+        }
+        static int font_shown=-1;
+        int font_want=s.language>=7?23:s.font_sel; /* 23 = Unifont (CJK) */
+        if (font_want!=font_shown) {
+            font_shown=font_want;
+            snprintf(path,sizeof path,"%s/assets/fonts/%s",
+                session.assets,font_files[font_want]);
+            pso_set_font_path(ui,path);
         }
 #ifdef PSO_TV
         if (!display_frame_gl(pso_gl_canvas_texture(renderer),w,h)) goto done;
@@ -432,10 +584,12 @@ int main(int argc,char **argv) {
         Uint64 frame1=SDL_GetPerformanceCounter();
         frames++;
         fps_count++;
+        ms_acc+=(double)(frame1-iter0)*1000.0/bench_freq;
         Uint64 fps_now=SDL_GetPerformanceCounter();
         if (fps_now-fps_window>=bench_freq/2) {
             fps_value=(unsigned)((double)fps_count*bench_freq/(fps_now-fps_window)+0.5);
-            fps_window=fps_now;fps_count=0;
+            fps_ms=(unsigned)(ms_acc/fps_count+0.5);
+            fps_window=fps_now;fps_count=0;ms_acc=0;
         }
         if (bench) fprintf(stderr,"frame %u input=%lld draw=%lld present=%lld display=%lld total=%lld\n",
             frames,

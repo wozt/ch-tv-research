@@ -53,6 +53,14 @@ static void execute(json_t *app,int sock,pid_t parent) {
     char *args[18]={(char *)exe,NULL};
     if (clearenv() || setenv("LD_LIBRARY_PATH","/mslib:/mslib/utopia:/config:/mslib/directfb-1.4-0/inputdrivers",1))
         child_error(sock);
+    /* PSO_FD is set for apps too: the socketpair carries the READY
+       handshake and forwarded remote packets ("code value"). The fd
+       must survive execve, hence F_SETFD. */
+    {
+        char fd[24];
+        snprintf(fd,sizeof fd,"%d",sock);
+        if (fcntl(sock,F_SETFD,0) || setenv("PSO_FD",fd,1)) child_error(sock);
+    }
     if (app) {
         size_t i;
         const char *name;
@@ -61,9 +69,6 @@ static void execute(json_t *app,int sock,pid_t parent) {
         json_object_foreach(json_object_get(app,"environment"),name,v)
             if (setenv(name,json_string_value(v),1)) child_error(sock);
     } else {
-        char fd[24];
-        snprintf(fd,sizeof fd,"%d",sock);
-        if (fcntl(sock,F_SETFD,0) || setenv("PSO_FD",fd,1)) child_error(sock);
         if (smoke) setenv("PSO_BENCH","1",1);
 #ifndef PSO_TV
         setenv("SDL_VIDEODRIVER","dummy",1);
@@ -120,17 +125,22 @@ static int run(json_t *app,json_t **next) {
             if (!n) {
                 close(channel);
                 channel=-1;
-                if (app && !closing) { ready=true; event("APP_RUNNING",pid,0); }
-                else if (!closing) { closing=true; deadline=now()+grace; }
-            } else if (n>0 && n<(ssize_t)sizeof packet && !closing && !app) {
+                /* EOF before READY: legacy apps that never speak the
+                   protocol still count as running (old behaviour). */
+                if (app && !closing && !ready) { ready=true; event("APP_RUNNING",pid,0); }
+                else if (!app && !closing) { closing=true; deadline=now()+grace; }
+            } else if (n>0 && n<(ssize_t)sizeof packet && !closing) {
                 packet[n]=0;
                 if (!ready && !strcmp(packet,"READY")) {
                     ready=true;
-                    event("MENU_RUNNING",pid,0);
+                    event(app?"APP_RUNNING":"MENU_RUNNING",pid,0);
+                } else if (ready && app) {
+                    /* Apps may send status/protocol data later; for now
+                       anything after READY is informational only. */
                 } else if (ready && !strncmp(packet,"RUN ",4) && (*next=lookup_app(&cfg,packet+4))) {
                     closing=true;
                     deadline=now()+grace;
-                } else failed=true;
+                } else if (!app) failed=true;
             } else if (n<0 && errno==EINTR) continue;
             else failed=true;
         }
@@ -158,7 +168,14 @@ static int run(json_t *app,json_t **next) {
                 int code,value;
                 if (sscanf(packet,"%d %d",&code,&value)==2) {
                     if (code==cfg.shortcut) terminate=value==1 && !(app && cfg.ignore);
-                    else if (app) terminate=code==174 && value==1;
+                    else if (app) {
+                        /* 174 stays the session-quit key; every other
+                           remote packet is forwarded to the app over
+                           PSO_FD so it can implement its own bindings. */
+                        if (code==174 && value==1) terminate=true;
+                        else if (channel>=0 && send(channel,packet,n,MSG_DONTWAIT|MSG_NOSIGNAL)!=n)
+                            stopping=1;
+                    }
                     else if (channel>=0 && send(channel,packet,n,MSG_DONTWAIT|MSG_NOSIGNAL)!=n)
                         stopping=1;
                 }

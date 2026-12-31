@@ -5158,3 +5158,110 @@ switch, 5s respawn).
   out to cost almost nothing after the renderer optimizations.
   REVERTED uncommitted; no code kept. benchlaunch.c retained as a
   PSO_BENCH launcher (supervisor clearenv() blocks PSO_BENCH otherwise).
+
+### Dec 30 — pso-menu Retro FX + font picker + OC persistence fixes
+- Retro FX (popup 14): 7 effects (ambient, flicker, glow line, signal
+  dropout, sync jitter, random jitter, ghost) + power-cycle button.
+  All off by default = zero cost. Post-pass architecture: composite ->
+  retro_fbo -> retro_prog -> screen at 1080p (retro_rw=display_w);
+  half-res chain (retro_rw=display_w/2 -> retro2_fbo + blit) exists in
+  code, ~2x faster but softer. Shader optimized: band hashes for
+  sync/dropout precomputed CPU-side into a 256x1 texture (updated per
+  time slot), glow exp() replaced by a 256x1 LUT, flicker is a per-frame
+  CPU uniform. Measured: baseline 38.7 FPS / display 21.1 ms; all 7 fx
+  @100% 1080p = ~18 FPS / display 49.1 ms (was 63.8 ms before opt).
+  Sync jitter has a second slider: pattern hold time in ms (rh4 key,
+  retro_hold[4], default 500, range 50-2000).
+- IMPORTANT in-shader finding: folding retro code into the composite
+  shader kills occupancy on Mali-400 (+13-23 ms even with r_any=0 gate,
+  ~55 ms total vs 30). Dedicated post-pass is mandatory.
+- Font picker (popup 15): 24 fonts in assets/fonts/, live apply via
+  pso_set_font_path, persisted as font_sel (23 = Unifont for CJK).
+- HUD stats box now adaptive (pso_ui_text_size) and shows
+  "%d° %d.%dGHz %dMHz %ums %c".
+- Single instance: menu scans /proc at startup, SIGTERMs any running
+  pso-menu and waits for death before DirectFB open.
+- h=0 heisenbug root cause: -O3 kept `h` in a callee-saved register
+  that libDirectFB/EGL/Mali clobbers without restoring (ABI violation);
+  `volatile int h` in display_open fixed it. NOT zombie processes.
+- OC persistence bug fixed: steppers wrote only oc_state_save (runtime
+  state for ocd); oc_save (memorized /home/chiq/pso_oc_saved) was only
+  written by the "Save overclock" button, so "Save settings" + menu
+  restart re-applied stale clocks. Steppers now call oc_save too.
+- crt toggle (popup 11 "CRT / Sweet Spot FX") was dead UI — the field
+  was never read and not persisted. Now saved as "crt" and wired live:
+  gates scan/vig/curve/fringe (display_effects re-bake on change),
+  default on.
+- User's saved session.json (Dec 30) = "sweetspot TV" preset — the
+  reference UI state for the menu. Local copies:
+  /tmp/fxsweep/sweetspot.json and ~/sweetspot-session.json.
+  Retro FX values in it (Dec 30, v3 — all 7 fx on): ambient 45,
+  flicker 8, glow 26 (mode=bottom->top, spd 40, wid 50), dropout 50
+  (rate 6, density 6, depth 40, fade 96), sync 24 (hold 120 ms),
+  jitter 13, ghost 20 — 1080p native chain.
+
+## 2026-12-31 — twitch-app skeleton: display-path bug isolated
+
+First real PSOAPP (`tools/twitch-app/`): Twitch viewer skeleton —
+login/browse/player screens, PSO_FD remote input (incl. color buttons
+398-401), GE-overlay video via player.c (omx-fhd+ffmpeg port of
+fhd-play.sh), token file persistence, .psoapp packaging.
+
+Supervisor patched: apps now get PSO_FD socketpair (F_SETFD cleared so it
+survives execve), READY handshake, forwarded "code value" remote
+packets; 174 still quits the session. psolaunch accepts non-TTY stdin
+lines "code value" for scripted key injection.
+
+Verified working on TV (psolaunch + injected keys): menu -> app ->
+READY -> login -> guest -> browse -> local:test plays 1080p60 mp4 via
+omx-fhd -> BACK -> quit, EXIT status=0, menu restored.
+
+BUG (open): app shows garbage/frozen screen although the canvas texture
+is CORRECT — glReadPixels dump (/tmp/canvas.ppm via TWITCH_DUMP=1 +
+pso_gl_dump_canvas in glrenderer.c) shows proper dark UI + panels.
+So widgets+glrenderer are fine; the fault is downstream in
+display_frame_gl / EGL surface path for the app process. Differences vs
+menu still to check: display_set_* init calls (effects/warp/gamma/
+scan/fast/retro), pso_panel_material/frame_material/pso_crt/
+pso_focus_set init, and whether the app needs the same per-frame
+display_* updates. TWITCH_SOLID=1 env forces solid clear (display test),
+TWITCH_DUMP=1 dumps canvas after 30 frames. Debug fprintf "twitch:*" on
+stderr. Session.json "theme"/"display_path" are read by the app to
+match the menu look.
+
+## 2026-12-31 (suite) — twitch-app infini/panel analysis
+
+Two-subagent audit of pso-env compatibility: build flags, upstream src
+list, NEEDED libs, supervisor contract — all identical to pso-menu.
+Confirmed: canvas FBO content is CORRECT (glReadPixels), so widgets +
+glrenderer + composite shader inputs cannot produce the on-screen
+infini/garbage — no GL feedback path exists (canvas/fx/lut/rows are
+distinct textures, output goes to FBO 0 or scene_fbo only).
+
+Remaining suspects, in order:
+1. GE overlay plane left scanning a stale frame over DLID1 (scanout
+   keeps last buffer after owner death — same class as the video
+   freeze). Mitigation added: app runs lhide at startup.
+2. Direct-path layer admin: SetCooperativeLevel/SetConfiguration
+   results were unchecked — app could render without scanout. Now
+   logged + SetOpacity(255) re-asserted on open.
+3. A/B escape hatch: /home/chiq/.twitch-windowed flag file (or
+   PSO_DFB_WINDOW env) forces the windowed path — config env whitelist
+   only allows LANG/TZ so a file is used.
+
+Panel bug found: pso_panel without pso_panel_material falls back to
+crt.scanlines-derived contrast (=0) -> flat invisible panels. App now
+sets sweetspot materials (thickness 5, gap 100, contrast 34,
+gradient 80, radius 22; frame DOUBLE_CYAN w6 shadow48/75 hi100).
+
+Also fixed: read_menu_session atoi bug (atoi(":14")=0 -> theme and
+display_path never parsed); app now parses theme/display_path/
+render_fast past the colon and applies display_set_fast(render_fast)
++ display_effects/set_warp/set_gamma identity init like menu.c:369-372.
+
+## twitch-app rewrite to pso-menu standard (66fe964ad) — frozen scanout persists
+
+- twitch.c rewritten as a mirror of menu.c: session.json via jansson, sweetspot.conf via pso_config_load_path, PSO_GLYPH_ATLAS env, menu-exact init order, per-frame opacity theme, footer with pso_control hints + desc marquee, READY after first frame, fps cap by session rate. Browse = pso_scroll_view + pso_button rows (settings-page pattern).
+- PROVEN on TV: app runs clean under supervisor — APP_RUNNING -> EXIT status=0 (~21 s, login->guest->browse->video->back->quit), no SIGSEGV, READY handshake OK, "PSO presented 95 frames".
+- BUG STILL OPEN: tvsnap of /dev/mem is pixel-identical across browse/video/back snaps — the scanned framebuffer is one frozen garbage frame (the "infinity" artifact). Widget tree is fine; the defect is in the display path: either display_frame_gl composite or the layer handoff. tvsnap proves the SCANOUT is garbage, not just a capture artifact.
+- Next suspects: (1) display.c acquire path vs menu's — compare SetConfiguration/SetCooperativeLevel args byte-for-byte; (2) the GL canvas texture binding in display_frame_gl; (3) GE overlay plane left scanning stale frame from a previous video session (lhide runs but verify GE state); (4) run app with session.cyber=0 to bisect cyber vs plain clear.
