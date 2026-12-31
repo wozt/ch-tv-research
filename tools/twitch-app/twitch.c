@@ -35,7 +35,6 @@
 #include <jansson.h>
 #include <psomenu.h>
 #include <pso_theme_file.h>
-#include <pso_cyber.h>
 #include <pso_config.h>
 #include <pso_control_icons.h>
 #include <pso_input.h>
@@ -51,7 +50,6 @@
 #include <unistd.h>
 
 #include "presets/sweetspot_ui.h"
-#include "presets/sweetspot_palette.h"
 
 #include "display.h"
 #include "api.h"
@@ -114,7 +112,6 @@ static PsoConfig preset;
 static PsoTheme initial_theme, theme;
 static char font_path[1024];
 static PsoInput input;
-static PsoCyber *cyber;
 static PsoControlIcons *prompts;      /* NULL: text hints, like the menu */
 static SDL_Renderer *renderer;
 static Pso *ui;
@@ -194,10 +191,6 @@ static bool load_preset(void) {
         fprintf(stderr, "twitch: cannot load preset %s\n", path);
         return false;
     }
-    /* cyber reads its glyph atlas from this env var (same as menu.c:307) */
-    snprintf(path, sizeof path, "%s/assets/pso-glyph-reference-0948.bmp",
-             session.assets);
-    SDL_setenv("PSO_GLYPH_ATLAS", path, 1);
     snprintf(font_path, sizeof font_path, "%s/assets/fonts/%s",
              session.assets, font_files[session.font_sel]);
     return true;
@@ -210,6 +203,8 @@ static bool load_preset(void) {
    setters here — lite mode keeps them at identity and the frame loop
    applies the session values exactly like the menu does. */
 static bool ui_start(void) {
+    fprintf(stderr, "twitch: ui_start entry assets=%p '%s'\n",
+            (void *)session.assets, session.assets);
     int w = W, h = H;
     float rs = session.scale > 0 ? session.scale / 100.f : 1.f;
     if (rs < 0.25f || rs > 1.f || !isfinite(rs)) rs = 1.f;
@@ -237,12 +232,18 @@ static bool ui_start(void) {
     renderer = win ? SDL_CreateRenderer(win, -1,
         SDL_RENDERER_SOFTWARE) : NULL;
 #endif
-    if (!renderer || SDL_RenderSetLogicalSize(renderer, W, H))
+    fprintf(stderr, "twitch: gl renderer %p\n", (void *)renderer);
+    if (!renderer || SDL_RenderSetLogicalSize(renderer, W, H)) {
+        fprintf(stderr, "twitch: renderer create failed\n");
         return false;
+    }
     ui = pso_create(renderer, font_path, PSO_SS_FONT_SIZE);
+    fprintf(stderr, "twitch: pso_create %p assets=%p '%s'\n", (void *)ui,
+            (void *)session.assets, session.assets);
     if (!ui) return false;
 
     pso_get_theme(ui, &initial_theme);
+    fprintf(stderr, "twitch: get_theme assets=%p\n", (void *)session.assets);
     initial_theme.fill = (SDL_Color){ preset.red, preset.green,
                                       preset.blue, 255 };
     pso_panel_material(ui, (PsoPanelMaterial){ preset.thickness,
@@ -250,15 +251,16 @@ static bool ui_start(void) {
     pso_frame_material(ui, (PsoFrameMaterial){ preset.frame_style,
         preset.frame_width, preset.frame_shadow_depth, preset.frame_shadow,
         preset.frame_highlight });
+    fprintf(stderr, "twitch: materials assets=%p\n", (void *)session.assets);
     pso_crt(ui, (PsoCrt){0});
     pso_focus_set(ui, 5);
     color = -1;
-    cyber = NULL;
+    fprintf(stderr, "twitch: ui_start done assets=%p '%s'\n",
+            (void *)session.assets, session.assets);
     return true;
 }
 
 static void ui_stop(void) {
-    if (cyber) { pso_cyber_destroy(cyber); cyber = NULL; }
     if (ui) { pso_destroy(ui); ui = NULL; }
     pso_panel_cache_flush();
     if (renderer) { SDL_DestroyRenderer(renderer); renderer = NULL; }
@@ -276,8 +278,7 @@ static void draw_header(const char *title, int *next) {
                              PSO_SS_HEADER}, NULL);
     pso_text(ui, 80, 72, title);
     if (status[0])
-        pso_text_aligned(ui, (SDL_Rect){1240, 64, 620, 54}, status,
-                         PSO_TEXT_RIGHT);
+        pso_text(ui, 1240, 72, status);
 }
 
 /* Footer — same two-panel layout and hint set as launcher.inc footer(). */
@@ -416,14 +417,13 @@ static void draw_chat(double t) {
              quality_names[quality < 0 || quality > 2 ? 0 : quality]);
     SDL_Rect r = {body.x + 24, body.y + body.h - 70, body.w - 48, 50};
     pso_desc_add(r, "Return to the stream.");
-    pso_text_aligned(ui, r, line, PSO_TEXT_CENTER);
+    pso_text(ui, r.x, r.y + 8, line);
 }
 
 /* One UI frame — same body order as the menu loop: theme, cyber (or
    clear), widgets, footer, present, display_frame_gl. Only called in
    MODE_UI. */
 static bool draw_frame(double t, int w, int h) {
-    pso_desc_reset();
     pso_begin(ui, t);
 
     /* Theme: reload file when the index changes, then the menu's
@@ -434,8 +434,10 @@ static bool draw_frame(double t, int w, int h) {
         char path[1024];
         snprintf(path, sizeof path, "%s/%s", session.assets,
                  theme_paths[color]);
-        if (color && !pso_theme_load_file(path, &theme))
+        if (color && !pso_theme_load_file(path, &theme)) {
+            fprintf(stderr, "twitch: theme load failed %s\n", path);
             return false;
+        }
     }
     pso_theme(ui, theme);
     {
@@ -445,24 +447,10 @@ static bool draw_frame(double t, int w, int h) {
             pso_opacity_level(session.opacity, session.ratio, 0)));
     }
 
-    if (session.cyber_on) {
-        if (!cyber) cyber = pso_cyber_create(renderer, font_path);
-        if (!cyber) return false;
-        PsoCyberPalette palette =
-            pso_ss_cyber_palettes[color >= 0 && color < 15 ? color : 0];
-        if (session.transparent)
-            palette.background.a = session.cyber_alpha * 255 / 100;
-        pso_cyber_palette(cyber, &palette);
-        pso_cyber_configure(cyber, &preset.cyber);
-        if (!pso_cyber_render_layers(cyber, t,
-                PSO_CYBER_LAYER_CLEAR | PSO_CYBER_LAYER_GRID |
-                (session.glyphs_on ? PSO_CYBER_LAYER_GLYPHS : 0)))
-            return false;
-    } else {
-        SDL_SetRenderDrawColor(renderer, 0, 0, 0,
-                               session.transparent ? 0 : 255);
-        SDL_RenderClear(renderer);
-    }
+    /* Lite mode: no cyber background — plain clear, same as pso-hello. */
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0,
+                           session.transparent ? 0 : 255);
+    SDL_RenderClear(renderer);
 
     /* Same panel body as the menu grid page: header band, big framed
        content panel, footer. */
@@ -479,8 +467,10 @@ static bool draw_frame(double t, int w, int h) {
 
     SDL_RenderPresent(renderer);
 #ifdef PSO_TV
-    if (!display_frame_gl(pso_gl_canvas_texture(renderer), w, h))
+    if (!display_frame_gl(pso_gl_canvas_texture(renderer), w, h)) {
+        fprintf(stderr, "twitch: display_frame_gl failed\n");
         return false;
+    }
 #endif
     return true;
 }
@@ -642,6 +632,9 @@ int main(void) {
     int result = 1;
     int w = W, h = H;
 
+    /* Same as menu.c:328 / hello.c:335 — binds footer hint glyphs. */
+    pso_input_init(&input, NULL);
+
     fd = getenv("PSO_FD") ? atoi(getenv("PSO_FD")) : -1;
     SDL_setenv("SDL_VIDEODRIVER", "dummy", 1);
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -682,19 +675,14 @@ int main(void) {
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER)) goto done;
 
-    /* A previous video session can leave the GE overlay scanning a
-     * stale frame on top of DLID1 (findings.md). lhide clears+hides it
-     * before we take the layer — same call player_stop() makes. */
-    {
-        pid_t l = fork();
-        if (l == 0) {
-            char *av[] = { "lhide", NULL };
-            execv("/home/chiq/pip/lhide", av);
-            _exit(0);
-        } else if (l > 0) { int st; waitpid(l, &st, 0); }
-    }
+    /* NOTE: no lhide at startup — it flips a raw frame into the layer-1
+       surface, which can leave garbage in the EGL triple-buffer rotation
+       (pso-hello proves the UI path is clean without it). lhide stays
+       in player_stop() where it belongs: after omx-fhd releases. */
 
     if (!ui_start()) goto done;
+    fprintf(stderr, "twitch: pre-loop assets=%p '%s'\n",
+            (void *)session.assets, session.assets);
     have_token = twitch_token_load(token, sizeof token);
     if (have_token) {
         screen = SCR_BROWSE;
@@ -774,7 +762,6 @@ int main(void) {
 
 done:
     player_stop();
-    if (cyber) { pso_cyber_destroy(cyber); cyber = NULL; }
     if (ui) { pso_destroy(ui); ui = NULL; }
     pso_panel_cache_flush();
     if (renderer) { SDL_DestroyRenderer(renderer); renderer = NULL; }

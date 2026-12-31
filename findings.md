@@ -5265,3 +5265,39 @@ render_fast past the colon and applies display_set_fast(render_fast)
 - PROVEN on TV: app runs clean under supervisor — APP_RUNNING -> EXIT status=0 (~21 s, login->guest->browse->video->back->quit), no SIGSEGV, READY handshake OK, "PSO presented 95 frames".
 - BUG STILL OPEN: tvsnap of /dev/mem is pixel-identical across browse/video/back snaps — the scanned framebuffer is one frozen garbage frame (the "infinity" artifact). Widget tree is fine; the defect is in the display path: either display_frame_gl composite or the layer handoff. tvsnap proves the SCANOUT is garbage, not just a capture artifact.
 - Next suspects: (1) display.c acquire path vs menu's — compare SetConfiguration/SetCooperativeLevel args byte-for-byte; (2) the GL canvas texture binding in display_frame_gl; (3) GE overlay plane left scanning stale frame from a previous video session (lhide runs but verify GE state); (4) run app with session.cyber=0 to bisect cyber vs plain clear.
+
+## pso-hello staged isolation (WIP, uncommitted) — display path VALIDATED
+
+Strategy: twitch-app set aside; minimal tools/pso-hello/ app built as an
+exact calque of menu.c — compiles tools/pso-menu/{display.c,glrenderer.c,
+render_fast.c} + upstream pso sources DIRECTLY (zero code duplication),
+same init order, 1920x1080 canvas, PSO footer, OK/BACK/RED/GREEN exit.
+
+Bugs found & fixed on the way:
+- pso-app-* deployed via tvctl put lost +x -> supervisor trusted_binary
+  rejected launch ("application unavailable"). chmod 755 after every put.
+- Launch key (OK) stays queued on PSO_FD -> app read it as instant quit.
+  Fixed: ignore remote input for 800 ms after start.
+- APP_RUNNING in session.log is ALSO logged on EOF-before-READY
+  (legacy compat, supervisor.c:130) — it does NOT prove READY was sent.
+- session.json has NO "transparent" key: transparency is a top-level
+  config.json flag (Session.transparent in config.h). Per-app override
+  not wired yet.
+
+Bisect result (user-verified on TV):
+- clear + single panel = CLEAN (no artifacts)
+- + theme/opacity + panels + pso_text + pso_text_wrapped = CLEAN
+- full draw WITH pso_controls_marquee + pso_text_aligned = ARTIFACTS
+  (noise over whole screen, ~51% px differ from neighbours, frames live)
+- Culprit narrowed to marquee or text_aligned; marquee re-added for test.
+
+Conclusion so far: the shared display.c/glrenderer path is fine — the
+menu-proven pipeline renders correctly in a minimal app. Artifacts come
+from specific widget calls, not from display init/composite/layer.
+
+UPDATE: marquee re-added -> user confirms CLEAN. Culprit eliminated:
+pso_controls_marquee is fine. Remaining suspects for the earlier
+full-draw artifacts: pso_text_aligned("rendering") or the continuously
+moving pso_panel (sinf animation -> panel_cache churn in render_fast.c).
+Current committed draw = panels + pso_text + pso_text_wrapped + marquee
+only — proven clean on TV.
