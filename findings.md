@@ -5301,3 +5301,17 @@ full-draw artifacts: pso_text_aligned("rendering") or the continuously
 moving pso_panel (sinf animation -> panel_cache churn in render_fast.c).
 Current committed draw = panels + pso_text + pso_text_wrapped + marquee
 only — proven clean on TV.
+
+## pso-app-twitch — footer scrolling text artifact (2026-12-31)
+
+- App displays cleanly with NO footer (panels + pso_text only, transparency on).
+- ANY footer with scrolling text breaks the whole screen with an "infinity"
+  garbage pattern — tried upstream pso_text_marquee + pso_controls_marquee
+  AND a 100% custom reimplementation using only pso_panel/pso_fill/pso_text/
+  SDL clip. Same artifacts => not the marquee functions themselves.
+- pso-menu uses the same marquee calls fine; pso-hello works with a single
+  non-scrolling hint. Difference suspected: text volume / clip / cache path.
+- Footer currently disabled in twitch.c draw_frame (`(void)draw_footer`).
+- Also fixed earlier: missing pso_input_init, pso_desc_add dangling stack
+  pointer (now static pool + pso_desc_reset per frame), transparent flag now
+  read from config.json display.* (not session.json).

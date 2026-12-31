@@ -59,6 +59,11 @@ void pso_panel_cache_flush(void);
 void pso_desc_reset(void);
 void pso_desc_add(SDL_Rect r, const char *d);
 const char *pso_desc_lookup(Pso *p);
+/* Exported by upstream core.c / render_fast.c — used by menu.c the same
+   way (local extern there too). Needed for the custom footer below. */
+int pso_ui_font_height(const Pso *p);
+void pso_ui_text_size(const Pso *p, const char *text, int *w, int *h);
+void pso_fill(Pso *p, SDL_Rect r, SDL_Color c);
 
 #define W 1920
 #define H 1080
@@ -125,6 +130,10 @@ static bool chat_on = true, fullscreen = true, player_failed, pending_play;
 static bool have_token;
 static char token[256], url[512], channel[64], status[160];
 static TwitchStream list[TWITCH_MAX_CHANNELS];
+/* pso_desc_add() stores the pointer, not a copy (render_fast.c:245) —
+   descriptions must outlive the frame, so row descs use a static pool
+   like the menu's literals, never a stack buffer. */
+static char desc_pool[TWITCH_MAX_CHANNELS][320];
 static PsoScrollView scroll;
 static bool scroll_ready;
 static int color = -1;
@@ -164,6 +173,11 @@ static void read_session(void) {
         json_t *sup = json_object_get(cfg, "supervisor");
         const char *a = sup ? json_string_value(json_object_get(sup, "assets")) : NULL;
         if (a && *a) snprintf(session.assets, sizeof session.assets, "%s", a);
+        /* "transparent" is a display flag in config.json (config.c:92),
+           not a session.json key — same source the menu uses. */
+        json_t *d = json_object_get(cfg, "display");
+        json_t *tr = d ? json_object_get(d, "transparent") : NULL;
+        if (json_is_boolean(tr)) session.transparent = json_is_true(tr);
         json_decref(cfg);
     }
     json_t *st = json_load_file(MENU_SESSION, 0, NULL);
@@ -177,7 +191,7 @@ static void read_session(void) {
     session.display_path = jnum(st, "display_path", session.display_path);
     session.cyber_on     = jnum(st, "cyber", 1) != 0;
     session.glyphs_on    = jnum(st, "glyphs", 1) != 0;
-    session.transparent  = jnum(st, "transparent", 0) != 0;
+    /* NOTE: no "transparent" here — it comes from config.json display.* */
     if (session.theme < 0 || session.theme > 14) session.theme = 0;
     if (session.rate < 0 || session.rate > 2) session.rate = 1;
     if (session.font_sel < 0 || session.font_sel > 23) session.font_sel = 0;
@@ -281,54 +295,110 @@ static void draw_header(const char *title, int *next) {
         pso_text(ui, 1240, 72, status);
 }
 
-/* Footer — same two-panel layout and hint set as launcher.inc footer(). */
+/* Footer — custom scrolling footer built ONLY from primitives proven on
+   TV (pso_panel / pso_fill / pso_text / SDL clip). The upstream
+   pso_text_marquee / pso_controls_marquee produced video artifacts in
+   this app even though the menu uses them — so we re-implement the same
+   visuals here: framed key chips + scrolling description. */
 static void draw_footer(double t) {
-    PsoControlHint hints[16];
-    int n = 0;
-    bool pad = false;   /* no game controller on this remote */
+    pso_panel(ui, (SDL_Rect){PSO_SS_MARGIN, 980, 902, PSO_SS_FOOTER}, NULL);
+    pso_panel(ui, (SDL_Rect){970, 980, 902, PSO_SS_FOOTER}, NULL);
+    PsoTheme th;
+    pso_get_theme(ui, &th);
+
+    /* --- left: scrolling description --- */
+    static const char *last_desc;
+    static double desc_at;
+    const char *desc = status[0] ? status :
+        screen == SCR_LOGIN  ? "Sign in or continue as guest" :
+        screen == SCR_BROWSE ? "Pick a channel and press OK" :
+                              "Live chat (skeleton)";
+    if (!last_desc || strcmp(last_desc, desc)) { last_desc = desc; desc_at = t; }
+    SDL_Rect area = {72, 996, 854, 44};
+    int tw = 0, thh = 0;
+    pso_ui_text_size(ui, desc, &tw, &thh);
+    int dy = area.y + (area.h - thh) / 2;
+    SDL_Rect old;
+    SDL_bool had = SDL_RenderIsClipEnabled(renderer);
+    SDL_RenderGetClipRect(renderer, &old);
+    SDL_RenderSetClipRect(renderer, &area);
+    if (tw <= area.w) {
+        pso_text(ui, area.x, dy, desc);
+    } else {
+        int gap = area.w / 5; if (gap < 24) gap = 24;
+        double period = tw + gap, speed = 75.0;
+        int off = (int)fmod(fmod(t - desc_at, period / speed) * speed, period);
+        pso_text(ui, area.x - off, dy, desc);
+        pso_text(ui, area.x - off + tw + gap, dy, desc);
+    }
+    SDL_RenderSetClipRect(renderer, had ? &old : NULL);
+
+    /* --- right: framed key hints, scrolling like the menu --- */
+    bool pad = false;
     if (prompt_page != screen || prompt_popup != 0 ||
         prompt_controller != pad) {
         prompt_page = screen; prompt_popup = 0;
         prompt_controller = pad; prompt_at = t;
     }
-    hints[n++] = pso_control_action(prompts, &input.bindings, PSO_UP,
-                                    pad, "Up");
-    hints[n++] = pso_control_action(prompts, &input.bindings, PSO_DOWN,
-                                    pad, "Down");
-    hints[n++] = pso_control_action(prompts, &input.bindings, PSO_LEFT,
-                                    pad, "Left");
-    hints[n++] = pso_control_action(prompts, &input.bindings, PSO_RIGHT,
-                                    pad, "Right");
-    hints[n++] = pso_control_action(prompts, &input.bindings,
+    PsoControlHint h[16];
+    int n = 0;
+    h[n++] = pso_control_action(prompts, &input.bindings, PSO_UP, pad, "Up");
+    h[n++] = pso_control_action(prompts, &input.bindings, PSO_DOWN, pad, "Down");
+    h[n++] = pso_control_action(prompts, &input.bindings, PSO_LEFT, pad, "Left");
+    h[n++] = pso_control_action(prompts, &input.bindings, PSO_RIGHT, pad, "Right");
+    h[n++] = pso_control_action(prompts, &input.bindings,
         mode == MODE_VIDEO ? PSO_BACK : PSO_OK, pad,
         mode == MODE_VIDEO ? "Stop" :
         screen == SCR_CHAT ? "Resume" : "Select");
     if (screen != SCR_LOGIN || mode == MODE_VIDEO) {
-        hints[n++] = pso_control_named(prompts, "red", "RED", "Chat");
-        hints[n++] = pso_control_named(prompts, "green", "GREEN",
-                                       "Fullscreen");
-        hints[n++] = pso_control_named(prompts, "yellow", "YELLOW",
-                                       "Quality");
-        hints[n++] = pso_control_named(prompts, "blue", "BLUE",
-                                       screen == SCR_BROWSE ? "Refresh"
-                                                            : "Next");
+        h[n++] = pso_control_named(prompts, "red", "RED", "Chat");
+        h[n++] = pso_control_named(prompts, "green", "GREEN", "Fullscreen");
+        h[n++] = pso_control_named(prompts, "yellow", "YELLOW", "Quality");
+        h[n++] = pso_control_named(prompts, "blue", "BLUE",
+                                   screen == SCR_BROWSE ? "Refresh" : "Next");
     }
     if (mode == MODE_UI && screen != SCR_LOGIN)
-        hints[n++] = pso_control_named(prompts, "exit", "EXIT", "Quit");
+        h[n++] = pso_control_named(prompts, "exit", "EXIT", "Quit");
 
-    const char *desc = pso_desc_lookup(ui);
-    if (!desc) {
-        desc = status[0] ? status :
-            screen == SCR_LOGIN  ? "Sign in or continue as guest" :
-            screen == SCR_BROWSE ? "Pick a channel and press OK" :
-                                  "Live chat (skeleton)";
+    SDL_Rect rarea = {994, 996, 854, 44};
+    int fh = pso_ui_font_height(ui);
+    int kh = fh + 8; if (kh > rarea.h - 4) kh = rarea.h - 4;
+    int kw[16], dw[16], total = 0;
+    for (int i = 0; i < n; i++) {
+        pso_ui_text_size(ui, h[i].key ? h[i].key : "", &kw[i], NULL);
+        pso_ui_text_size(ui, h[i].description ? h[i].description : "", &dw[i], NULL);
+        kw[i] += 20;
+        total += kw[i] + 12 + dw[i] + 32;
     }
-    pso_panel(ui, (SDL_Rect){PSO_SS_MARGIN, 980, 902, PSO_SS_FOOTER}, NULL);
-    pso_text_marquee(ui, (SDL_Rect){72, 996, 854, 44}, desc,
-                     t - selected_at, 75.f);
-    pso_panel(ui, (SDL_Rect){970, 980, 902, PSO_SS_FOOTER}, NULL);
-    pso_controls_marquee(ui, (SDL_Rect){994, 996, 854, 44}, hints, n,
-                         t - prompt_at, PSO_SS_MARQUEE_SPEED);
+    had = SDL_RenderIsClipEnabled(renderer);
+    SDL_RenderGetClipRect(renderer, &old);
+    SDL_RenderSetClipRect(renderer, &rarea);
+    int period = total + 32, off = 0;
+    bool scroll = total > rarea.w;
+    if (scroll) {
+        double speed = PSO_SS_MARQUEE_SPEED;
+        off = (int)fmod(fmod(t - prompt_at, period / speed) * speed, period);
+    }
+    for (int pass = 0; pass < (scroll ? 2 : 1); pass++) {
+        int x = rarea.x - off + pass * period;
+        for (int i = 0; i < n; i++) {
+            SDL_Rect key = {x, rarea.y + (rarea.h - kh) / 2, kw[i], kh};
+            pso_fill(ui, key, th.track);
+            pso_fill(ui, (SDL_Rect){key.x, key.y, key.w, 1}, th.edge);
+            pso_fill(ui, (SDL_Rect){key.x, key.y + key.h - 1, key.w, 1}, th.edge);
+            pso_fill(ui, (SDL_Rect){key.x, key.y, 1, key.h}, th.edge);
+            pso_fill(ui, (SDL_Rect){key.x + key.w - 1, key.y, 1, key.h}, th.edge);
+            int kwid = 0, thh2 = 0;
+            pso_ui_text_size(ui, h[i].key ? h[i].key : "", &kwid, &thh2);
+            pso_text(ui, key.x + (key.w - kwid) / 2,
+                     key.y + (key.h - thh2) / 2, h[i].key ? h[i].key : "");
+            if (h[i].description)
+                pso_text(ui, x + kw[i] + 12,
+                         rarea.y + (rarea.h - fh) / 2, h[i].description);
+            x += kw[i] + 12 + dw[i] + 32;
+        }
+    }
+    SDL_RenderSetClipRect(renderer, had ? &old : NULL);
 }
 
 static void draw_login(double t) {
@@ -385,9 +455,9 @@ static void draw_browse(double t) {
             snprintf(label, sizeof label, "%s  —  %s",
                      s->channel, s->title);
         SDL_Rect row = {cx, cy, 1720, 64};
-        char desc[320];
-        snprintf(desc, sizeof desc, "Play %s on Twitch.", s->channel);
-        pso_desc_add(row, desc);
+        snprintf(desc_pool[i], sizeof desc_pool[i],
+                 "Play %s on Twitch.", s->channel);
+        pso_desc_add(row, desc_pool[i]);
         if (pso_button(ui, row, label)) {
             selected = i;
             set_status("Starting playback…");
@@ -424,6 +494,9 @@ static void draw_chat(double t) {
    clear), widgets, footer, present, display_frame_gl. Only called in
    MODE_UI. */
 static bool draw_frame(double t, int w, int h) {
+    /* Same as launcher.inc:96 — reset the desc registry every frame,
+       before any widget registers its description. */
+    pso_desc_reset();
     pso_begin(ui, t);
 
     /* Theme: reload file when the index changes, then the menu's
@@ -461,7 +534,9 @@ static bool draw_frame(double t, int w, int h) {
     case SCR_BROWSE: draw_header("TWITCH — LIVE", NULL); draw_browse(t); break;
     case SCR_CHAT:   draw_header("TWITCH — CHAT", NULL); draw_chat(t); break;
     }
-    draw_footer(t);
+    /* Footer disabled — even the custom reimplementation showed the
+       "infinity" artifacts. Revisit after the panel/text path is clean. */
+    (void)draw_footer;
     pso_theme(ui, theme);
     pso_end(ui);
 
